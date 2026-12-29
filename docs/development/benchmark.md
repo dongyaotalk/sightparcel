@@ -2,6 +2,12 @@
 
 T01 defines a protocol and verifies the arithmetic with synthetic input. **All capture measurements are N/A.** The [summary script](../../scripts/bench_capture.py) reads existing records. It has no desktop control or capture functions.
 
+## T02 library baseline
+
+Account for borrowed bytes, owned frame, compact selection, worker scratch and full encoded capacity at their actual overlapping lifetimes. The [pixel contract](../decisions/0003-core-pixel-contract.md) defines the shared ledger. The [PNG contract](../decisions/0003a-png-output.md) includes a streaming readback in preparation. Include it in future PNG-ready latency. Report file synchronization and publication separately.
+
+The synthetic tests verify reservation release while a small selection or encoded output survives. They exercise independent maximum width and height under 3 MiB. They do not measure process memory or full-canvas throughput. The [dependency ledger](../../THIRD_PARTY.md#t02-cargo-dependencies) records an isolated build and size estimate. No capture or paste trials have run.
+
 ## Plan a paired run
 
 1. Register the trial IDs, expected outcomes, device configuration, stimulus, crop and trigger order before collecting data. Keep a private run sheet. Assign new IDs for retries and reconcile every ID with the exported rows before reporting. The script cannot detect a row that was never exported.

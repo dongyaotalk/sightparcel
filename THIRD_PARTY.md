@@ -23,8 +23,39 @@ The four pinned Git blobs for `LICENSE` have identical SHA-256 `344e761064930e18
 
 ## Original work and tooling
 
-The project-specific skeleton, tests, workflows and documentation are original SightParcel work. The lockfile contains only `sightparcel-core`. No third-party Cargo dependencies or Python packages are required at bootstrap. GitHub Actions and cargo-deny are verification tools, pinned in [CI](.github/workflows/ci.yml).
+The project-specific libraries, tests, workflows and documentation are original SightParcel work. At bootstrap the lockfile contained only `sightparcel-core`. GitHub Actions and cargo-deny are verification tools, pinned in [CI](.github/workflows/ci.yml).
 
 The [fixture generator and patterns](tests/fixtures/README.md), [trial summarizer](scripts/bench_capture.py) and regression tests are original MIT work. The tools use only Python's standard library, including its zlib interface. They add no packaged dependencies or production decoder. The generated files remain temporary.
 
 For new dependencies review the actual locked graph, target and feature combinations, purpose, alternatives, build cost, binary size, provenance, SPDX expressions and notices. Review each AND obligation and the selected OR branch. [Policy](deny.toml) applies to unpublished members as well. Exceptions require a separate decision and governance review.
+
+## T02 Cargo dependencies
+
+`sightparcel-core` has no dependencies. `sightparcel-artifact` links it locally and pins three direct registry packages. The [lockfile](Cargo.lock) records all edges, crates.io sources and SHA-256 checksums. All 15 registry archives matched the lockfile during review. The default and no-default-feature artifact graphs agree on Intel and ARM macOS and x64 MSVC Windows.
+
+- `png` provides streaming write and readback without a general image processing stack or native codec. `crc32fast` already appears under `png` and checks each emitted chunk explicitly. This avoids maintaining our own CRC implementation.
+- `same-file` compares an open staging handle with the current file on Windows and Unix. A random name alone cannot prove ownership. This avoids hand-written platform bindings. See the [scope of the file guarantees](docs/decisions/0003a-png-output.md).
+- Select MIT wherever offered, including the legacy `Unlicense/MIT` choice. The optional locked Zlib package retains its own terms. No policy exceptions, vendored sources or native compression libraries were added.
+
+| Package and version | Use and resolved features | Published license expression |
+| --- | --- | --- |
+| png 0.18.1 | Direct, defaults disabled | MIT OR Apache-2.0 |
+| crc32fast 1.5.6 | Direct and via png/flate2, default, std | MIT OR Apache-2.0 |
+| cfg-if 1.0.5 | crc32fast, no features | MIT OR Apache-2.0 |
+| bitflags 2.13.2 | png, no features | MIT OR Apache-2.0 |
+| fdeflate 0.3.7 | png, no features | MIT OR Apache-2.0 |
+| flate2 1.1.11 | png, default, any_impl, miniz_oxide, runtime_detection, rust_backend | MIT OR Apache-2.0 |
+| miniz_oxide 0.8.9 and 0.9.1 | png and flate2 respectively, both default, simd, simd-adler32, with-alloc | MIT OR Zlib OR Apache-2.0 |
+| adler2 2.0.1 | Both miniz_oxide versions, no features | 0BSD OR MIT OR Apache-2.0 |
+| simd-adler32 0.3.10 | Both miniz_oxide versions and fdeflate, default, const-generics, std | MIT |
+| zlib-rs 0.6.10 | Optional flate2 edge, lock metadata lists rust-allocator and std. Inactive in the tested build graphs | Zlib |
+| same-file 1.0.6 | Direct, no features | Unlicense/MIT |
+| winapi-util 0.1.11 | Windows only, same-file, no features | Unlicense OR MIT |
+| windows-sys 0.61.2 | Windows only, winapi-util, default, Win32, Win32_Foundation, Win32_Storage, Win32_Storage_FileSystem, Win32_System, Win32_System_Console, Win32_System_SystemInformation | MIT OR Apache-2.0 |
+| windows-link 0.2.1 | Windows only, windows-sys, no features | MIT OR Apache-2.0 |
+
+The two incompatible minor lines of `miniz_oxide` produce a duplicate warning and add compile cost. Recheck when upstream requirements converge. Review with `cargo metadata --locked --format-version 1`, `cargo tree --locked --target all` and the [locked audit](scripts/README.md). The local cargo-deny 0.22.2 review used RustSec `a55cc7fefab101e5223852f9110e3f61692a139b` dated 2026-12-29T12:35:32+01:00. Each CI run records its own database revision.
+
+No separate NOTICE files were found in the locked archives. When distributing, include the complete applicable MIT copyright and permission texts from each archive, including the upstream credits in both miniz_oxide releases. Use `LICENSE-MIT`, `LICENSE-MIT.md`, `license-mit` or the simd-adler32 `LICENSE.md` as supplied. Preserve the zlib-rs `LICENSE` in any source redistribution, mark changes and credit the actual origin. Reconcile shipped packages and notices again at packaging.
+
+A local cost probe on Intel macOS 15.8.5 with Rust 1.100.1, one job and a fresh target directory took 1.25 s for the core release library, then 22.77 s to add the artifact library and its dependencies from cached archives. Two unstripped `rustc -O` probes linked a one-pixel selection and session, then the same path with PNG encoding and file publication reachable. Their sizes were 450,904 and 708,328 bytes (+257,424). These single observations cover a development build only. No host, installer, Windows size or runtime performance is implied.

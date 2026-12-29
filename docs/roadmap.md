@@ -4,7 +4,7 @@ The table describes dependencies and exit criteria. Later tasks need separate au
 
 Use the [fixture recipe](../tests/fixtures/README.md) and [measurement protocol](development/benchmark.md) for both first-device tasks and their later hardening. [Decision 0002](decisions/0002-reference-and-performance.md) keeps reference observations and measured results separate. No device gate has passed yet.
 
-The shortest path to a real result runs through T01 and T02, followed by either T02m or T02w. A single verified host unlocks T03. Each host can be hardened independently. Publishable builds, signing, format freeze and distribution require distinct decisions.
+T02 implements [bounded pixels and cancellation](decisions/0003-core-pixel-contract.md) and [static PNG output](decisions/0003a-png-output.md). Its [file and receiver checks](development/acceptance.md#t02-library-checks) leave both physical-device gates open. T03 requires a merged T02m or T02w with device success. Each host can be hardened independently. Publishable builds, signing, format freeze and distribution require distinct decisions.
 
 | ID | Task | Prerequisite | Exit criterion |
 | --- | --- | --- | --- |

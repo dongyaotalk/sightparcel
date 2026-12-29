@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/capture-core"]
-default-members = ["crates/capture-core"]
+members = ["crates/capture-core", "crates/capture-artifact"]
+default-members = ["crates/capture-core", "crates/capture-artifact"]
 
 [workspace.package]
 version = "0.1.0-dev"
