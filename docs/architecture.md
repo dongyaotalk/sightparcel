@@ -1,6 +1,6 @@
 # Architecture
 
-The two default members implement the [pixel and session contract](decisions/0003-core-pixel-contract.md) and [ordinary PNG output](decisions/0003a-png-output.md). Hosts, editing commands, directory exchange and the CLI remain planned.
+The two default members implement the [pixel and session contract](decisions/0003-core-pixel-contract.md) and [ordinary PNG output](decisions/0003a-png-output.md). The macOS host uses the non-default [FFI member](../crates/capture-ffi/Cargo.toml) for single-display selection. Other hosts, editing commands, directory exchange and the CLI remain planned.
 
 | Owner | Responsibilities |
 | --- | --- |
@@ -10,6 +10,10 @@ The two default members implement the [pixel and session contract](decisions/000
 | CLI | Only explicit file operations. No implicit capture, execution of metadata or network fetch. |
 
 Windows and future Linux expose their module tree in `src/lib.rs` with a thin `main.rs` calling `run()`. macOS uses a dedicated OS thread for Rust handles, a narrow versioned C ABI, one authoritative header and paired allocation/release. Keep panics inside the boundary. Test both C and Swift consumers. Generate bundle versions at build time from the workspace version and an explicit numeric build number. Preserve pre-release labels separately.
+
+## macOS first capture
+
+The [AppKit application](../hosts/macos/README.md) registers Control–Option–S with Carbon and offers a menu command independently. An explicit trigger checks permission and requests one ScreenCaptureKit image. The overlay uses backing pixel dimensions. The [ownership decision](decisions/0003m-macos-first-capture.md) specifies frame release, independent cancellation, thread affinity and the two final output boundaries. The worker alone touches the Rust session. AppKit publishes prepared bytes on the main thread. Separate [device evidence](development/macos-first-capture.md) determines what is verified.
 
 ## Capture lifetime
 

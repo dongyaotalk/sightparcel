@@ -24,6 +24,12 @@ cargo test --locked -p sightparcel-artifact --no-default-features
 
 Record PR and main push Actions evidence separately, including both native file jobs. Simulated permission, unsupported-link and clipboard results cover program behavior only. Desktop acquisition, real clipboard transfers, external decoders, crash recovery and hardware timings remain unverified.
 
+## T02m evidence boundary
+
+Follow the [Intel run sheet](macos-first-capture.md). Verify local native Rust, C and Swift calls and both Mac CI job architectures independently. Run the permission-free harnesses only on matching hardware. Build-only slices, registration success, injected input and live Carbon events are distinct observations. Check that one external process reads the published bytes and executes a paste, and that an independent file read matches the expected selected region.
+
+Bind the device run to the source commit and signed test executable digest. Reconcile changed files through the final PR and main commit in the external receipt. If any behavior changed, repeat the affected device trials before counting T02m as a prerequisite.
+
 ## First device
 
 Use a synthetic diagram with a one-pixel grid, alpha transitions, known colors and a changing frame number. Record the exact tested commit and build, OS, CPU, RAM, display setup, permission state, clock and toolchain. Start with a single physical display on Intel macOS or Windows 11 x64. Test static and moving content in separate groups of at least 30 normal warm triggers per resolution.

@@ -106,6 +106,14 @@ name = "sightparcel-core"
 version = "0.1.0-dev"
 
 [[package]]
+name = "sightparcel-ffi"
+version = "0.1.0-dev"
+dependencies = [
+ "sightparcel-artifact",
+ "sightparcel-core",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

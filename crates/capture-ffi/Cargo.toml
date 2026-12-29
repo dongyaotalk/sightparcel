@@ -1,0 +1,18 @@
+[package]
+name = "sightparcel-ffi"
+description = "Internal C ABI for the SightParcel macOS host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Keep the host's -lsightparcel_ffi link name stable. Rust tests import the rlib.
+name = "sightparcel_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+sightparcel-core = { path = "../capture-core" }
+sightparcel-artifact = { path = "../capture-artifact", default-features = false }
