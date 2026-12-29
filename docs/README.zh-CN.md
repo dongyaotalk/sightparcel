@@ -1,0 +1,38 @@
+# SightParcel · 视笺
+
+**截取所见，留作素材。** · [English](../README.md)
+
+视笺是一款开发中的轻量本地桌面截图工具。第一个目标是按下快捷键，在单块屏幕上框选内容，再把像素准确地粘贴到另一个应用。保存普通 PNG 同样是基本操作。标注、可编辑副本与悬浮贴图会分阶段加入。
+
+**开发中 · 0.1.0-dev**
+
+目前仓库只有 Rust 工作区骨架、设计文档和自动化检查。还没有可运行的桌面应用或下载包。各平台的验证状态见[支持矩阵](platform-support.md)。
+
+## 计划中的使用方式
+
+1. 主动触发截图，拖动选区。提交前按 Esc 可取消。
+2. 复制选区或保存新的 PNG。日常截图在本机完成，无需账号。
+3. 要保留选区原图和编辑记录时，单独保存可编辑副本。分享前查看最终导出的画面。
+
+Windows 与 macOS 原生宿主负责权限、窗口及剪贴板。[Rust 核心](../crates/capture-core/src/lib.rs)负责有资源上限的像素处理和编辑状态。[可选交换格式](architecture.md#captureartifact-01)独立演进。
+
+## 本地验证
+
+准备 Git、Python 3.11 及以上版本、rustup 与[指定版本的 Rust](../rust-toolchain.toml)。在仓库根目录执行对应命令。
+
+```sh
+bash scripts/check.sh
+```
+
+```powershell
+pwsh -File scripts/check.ps1
+```
+
+初始 Rust 包尚无功能测试。Python 测试覆盖合并规则与任务范围。单独的依赖审计命令见[检查说明](../scripts/README.md)。
+
+## 项目入口
+
+- [产品范围](product.md) · [架构](architecture.md) · [决策记录](decisions/0001-project-boundaries.md)
+- [开发路线](roadmap.md) · [真机验收](development/acceptance.md) · [CI 规则](development/ci-policy.md)
+- [参与开发](../CONTRIBUTING.md) · [Issue 与 PR 流程](../WORKFLOW.md) · [安全](../SECURITY.md)
+- [变更记录](../CHANGELOG.md) · [MIT 许可](../LICENSE) · [声明](../NOTICE.md) · [参考来源](../THIRD_PARTY.md)

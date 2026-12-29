@@ -1,0 +1,179 @@
+name: CI
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      fs_windows_required: ${{ steps.select.outputs.fs_windows_required }}
+      fs_macos_required: ${{ steps.select.outputs.fs_macos_required }}
+      win_required: ${{ steps.select.outputs.win_required }}
+      mac_x64_required: ${{ steps.select.outputs.mac_x64_required }}
+      mac_arm64_required: ${{ steps.select.outputs.mac_arm64_required }}
+      linux_required: ${{ steps.select.outputs.linux_required }}
+      mac_ocr: ${{ steps.select.outputs.mac_ocr }}
+      mac_recording: ${{ steps.select.outputs.mac_recording }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: policy
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - id: select
+        working-directory: tree
+        run: python3 ../policy/scripts/ci_plan.py plan
+      - name: Run the original policy tests separately on PRs
+        if: github.event_name == 'pull_request'
+        working-directory: policy
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_policy.py
+          python3 -m unittest discover -s scripts/tests -p test_contract.py
+
+  contract:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: policy
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - working-directory: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ../policy/scripts/check_pr_contract.py
+
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: policy
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - name: Toolchain, default members and policy tests
+        env:
+          SIGHTPARCEL_TREE: ${{ github.workspace }}/tree
+        run: |
+          (cd tree && rustup show active-toolchain)
+          bash policy/scripts/check.sh --bootstrap-schema
+      - name: Licenses, sources and RustSec advisories
+        working-directory: tree
+        run: |
+          set -euo pipefail
+          archive=cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$archive"
+          echo "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/${archive%.tar.gz}:$PATH"
+          cargo deny --version
+          cargo deny --locked --all-features --config ../policy/deny.toml check
+          git -C "${CARGO_HOME:-$HOME/.cargo}"/advisory-dbs/advisory-db-* log -1 --format='RustSec %H %cI'
+
+  fs_windows:
+    needs: plan
+    if: needs.plan.outputs.fs_windows_required == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: fs_windows
+
+  fs_macos:
+    needs: plan
+    if: needs.plan.outputs.fs_macos_required == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: fs_macos
+
+  win:
+    needs: plan
+    if: needs.plan.outputs.win_required == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: win
+
+  mac_x64:
+    needs: plan
+    if: needs.plan.outputs.mac_x64_required == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: mac_x64
+      ocr: ${{ needs.plan.outputs.mac_ocr == 'true' }}
+      recording: ${{ needs.plan.outputs.mac_recording == 'true' }}
+
+  mac_arm64:
+    needs: plan
+    if: needs.plan.outputs.mac_arm64_required == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: mac_arm64
+      ocr: ${{ needs.plan.outputs.mac_ocr == 'true' }}
+      recording: ${{ needs.plan.outputs.mac_recording == 'true' }}
+
+  linux:
+    needs: plan
+    if: needs.plan.outputs.linux_required == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: linux
+
+  merge-check:
+    name: merge-check
+    if: always()
+    needs: [plan, core, contract, fs_windows, fs_macos, win, mac_x64, mac_arm64, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: policy
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: python3 policy/scripts/ci_plan.py gate

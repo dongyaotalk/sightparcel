@@ -1,0 +1,40 @@
+name: Candidate verification
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Approved full commit SHA on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate }}
+    steps:
+      - name: Require dispatch from main and a commit ID
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: policy
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git -C policy merge-base --is-ancestor "$CANDIDATE_SHA" "$GITHUB_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - working-directory: candidate
+        run: python3 ../policy/scripts/ci_plan.py candidate

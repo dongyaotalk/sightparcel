@@ -1,0 +1,89 @@
+name: Platform
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+      ocr:
+        type: boolean
+        default: false
+      recording:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: >-
+      ${{ fromJSON('{"fs_windows":"windows-2025","fs_macos":"macos-15","win":"windows-2025","mac_x64":"macos-15-intel","mac_arm64":"macos-15","linux":"ubuntu-24.04"}')[inputs.platform] }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - name: Native file tests or host build
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          OCR: ${{ inputs.ocr }}
+          RECORDING: ${{ inputs.recording }}
+        run: |
+          set -euo pipefail
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          echo "Rust host $host on $RUNNER_ARCH"
+          case "$PLATFORM" in
+            fs_windows|fs_macos)
+              cargo test --locked -p sightparcel-artifact
+              cargo test --locked -p sightparcel-artifact --no-default-features
+              if [[ -f crates/capture-cli/Cargo.toml ]]; then
+                cargo test --locked -p sightparcel-cli
+              fi
+              ;;
+            win|linux)
+              if [[ "$PLATFORM" == win ]]; then
+                target=x86_64-pc-windows-msvc
+                package=sightparcel-win
+              else
+                target=x86_64-unknown-linux-gnu
+                package=sightparcel-linux
+              fi
+              [[ "$host" == "$target" ]]
+              cargo clippy --locked -p "$package" --target "$target" --all-targets -- -D warnings
+              cargo test --locked -p "$package" --target "$target"
+              cargo build --locked -p "$package" --target "$target" --release
+              cargo test --locked -p "$package" --target "$target" --all-features
+              ;;
+            mac_x64|mac_arm64)
+              target=x86_64-apple-darwin
+              if [[ "$PLATFORM" == mac_arm64 ]]; then target=aarch64-apple-darwin; fi
+              rustup target add "$target"
+              args=(--target "$target")
+              if [[ "$host" == "$target" ]]; then
+                args+=(--run-tests)
+              else
+                echo "Cross build only for $target"
+              fi
+              if [[ -d hosts/macos ]]; then
+                bash scripts/build_macos.sh "${args[@]}"
+                if [[ "$OCR" == true ]]; then
+                  bash scripts/build_macos.sh "${args[@]}" --feature ocr
+                fi
+                if [[ "$RECORDING" == true ]]; then
+                  bash scripts/build_macos.sh "${args[@]}" --feature recording
+                fi
+              else
+                cargo build --locked -p sightparcel-ffi --target "$target"
+                if [[ "$host" == "$target" ]]; then
+                  cargo test --locked -p sightparcel-ffi --target "$target"
+                fi
+              fi
+              ;;
+            *) exit 1 ;;
+          esac

@@ -1,0 +1,32 @@
+# Architecture
+
+The workspace currently contains only the empty `sightparcel-core` library. The following boundaries guide subsequent tasks.
+
+| Owner | Responsibilities |
+| --- | --- |
+| Core · Rust | Safe geometry, checked buffers, pixel operations, commands, budgets, session state and cancellation. No I/O, native handles or UI. |
+| Artifact · Rust | Bounded PNG output first. Later add optional directory validation and explicit import/export. Use reviewed codecs and hash implementations. |
+| Native hosts | Windows Win32/DXGI and macOS AppKit/ScreenCaptureKit own frames, consent, overlay, clipboard and pins. UI work stays on the UI thread. |
+| CLI | Only explicit file operations. No implicit capture, execution of metadata or network fetch. |
+
+Windows and future Linux expose their module tree in `src/lib.rs` with a thin `main.rs` calling `run()`. macOS uses a dedicated OS thread for Rust handles, a narrow versioned C ABI, one authoritative header and paired allocation/release. Keep panics inside the boundary. Test both C and Swift consumers. Generate bundle versions at build time from the workspace version and an explicit numeric build number. Preserve pre-release labels separately.
+
+## Capture lifetime
+
+Only one acquisition may be active. Bind each operation to a generation, operation ID, display topology epoch and immutable edit snapshot. Normalize the selection into its own compact storage. Drop full frames and any views retaining them before editing, pinning or output. A topology change invalidates the old frame.
+
+Prepare the output under a budget. Decide cancellation versus commit in one serialized transition. Cancellation before commit has no visible output. Once commit wins, report the actual outcome. Never overwrite an existing file. Clipboard formats may partially succeed, so list successful formats and report a cleared clipboard accurately. File, pin and clipboard commits are independent.
+
+Use checked half-open pixel rectangles with a top-left origin. Distinguish logical screen coordinates, native display pixels and view zoom. Start with one display. Require separate evidence for scaling, seams, rotation, frame timing and color conversion. Reject unsupported HDR or wide-gamut input unless conversion is verified.
+
+## CaptureArtifact 0.1
+
+This is a proposed development format. No reader, writer, schema or compatibility promise ships at bootstrap. PNG remains the everyday output.
+
+- Reserve a fresh `.capart` directory exclusively. Write `resources/<lowercase-sha256>.png`, then `manifest.json` and finally an exclusive empty `COMMITTED` marker. Reject incomplete directories. Open components relative to a selected root handle without following links or reparse points. Hash and decode the same bounded bytes.
+- The UTF-8 manifest names `capture-artifact` and `format_version` of `0.1`. Reject duplicate keys and trailing content. Validate structure, resource lengths and hashes, dimensions, references, derivation graph and geometry before checking supported features. Distinguish invalid data from valid unsupported features.
+- Give each history an `artifact_id` and each revision its own `revision_id`, both UUIDv4. Increment the positive revision counter on edits. Preserve identity on byte-for-byte copies. A new branch starts a new history. Reject conflicts, cycles and stale derivations.
+- Keep one immutable selected source in straight RGBA8 sRGB, clear RGB at zero alpha and record conversion confidence. Store a pixel crop and ordered annotations in source coordinates at 1/16 pixel precision. Derived resources identify the input, recipe and current revision. Reject unknown required features.
+- A local editable copy may retain the source, hidden layers and future OCR. A flattened share carries only the rendered result and minimal necessary metadata. Inspect decoded pixels and file contents for leakage. Do not persist user paths, device IDs, window titles or unused screen regions.
+
+Initial limits to validate include 32 MiPixels per canvas, 32,768 pixels per side, 384 MiB of live CPU buffers, 2 MiB of manifest at depth 32, 128 resources and 512 MiB total encoded data with 160 MiB per item. Check peak input, output and scratch allocations together. Bound work and deadlines independently. Measure native and GPU memory separately.

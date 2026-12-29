@@ -1,0 +1,37 @@
+# Development roadmap
+
+The table describes dependencies and exit criteria. Only B00 is in scope for bootstrap. Later tasks need separate authorization and evidence. T01 reads the initial main push and active protections directly. There is no B00 pull request.
+
+The shortest path to a real result runs through T01 and T02, followed by either T02m or T02w. A single verified host unlocks T03. Each host can be hardened independently. Publishable builds, signing, format freeze and distribution require distinct decisions.
+
+| ID | Task | Prerequisite | Exit criterion |
+| --- | --- | --- | --- |
+| B00 | bootstrap | Approved identity, root, license and remote scope | Workspace, governance, CI and remote readback |
+| T01 | evidence-baseline | B00 remote initialization and active protection | Verify initial push, reference snapshots, synthetic inputs and timing rules |
+| T02 | bounded-pixel-core | T01 | Pixel budgets, cancellation, commit state and ordinary PNG output |
+| T02m | macos-first-capture | T02 and Intel Mac | Single-display selection, dedicated capture thread and external paste |
+| T02w | windows-first-capture | T02 and Windows 11 x64 | Single-display capture, DPI, two clipboard formats and partial failure |
+| T03 | artifact-directory-v1 | Either T02m or T02w merged with device success | Development format 0.1 directory and semantic validation |
+| T04 | artifact-cli | T03 | File import, export and verified share output |
+| T05 | windows-capture | T02w | Recovery, latency and 100-cycle resource checks |
+| T06 | macos-capture-ffi | T02m | ABI, Intel regression, ARM build, consent and release evidence |
+| T07a | core-edit-artifact | T04 | Bounded editing, undo and independent directory reader |
+| T07b | macos-edit | T07a and T06, Intel Mac | Edit, reopen and share via the common core |
+| T07c | windows-edit | T07a and T05, Windows device | Edit, reopen and share via the common core |
+| T08a | core-pin-model | T07a | Shared selections, view state and quota tests |
+| T08b | macos-pin | T08a and T07b, Mac device | Pin behavior across spaces and frame release |
+| T08c | windows-pin | T08a and T07c, Windows device | Pin window order and frame release |
+| T09a | core-display-color | T08a | Geometry, timing, color conversion and sample rules |
+| T09b | macos-display-color | T09a and T08b, Mac displays | Verify seams, sampling and limitations |
+| T09c | windows-display-color | T09a and T08c, Windows displays | Verify seams, sampling and limitations |
+| R01 | developer-preview | T09b and T09c by default | Usability, independent readback, P3 and per-target decision. Single-platform source preview needs separate approval |
+| T10 | bounded-scroll-stitch | R01 and T09b or T09c for the chosen host | Bounded vertical scrolling on one platform |
+| T11 | portable-exchange | R01, T03, T04 and demonstrated need | Constrained ZIP and independent reader extension |
+| T12 | offline-ocr | T11 and T07b or T07c for the chosen host, deployable provider | Offline recognition, input snapshot and revision checks on one platform |
+| T13 | optional-recording | R01 and T09b or T09c for the chosen host, explicit approval | Visible silent clip and cancellable save on one platform |
+| T14 | linux-portal | R01 and a real Linux use case and device | Verify user-selected portal capture and bounded import |
+| T15 | optional-automation | T11 and a need beyond the CLI | Evaluate file-only automation, including a decision to defer |
+| R02 | release-candidate | R01 merged and chosen extensions merged or explicitly deferred | Revalidate feature combinations, resources, compatibility and limits |
+| R03 | release-authorized | Accepted R01 or R02 and approved version and Phase A scope | Version PR, final commit recheck and internal evidence |
+
+Candidate reports may record a no-go. Phase A stops before external distribution. If approved separately, prepare the exact artifacts and verify hashes, signatures and installation. Phase B requires authorization for those final bytes. Never rebuild under an earlier approval.
