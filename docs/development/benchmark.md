@@ -1,0 +1,65 @@
+# Capture measurement protocol
+
+T01 defines a protocol and verifies the arithmetic with synthetic input. **All capture measurements are N/A.** The [summary script](../../scripts/bench_capture.py) reads existing records. It has no desktop control or capture functions.
+
+## Plan a paired run
+
+1. Register the trial IDs, expected outcomes, device configuration, stimulus, crop and trigger order before collecting data. Keep a private run sheet. Assign new IDs for retries and reconcile every ID with the exported rows before reporting. The script cannot detect a row that was never exported.
+2. On a single display, pair the same [test patterns](../../tests/fixtures/README.md), pixel crop, permission state and target application across three builds. **S0** identifies one approved reference by source SHA or exact package hash and edition. Keep the upstream Zig and Windows C++ lines distinct. **B0** identifies the same device's OS capture tool or another approved control. The **candidate** identifies the new implementation by build and commit. Record unavailable comparisons as N/A. Avoid running unreviewed software.
+3. Plan separate 1920×1080 and 3840×2160 groups. Confirm native pixels at 1:1. Alternate the order of the available builds within each pair to limit warm-up bias. Record pair indices in the private run sheet. Split warm/cold, static/dynamic, menu/hotkey and clipboard/save. Never combine different hardware, builds, permissions, resolutions or format sets. Give a changed configuration a new device or build code.
+4. Register at least 30 normal triggers **per claimed condition**. First-device acceptance requires at least one actual resolution with 30 warm static and 30 warm dynamic triggers, external paste plus saved PNG verification. Record other conditions as untested. At hardening and preview include all claimed conditions, cold starts, and a separate 100-cycle retention check. See [acceptance](acceptance.md).
+
+### Run sheet
+
+| Record | Required detail |
+| --- | --- |
+| Configuration | Anonymous device code, OS/build, native architecture, CPU, RAM, GPU, display size and pixel mode, scale/DPI, rotation, color profile, HDR and refresh rate |
+| Build | Source SHA, artifact hash, edition/features, target, native or translated, toolchain, command and flags, strip/LTO, compressed and installed bytes, signing and packaging state |
+| Input | Pattern, seed, decoded hash, changing-frame sequence and cadence, crop, cursor policy, permission state and hotkey or menu |
+| Timing | One monotonic clock domain, source and units, synchronization method, probe overhead, polling interval, estimated error, deadline and paste destination code |
+| Resources | Per-stage acquisition, encoding, copy and commit spans, full-frame copy count, explicit buffer reservations and peaks, CPU/GPU use, idle and end-of-loop measurements |
+| Memory | macOS physical footprint and RSS separately, Windows working set and committed bytes separately. Record units, sampling method, baseline, peak and final values |
+| Outcome | Expected and actual status, each prepared and transferred format, independently decoded pixel check, paste outcome, save outcome, failure code and retry ID |
+
+Keep raw timings and resource traces private. Use anonymous short codes in the input. Never collect window titles, paths, user identifiers or real screen content. Separate codec or allocation microbenchmarks from end-to-end interaction. A format-ready delta can include scheduling and conversion. Use separate spans to isolate encoding or copying. If a control hides internal stages, retain its observable metrics and missing values in the run sheet. Do not invent timestamps to feed the parser.
+
+## Trial file
+
+Use one UTF-8 JSON array of objects or a CSV file with one header. Both require exactly the columns below. Unreached or inapplicable values are empty CSV cells or JSON null. Times are nonnegative integer **microseconds** on the same monotonic clock, at most 2^63−1. The following tiny values are arithmetic examples only.
+
+```csv
+trial_id,device,platform,build,resolution,temperature,scene,trigger,action,formats,expected,status,reason,readback,t_launch,t_ready,t_trigger,t_frame,t_visible,t_interactive,t_confirm,t_png,t_dibv5,t_commit,t_read,t_paste
+t5,mac01,macos-x64,synthetic,1920x1080,warm,static,hotkey,copy,png,success,success,,ok,,,100,101,105,140,200,201,,201,205,250
+t6,mac01,macos-x64,synthetic,1920x1080,warm,static,hotkey,copy,png,success,timeout,no_frame,not_run,,,100,,,,,,,,,
+t7,mac01,macos-x64,synthetic,1920x1080,warm,static,hotkey,copy,png,cancelled,cancelled,escape,not_run,,,100,,,,,,,,,
+```
+
+```sh
+python3 scripts/bench_capture.py trials.csv
+python3 scripts/bench_capture.py trials.json
+python3 -m unittest discover -s scripts/tests -p test_bench_capture.py
+```
+
+- `trial_id` is globally unique within the input. Use 1–96 characters for this ID and for `device`, `platform` and `build`. Start with an ASCII letter or digit. Subsequent characters may also include dots, hyphens and underscores. The three codes reference the run sheet.
+- Group by those three codes, `resolution` in WIDTHxHEIGHT pixels, `temperature` (cold/warm), `scene` (static/dynamic), `trigger` (hotkey/menu), `action` (copy/save), `formats` (png/png+dibv5) and `expected`. Use PNG for saves. The dual clipboard path requires both formats.
+- Set `expected` to `success` for every normal trigger. Planned cases use `cancelled`, `denied` or `fault:STATUS:REASON` with a precise predeclared error, partial, timeout, read_failed or paste_failed outcome. For example, `fault:error:disk_full` matches only that failure. Record unexpected results without reclassifying the plan.
+- `status` is success, cancelled, denied, partial, timeout, read_failed, paste_failed, error or crash. Supply a lowercase reason code on every failure and leave it empty on success. Use `readback` of `ok` only for complete independent readback, `failed` for a read_failed trial, or `not_run` when a complete check could not be attempted. On a partial clipboard transfer also record exactly which formats survived and their separate readback in the run sheet.
+
+### Stage order and deltas
+
+| Fields | Meaning | Reported origin |
+| --- | --- | --- |
+| `t_launch`, `t_ready` | Cold process start and ready for a hotkey. Leave both empty for warm trials | Startup from launch |
+| `t_trigger`, `t_frame` | Trigger and first valid frame | Frame from trigger |
+| `t_visible`, `t_interactive` | Complete frozen content visible, then drag selection accepted. An empty overlay does not count | Overlay and interactive from trigger |
+| `t_confirm`, `t_png`, `t_dibv5` | Selection confirmation and each requested format ready. Formats may finish in either order | Each format from confirmation |
+| `t_commit`, `t_read` | Commit finished and all required formats read and verified independently. For save use the published file and an independent decoder | Commit and external read from confirmation |
+| `t_paste` | Actual successful paste into the other application, checked separately from clipboard ownership | Paste from confirmation, copy only |
+
+Every row requires a trigger. Record the reached prefix on failures and leave later milestones empty. Record a failed launch separately if no trigger was possible. All applicable milestones are mandatory on success. A partial commit still needs the format preparation times and commit end. One malformed trial invalidates the input. A parser exit of zero indicates a valid report even if every measurement failed.
+
+## Interpret the JSON
+
+For `normal` groups divide full successes by all normal triggers, including unexpected denial, cancellation, timeout, crashes, partial output and read/paste failure. Report counts, reasons and completion rate. Compute latency only from fully successful trials. Sort each metric and take rank ceil(p × n / 100) starting at 1, with minimum and maximum. With no successes `latency_us` is null (N/A). The synthetic 27/30 CLI check gives 0.9 completion, three timeouts and p95 at item 26 of 27. For 30/30 p95 is item 29. The three-row example above gives one success in two normal attempts and one matched planned cancellation.
+
+For `planned` groups report matched and mismatched outcomes and the expected-result rate separately. Always check external side effects, privacy and resource release independently. A matching status alone cannot prove that a cancellation was safe. Compare results with the predeclared [device criteria](acceptance.md) before making any claim.
