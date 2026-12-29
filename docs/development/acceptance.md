@@ -6,6 +6,24 @@ The [bootstrap readback](baseline.md#bootstrap-readback) records the root SHA, p
 
 Use the [paired measurement protocol](benchmark.md) and [original patterns](../../tests/fixtures/README.md). Retain the registration sheet, failed attempts, commands, raw results and clock uncertainty privately. Publish only approved anonymous summaries. Separate build results, native harnesses and observed interactions in the [platform matrix](../platform-support.md).
 
+## T02 library checks
+
+Run `cargo test --locked -p sightparcel-core -p sightparcel-artifact` and the [standard checks](../../scripts/README.md). On each of Windows and macOS also run both commands below against the same revision.
+
+```sh
+cargo test --locked -p sightparcel-artifact
+cargo test --locked -p sightparcel-artifact --no-default-features
+```
+
+| Evidence | Required observation |
+| --- | --- |
+| Core | Signed edges and padded input, normalization and blend rounding, compact crop lifetime, bounded allocation, checked counters and rejected stale callbacks |
+| Simulated clipboard | A winning cancellation leaves the old contents intact. A winning clear reports the exact surviving formats or a cleared failure, even after late cancellation |
+| PNG | Checked lengths, order, CRC and EOF, row-by-row equality, independent full-frame test decode with the same library, maximum side lengths, insufficient peak budget and mid-stream cancellation |
+| Native file tests | New file matches prepared bytes, one concurrent winner, existing destinations and replacements survive, interrupted writes and cancelled saves leave no published image. Check actual directory contents. Unix also tests symlink refusal |
+
+Record PR and main push Actions evidence separately, including both native file jobs. Simulated permission, unsupported-link and clipboard results cover program behavior only. Desktop acquisition, real clipboard transfers, external decoders, crash recovery and hardware timings remain unverified.
+
 ## First device
 
 Use a synthetic diagram with a one-pixel grid, alpha transitions, known colors and a changing frame number. Record the exact tested commit and build, OS, CPU, RAM, display setup, permission state, clock and toolchain. Start with a single physical display on Intel macOS or Windows 11 x64. Test static and moving content in separate groups of at least 30 normal warm triggers per resolution.

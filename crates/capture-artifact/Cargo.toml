@@ -1,0 +1,15 @@
+[package]
+name = "sightparcel-artifact"
+description = "Bounded PNG output and no-clobber publication for SightParcel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sightparcel-core = { path = "../capture-core" }
+png = { version = "=0.18.1", default-features = false }
+crc32fast = "=1.5.6"
+same-file = "=1.0.6"
