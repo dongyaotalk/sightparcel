@@ -2,21 +2,38 @@
 
 ## Bootstrap
 
-Verify the root commit belongs to main, its GitHub Actions push succeeded, the claimed label exists and the active main policy matches [the workflow](../../WORKFLOW.md). Record actual job names, the Actions source and protection readback. This is the sole task without an earlier PR. T01 must recheck that evidence before claiming a task.
+The [bootstrap readback](baseline.md#bootstrap-readback) records the root SHA, push checks, claimed label and protection settings verified before T01. B00 is the sole initial commit without a PR.
+
+Use the [paired measurement protocol](benchmark.md) and [original patterns](../../tests/fixtures/README.md). Retain the registration sheet, failed attempts, commands, raw results and clock uncertainty privately. Publish only approved anonymous summaries. Separate build results, native harnesses and observed interactions in the [platform matrix](../platform-support.md).
 
 ## First device
 
 Use a synthetic diagram with a one-pixel grid, alpha transitions, known colors and a changing frame number. Record the exact tested commit and build, OS, CPU, RAM, display setup, permission state, clock and toolchain. Start with a single physical display on Intel macOS or Windows 11 x64. Test static and moving content in separate groups of at least 30 normal warm triggers per resolution.
 
 1. Trigger, acquire, select and paste into another application. Decode and compare dimensions and pixels externally. Save a new PNG and repeat the comparison.
-2. Verify denied and revoked permission, Esc before commit, late completion, existing destinations and clipboard failures. Record intentional fault cases separately.
+2. Verify denied and revoked permission, Esc during acquisition, rapid retrigger, late callbacks, existing destinations, staging failures, clipboard failures and both orders of cancellation versus commit. Confirm the actual external state after each case. Record intentional fault cases separately.
 3. Confirm that no unselected frame remains reachable. Measure steady and peak resources, including native allocations. At hardening, repeat capture, cancel, copy and close 100 times.
 4. Record successes divided by all normal triggers. Timeouts, partial copies, wrong pixels and external readback failures remain in the denominator. Use nearest-rank p50 and p95 on successes only. With no successes record N/A.
 
 Each required group needs all normal attempts to succeed. Unexplained failures, wrong pixels, retained full screens, unauthorized side effects and actions after a winning cancellation block acceptance. Fix and retest the full group. Record any post-merge behavior change against the final squash commit.
+
+## Device receipt
+
+For each condition report the tested commit, build digest, normal successes/attempts, failure counts by reason, planned matches/attempts, successful min/p50/p95/max and a readback verdict. Include scope limitations and separate functional pass/fail from timing met/missed/unmeasured. Timeouts, unexpected cancellation or denial, partial output and failed paste all count against completion. With no complete successes use N/A for latency. Do not average percentiles across groups.
+
+T02m and T02w each record their own first-device result. Before using it for T03, link the merged commit and recheck the tested behavior against that tree. T06 and T05 repeat the original protocol on their respective hosts. Expand samples near a boundary. Keep the original target when investigating any miss. A timing exception needs documented analysis and explicit acceptance of the limitation.
 
 ## Candidate targets
 
 These are goals, with no measurements yet. For 1080p and 4K respectively, aim for p95 at most 120/180 ms from hotkey to frozen overlay and 150/300 ms from selection to external clipboard readback. Measure file output separately. Cold startup targets p95 at most one second. Track idle polling, memory, copy count and frame intervals. Document and obtain acceptance of any timing shortfall independently of functional results.
 
 For a preview, test reopening, changing an arrow, exporting flattened pixels and reading the directory independently. Exchange in both directions before claiming two-platform compatibility. Keep untested configurations out of the supported set.
+
+| Other candidate targets | Measurement |
+| --- | --- |
+| 60 Hz interaction | Drag/zoom frame interval p95 at most 16.7 ms |
+| Idle | No capture polling over 60 s and 10 min, mean CPU below 1% of one core and private memory or physical footprint at most 64 MiB |
+| Peak and lifetime | Aim for at most two full copies. Track native and GPU allocations separately. At 100 cycles require no crash or deadlock and at most 10 MiB growth from steady state or explain a bounded cache |
+| Lite size | Windows standalone release executable at most 8 MiB and single-architecture compressed Mac app at most 12 MiB. Record raw size, signing and system dependencies separately |
+
+These targets have no device results yet. Investigate repeated regressions over 20% or budget overruns before expanding features.

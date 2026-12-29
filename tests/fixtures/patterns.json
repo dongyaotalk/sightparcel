@@ -1,0 +1,14 @@
+{
+  "seed": 20261229,
+  "grid_spacing": 32,
+  "repeat_period": 64,
+  "patterns": [
+    {"name": "grid-1080p-0", "kind": "grid", "width": 1920, "height": 1080, "frame": 0},
+    {"name": "grid-1080p-1", "kind": "grid", "width": 1920, "height": 1080, "frame": 1},
+    {"name": "grid-4k-0", "kind": "grid", "width": 3840, "height": 2160, "frame": 0},
+    {"name": "grid-4k-1", "kind": "grid", "width": 3840, "height": 2160, "frame": 1},
+    {"name": "gradient", "kind": "gradient", "width": 256, "height": 256},
+    {"name": "portrait", "kind": "rotate", "width": 96, "height": 160, "origin": [-160, -48], "clockwise": 90},
+    {"name": "repeated-rows", "kind": "scroll", "width": 256, "height": 4096}
+  ]
+}
