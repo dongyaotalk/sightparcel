@@ -13,7 +13,7 @@ struct PixelSize: Equatable {
         self.height = height
     }
 
-    // Unflipped AppKit view in points -> top-left half-open native pixel box.
+    // Unflipped AppKit view in points -> top-left half-open box in the captured image.
     func selection(_ drag: CGRect, in view: CGSize) -> CGRect? {
         guard view.width.isFinite, view.height.isFinite, view.width > 0, view.height > 0,
               drag.minX.isFinite, drag.maxX.isFinite, drag.minY.isFinite, drag.maxY.isFinite else { return nil }
