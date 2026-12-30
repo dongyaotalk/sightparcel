@@ -1,0 +1,62 @@
+name: Daily macOS verification
+on:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-compat-main
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      fs_macos: ${{ steps.select.outputs.fs_macos }}
+      mac_x64: ${{ steps.select.outputs.mac_x64 }}
+      mac_arm64: ${{ steps.select.outputs.mac_arm64 }}
+      mac_ocr: ${{ steps.select.outputs.mac_ocr }}
+      mac_recording: ${{ steps.select.outputs.mac_recording }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_plan.py macos
+
+  fs_macos:
+    needs: plan
+    if: needs.plan.outputs.fs_macos == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: fs_macos
+
+  mac_x64:
+    needs: plan
+    if: needs.plan.outputs.mac_x64 == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: mac_x64
+      ocr: ${{ needs.plan.outputs.mac_ocr == 'true' }}
+      recording: ${{ needs.plan.outputs.mac_recording == 'true' }}
+
+  mac_arm64:
+    needs: plan
+    if: needs.plan.outputs.mac_arm64 == 'true'
+    uses: ./.github/workflows/platform.yml
+    with:
+      platform: mac_arm64
+      ocr: ${{ needs.plan.outputs.mac_ocr == 'true' }}
+      recording: ${{ needs.plan.outputs.mac_recording == 'true' }}

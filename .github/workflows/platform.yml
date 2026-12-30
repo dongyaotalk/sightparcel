@@ -36,6 +36,7 @@ jobs:
           RECORDING: ${{ inputs.recording }}
         run: |
           set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           host=$(rustc -vV | sed -n 's/^host: //p')
           echo "Rust host $host on $RUNNER_ARCH"
           case "$PLATFORM" in
@@ -63,13 +64,9 @@ jobs:
             mac_x64|mac_arm64)
               target=x86_64-apple-darwin
               if [[ "$PLATFORM" == mac_arm64 ]]; then target=aarch64-apple-darwin; fi
+              [[ "$host" == "$target" ]]
               rustup target add "$target"
-              args=(--target "$target")
-              if [[ "$host" == "$target" ]]; then
-                args+=(--run-tests)
-              else
-                echo "Cross build only for $target"
-              fi
+              args=(--target "$target" --run-tests)
               if [[ -d hosts/macos ]]; then
                 bash scripts/build_macos.sh "${args[@]}"
                 if [[ "$OCR" == true ]]; then
@@ -80,9 +77,7 @@ jobs:
                 fi
               else
                 cargo build --locked -p sightparcel-ffi --target "$target"
-                if [[ "$host" == "$target" ]]; then
-                  cargo test --locked -p sightparcel-ffi --target "$target"
-                fi
+                cargo test --locked -p sightparcel-ffi --target "$target"
               fi
               ;;
             *) exit 1 ;;
