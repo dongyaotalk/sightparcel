@@ -61,3 +61,7 @@ For a preview, test reopening, changing an arrow, exporting flattened pixels and
 | Lite size | Windows standalone release executable at most 8 MiB and single-architecture compressed Mac app at most 12 MiB. Record raw size, signing and system dependencies separately |
 
 Keep the measured resolution, input method and sampling interval with each result. Investigate repeated regressions over 20% or budget overruns before expanding features.
+
+## T06 checks
+
+Use the [native ABI decision](../decisions/0007-macos-native-ffi.md) and [Intel regression record](macos-first-capture.md#t06-intel-regression). Require the checked C layout, byte bounds, one-shot transfer and token ownership tests in both native jobs. Verify a live owner blocked in a job can receive cancellation during shutdown and that a later worker gets a fresh session. Keep the consent, in-flight quit, pixel-exact receiver, no-overwrite, failure injection and retention traces tied to the signed local device test build. Do not attribute its measured footprint to the ordinary app or the entire graphics subsystem.

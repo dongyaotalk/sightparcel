@@ -13,7 +13,7 @@ Windows and future Linux expose their module tree in `src/lib.rs` with a thin `m
 
 ## macOS first capture
 
-The [AppKit application](../hosts/macos/README.md) registers Control–Option–S with Carbon and offers a menu command independently. An explicit trigger checks permission and requests one ScreenCaptureKit image. The overlay uses backing pixel dimensions. The [ownership decision](decisions/0003m-macos-first-capture.md) specifies frame release, independent cancellation, thread affinity and the two final output boundaries. The worker alone touches the Rust session. AppKit publishes prepared bytes on the main thread. Separate [device evidence](development/macos-first-capture.md) determines what is verified.
+The [AppKit application](../hosts/macos/README.md) registers Control–Option–S with Carbon and offers a menu command independently. An explicit trigger checks permission and requests one ScreenCaptureKit image. The overlay uses backing pixel dimensions. The [ownership decision](decisions/0003m-macos-first-capture.md) specifies frame release, independent cancellation, thread affinity and the two final output boundaries. The worker alone touches the Rust session. AppKit publishes prepared bytes on the main thread. The [T06 decision](decisions/0007-macos-native-ffi.md) records single-use transfer, epoch checks, shutdown and separate selection layers. Separate [device evidence](development/macos-first-capture.md) determines what is verified.
 
 ## Capture lifetime
 
