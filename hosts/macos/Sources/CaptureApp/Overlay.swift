@@ -13,8 +13,10 @@ final class Overlay: NSPanel {
         canvas = SelectionView(frame: CGRect(origin: .zero, size: display.frame.size))
         super.init(contentRect: display.frame, styleMask: .borderless, backing: .buffered, defer: false)
         isReleasedWhenClosed = false
-        level = .screenSaver
+        // AppKit assigns the floating level when this flag changes.
+        // Set the capture level afterwards so the frozen view stays on top.
         isFloatingPanel = true
+        level = .screenSaver
         hidesOnDeactivate = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         hasShadow = false

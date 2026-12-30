@@ -220,7 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try self.validate(token)
                 #if DEVICE_TRIALS
                 if let probe = self.probe {
-                    probe.prepared()
+                    probe.prepared(copyBytes: data?.count)
                     if probe.cancelBeforeCommit { self.cancel(); return }
                 }
                 #endif

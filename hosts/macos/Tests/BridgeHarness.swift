@@ -184,6 +184,10 @@ final class DeviceProbe: NSObject {
             cover.hasShadow = false
             cover.level = .statusBar
             cover.contentView = view
+            cover.setFrame(screen.frame, display: false)
+            guard cover.frame == screen.frame, view.bounds.size == screen.frame.size else {
+                throw ScreenError.display
+            }
             cover.orderFrontRegardless()
             cover.display()
             Self.sourceWindow = CGWindowID(exactly: cover.windowNumber)
@@ -271,17 +275,21 @@ final class DeviceProbe: NSObject {
         ticks = 0
         refresh = panel.displayLink(target: self, selector: #selector(vsync))
         refresh?.add(to: .main, forMode: .common)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak panel] in
+            guard let self, let panel, self.overlay === panel, self.refresh != nil else { return }
+            record("presentation_timeout visible \(panel.isVisible) occlusion \(panel.occlusionState.contains(.visible)) key \(panel.isKeyWindow)")
+            self.stop?()
+        }
     }
 
     @objc private func vsync() {
         ticks += 1
-        guard ticks >= 2 else { return }
+        guard ticks >= 2, refresh != nil, let panel = overlay,
+              panel.level == .screenSaver, panel.isKeyWindow,
+              let view = panel.contentView as? SelectionView,
+              panel.isVisible, panel.occlusionState.contains(.visible), let stimulus else { return }
         refresh?.invalidate()
         refresh = nil
-        guard let panel = overlay, let view = panel.contentView as? SelectionView,
-              panel.isVisible, panel.occlusionState.contains(.visible), let stimulus else {
-            record("not_visible"); stop?(); return
-        }
         record("visible \(micros())")
         guard panel.firstResponder === view else { record("no_responder"); stop?(); return }
         record("interactive \(micros())")
@@ -313,7 +321,9 @@ final class DeviceProbe: NSObject {
         guard frozen == nil && fullImage == nil else { throw ScreenError.frame }
     }
 
-    func prepared() { record("png \(micros()) budget \(capture_budget_used())") }
+    func prepared(copyBytes: Int?) {
+        record("png \(micros()) budget \(capture_budget_used()) transfer \(copyBytes ?? 0)")
+    }
 
     func completed(error: Error?, message: String, token: Ticket?) {
         guard running else { return }
