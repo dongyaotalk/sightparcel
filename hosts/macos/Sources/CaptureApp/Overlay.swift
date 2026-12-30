@@ -66,8 +66,11 @@ final class SelectionView: NSView {
             ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
             ctx.stroke(drag, width: 1)
         }
-        let text = pixels.map { "\(Int($0.width)) × \(Int($0.height)) px" }
+        let instructions = pixels.map { "\(Int($0.width)) × \(Int($0.height)) px" }
             ?? "Drag to select   ·   Return to copy   ·   ⌘S to save   ·   Esc to cancel"
+        let text = frozen.assumedSRGB
+            ? "Assuming sRGB, colors may differ   ·   按 sRGB 处理，颜色可能有偏差   ·   " + instructions
+            : instructions
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: NSColor.white
         ]

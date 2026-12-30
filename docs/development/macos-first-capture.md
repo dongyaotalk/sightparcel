@@ -25,6 +25,7 @@ open -n -W --stdout "$RUN/results" --stderr "$RUN/stderr" "$APP" --args --device
 | Mode | Expected evidence |
 | --- | --- |
 | preflight / permission | Current access without capture, then an explicit operator-controlled request. Confirm denial leaves the clipboard unchanged. Reopen after consent |
+| idle | A 70-second resident process with the trigger disarmed. Sample CPU time and RSS every five seconds over 60 seconds and measure physical footprint independently |
 | smoke / hotkey | Single menu trial or one operator-triggered Carbon shortcut, followed by verified paste |
 | memory | Check the weak full-frame references and ledger while the independent selection remains live. Sample RSS and physical footprint during the eight-second hold |
 | faults | Esc during acquisition and selection, late callback disposal, immediate second trigger, existing sentinel, unavailable staging parent, cancel before copy and save, late cancellation after commit |
@@ -36,7 +37,15 @@ Keep logs, generated PNGs, raw memory reports and physical device details privat
 
 The Intel Rust unit and integration suites, C ABI harness and Swift harness exercise layout, invalid inputs, independent token ownership, wrong-thread calls, old generations, new-path saving, hit testing, padding, P3 conversion and provider release. The Swift harness wakes a dedicated thread twelve times and repeats the sequence on a new worker. These checks require no desktop access.
 
-The initial permission probe returned false and the general pasteboard change count stayed unchanged. A subsequent launch exposed a shutdown wait in AppKit's termination loop. The worker callback now uses a selector available in modal and default run-loop modes.
+The initial permission probe returned false and the general pasteboard change count stayed unchanged. A subsequent launch exposed a shutdown wait in AppKit's termination loop. The worker callback now uses a selector available in modal and default run-loop modes. Subsequent launches drained the worker. Each ad hoc rebuild needed an independent preflight.
+
+### Attempts before the normal groups
+
+- `aa36f6487cca679bddb43867a1dbe7306c76c0e1` passed preflight after operator consent. Its first menu smoke trial stopped at the image format guard. No copy occurred.
+- `9d1bbdbb5fedc2723e943e9df1fc063737e8506c` passed preflight after the operator updated the consent entry. One smoke trigger returned 5120 × 2880, 8 bits per component, 32 bits per pixel and 20,480 bytes per row. The profile check failed before display or output. The pasteboard change count stayed unchanged. Neither run began its registered 62 trials.
+- `bf452b566f1f071db0b06cc7f8be0bec97e39c01` also passed preflight. A third smoke trigger established that ScreenCaptureKit returned DeviceRGB without an ICC profile even with the explicit sRGB request. The unsigned 8-bit, 32-bit-per-pixel image reported neither HDR nor extended range. The guard stopped before publication and the board count stayed unchanged. No normal group ran on this binary.
+- A separate fixture-only exercise used the worker, Rust writer and AppKit publisher with both original marker states. A second process verified two actual pastes and two files. It used no screen input and contributes no capture trials.
+- On `9d1bbdb`, before reauthorization, a 60.002-second idle sample showed no change at 0.01-second process CPU time resolution. RSS fell from 20,680 to 17,516 KiB. The physical footprint reported by `vmmap -summary` moved from 6,744 to 6,656 KiB with a peak of 6,752 KiB. No trigger ran. This is diagnostic evidence for that binary only.
 
 | Registered group | Successful / triggered | p50 / p95 | Status |
 | --- | --- | --- | --- |

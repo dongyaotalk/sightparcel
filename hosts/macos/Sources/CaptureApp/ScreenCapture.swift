@@ -33,6 +33,7 @@ struct Display: Equatable {
 final class Frozen {
     let image: CGImage
     let size: PixelSize
+    let assumedSRGB: Bool
     private let lease: Lease
 
     // A CGImage can carry an ICC profile without a Core Graphics constant
@@ -57,11 +58,27 @@ final class Frozen {
         return "SDR-ICC"
     }
 
-    init(_ image: CGImage, size: PixelSize, lease: Lease) throws {
+    // Some macOS 15 screenshots return untagged DeviceRGB despite the sRGB
+    // output request. This exception never applies to imported or tagged data.
+    private static func canAssumeSRGB(_ image: CGImage, configuration: SCStreamConfiguration?) -> Bool {
+        guard #available(macOS 15.0, *), let configuration,
+              configuration.captureDynamicRange == .SDR,
+              configuration.pixelFormat == kCVPixelFormatType_32BGRA,
+              configuration.colorSpaceName == CGColorSpace.sRGB,
+              configuration.width == image.width, configuration.height == image.height,
+              let space = image.colorSpace, CFEqual(space, CGColorSpaceCreateDeviceRGB()),
+              space.copyICCData() == nil, !CGColorSpaceUsesITUR_2100TF(space),
+              !CGColorSpaceUsesExtendedRange(space) else { return false }
+        return true
+    }
+
+    init(_ image: CGImage, size: PixelSize, lease: Lease, configuration: SCStreamConfiguration? = nil) throws {
         let bounded = image.bitsPerComponent == 8 && image.bitsPerPixel == 32
             && !image.bitmapInfo.contains(.floatComponents) && image.decode == nil
-        let profile = Self.sourceProfile(image.colorSpace, boundedSDR: bounded)
+        let tagged = Self.sourceProfile(image.colorSpace, boundedSDR: bounded)
+        let assume = bounded && tagged == nil && Self.canAssumeSRGB(image, configuration: configuration)
         #if DEVICE_TRIALS
+        let profile = assume ? "assumed_srgb" : tagged
         print("format \(image.width)x\(image.height) bits \(image.bitsPerComponent)/\(image.bitsPerPixel) stride \(image.bytesPerRow) profile \(profile ?? "unsupported")")
         if profile == nil, let space = image.colorSpace {
             print("rgb \(space.model == .rgb) bounded \(bounded) named \(space.name != nil) device \(CFEqual(space, CGColorSpaceCreateDeviceRGB()))")
@@ -70,9 +87,18 @@ final class Frozen {
         #endif
         guard image.width == size.width, image.height == size.height,
               image.bytesPerRow >= size.stride, image.bytesPerRow <= size.stride + 4096,
-              bounded,
-              profile != nil else { throw ScreenError.color }
-        self.image = image
+              bounded else { throw ScreenError.color }
+        if assume {
+            // Share the provider. The preview and crop must interpret the
+            // same bytes the same way, and the UI must disclose the assumption.
+            guard let color = CGColorSpace(name: CGColorSpace.sRGB),
+                  let assigned = image.copy(colorSpace: color) else { throw ScreenError.color }
+            self.image = assigned
+        } else {
+            guard tagged != nil else { throw ScreenError.color }
+            self.image = image
+        }
+        assumedSRGB = assume
         self.size = size
         self.lease = lease
     }
@@ -151,7 +177,7 @@ enum ScreenCapture {
                     completion(Result {
                         try ticket.check()
                         guard let image else { throw ScreenError.frame }
-                        return try Frozen(image, size: display.size, lease: lease)
+                        return try Frozen(image, size: display.size, lease: lease, configuration: config)
                     })
                 }
             } catch { completion(.failure(error)) }

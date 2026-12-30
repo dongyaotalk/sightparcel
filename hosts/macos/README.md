@@ -22,6 +22,8 @@ Products are under `target/macos/<rust-target>/`. Native tests link the C and Sw
 3. Drag over the frozen image. The badge reports the selection size in native pixels. Drag again to replace it. Press **Return** or click **Copy** to send PNG to the system clipboard. **Command–S** or **Save PNG…** opens the save panel. Use a new filename in a stable local folder that supports hard links. Existing files are preserved.
 4. Press **Esc** or choose **Cancel Capture** to discard pending work. Once a commit starts its result stands. A failed clipboard write after clearing is reported explicitly. Quit from the menu.
 
+If the overlay says **Assuming sRGB**, macOS returned untagged DeviceRGB for an explicit SDR sRGB request. Colors may differ. Confirm only if this is acceptable, or press **Esc**. Avoid using this mode for precise color matching. See the [color and ownership decision](../../docs/decisions/0003m-macos-first-capture.md#frame-lifetime).
+
 The host does not retain an editing history. The OS and pasteboard owner determine the lifetime of copied data after transfer. A permission denial, stale capture or display change requires a fresh attempt.
 
 ## Device verification

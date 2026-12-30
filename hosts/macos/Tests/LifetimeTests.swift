@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 
 private final class Counter {
     var releases = 0
@@ -24,6 +25,7 @@ private func fixture(_ count: Counter, _ space: CFString) throws -> Frozen {
 }
 
 func lifetimeTests(_ ticket: Ticket) throws {
+    if #available(macOS 15.0, *) { try untaggedSDRTests(ticket) }
     let count = Counter()
     let selection: Data = try autoreleasepool {
         let full = try fixture(count, CGColorSpace.sRGB)
@@ -34,6 +36,7 @@ func lifetimeTests(_ ticket: Ticket) throws {
     precondition(count.releases == 1)
     precondition(Array(selection) == [128,64,0,128])
     let p3 = try fixture(Counter(), CGColorSpace.displayP3)
+    precondition(!p3.assumedSRGB)
     let converted = try p3.compact(CGRect(x: 0, y: 0, width: 1, height: 1), ticket: ticket)
     precondition(Array(converted) == [255,0,0,255])
     precondition(Frozen.sourceProfile(nil) == nil)
@@ -52,4 +55,43 @@ func lifetimeTests(_ ticket: Ticket) throws {
     precondition((185...190).contains(midtone[0]) && (134...140).contains(midtone[1]))
     precondition(midtone[2] == 0 && midtone[3] == 128)
     print("Swift padded provider released exactly once with live selection, sRGB and P3 passed")
+}
+
+@available(macOS 15.0, *)
+private func untaggedSDRTests(_ ticket: Ticket) throws {
+    let size = try PixelSize(1, 1)
+    let provider = CGDataProvider(data: Data([27, 92, 189, 255]) as CFData)!
+    let image = CGImage(width: 1, height: 1, bitsPerComponent: 8, bitsPerPixel: 32,
+        bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)),
+        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    let config = SCStreamConfiguration()
+    config.width = 1
+    config.height = 1
+    config.colorSpaceName = CGColorSpace.sRGB
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.captureDynamicRange = .SDR
+    func check(_ settings: SCStreamConfiguration?) throws -> Frozen {
+        try Frozen(image, size: size, lease: Lease(size.bytes), configuration: settings)
+    }
+    func reject(_ settings: SCStreamConfiguration?) throws {
+        do {
+            _ = try check(settings)
+            preconditionFailure("Unexpected assumption")
+        } catch ScreenError.color { }
+    }
+    try reject(nil)
+    let decoded = try check(config)
+    precondition(decoded.assumedSRGB && decoded.image.colorSpace?.name == CGColorSpace.sRGB)
+    let bytes = try decoded.compact(CGRect(x: 0, y: 0, width: 1, height: 1), ticket: ticket)
+    precondition(Array(bytes) == [189, 92, 27, 255])
+    config.width = 2
+    try reject(config)
+    config.width = 1
+    config.colorSpaceName = CGColorSpace.displayP3
+    try reject(config)
+    config.colorSpaceName = CGColorSpace.sRGB
+    config.pixelFormat = kCVPixelFormatType_32RGBA
+    try reject(config)
+    print("Untagged SDR source, channel order and request mismatch checks passed")
 }
