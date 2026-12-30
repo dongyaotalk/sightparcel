@@ -35,12 +35,29 @@ final class Frozen {
     let size: PixelSize
     private let lease: Lease
 
+    // A CGImage can carry an ICC profile without a Core Graphics constant
+    // name. Require a real SDR RGB source and a usable path to sRGB.
+    static func sourceProfile(_ space: CGColorSpace?) -> String? {
+        guard let space, space.model == .rgb, space.numberOfComponents == 3,
+              !CGColorSpaceUsesITUR_2100TF(space), !CGColorSpaceUsesExtendedRange(space) else { return nil }
+        if space.name == CGColorSpace.sRGB { return "sRGB" }
+        if space.name == CGColorSpace.displayP3 { return "DisplayP3" }
+        guard !CFEqual(space, CGColorSpaceCreateDeviceRGB()),
+              let profile = space.copyICCData(), CFDataGetLength(profile) > 0,
+              let color = CGColorSpace(name: CGColorSpace.sRGB),
+              CGColorConversionInfo(src: space, dst: color) != nil else { return nil }
+        return "SDR-ICC"
+    }
+
     init(_ image: CGImage, size: PixelSize, lease: Lease) throws {
+        let profile = Self.sourceProfile(image.colorSpace)
+        #if DEVICE_TRIALS
+        print("format \(image.width)x\(image.height) bits \(image.bitsPerComponent)/\(image.bitsPerPixel) stride \(image.bytesPerRow) profile \(profile ?? "unsupported")")
+        #endif
         guard image.width == size.width, image.height == size.height,
               image.bytesPerRow >= size.stride, image.bytesPerRow <= size.stride + 4096,
               image.bitsPerComponent == 8, image.bitsPerPixel == 32,
-              let name = image.colorSpace?.name,
-              name == CGColorSpace.sRGB || name == CGColorSpace.displayP3 else { throw ScreenError.color }
+              profile != nil else { throw ScreenError.color }
         self.image = image
         self.size = size
         self.lease = lease
@@ -107,6 +124,7 @@ enum ScreenCapture {
                 let filter = SCContentFilter(display: source, excludingWindows: [])
                 #endif
                 let config = SCStreamConfiguration()
+                config.captureResolution = .best
                 config.width = display.size.width
                 config.height = display.size.height
                 config.pixelFormat = kCVPixelFormatType_32BGRA

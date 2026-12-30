@@ -64,6 +64,7 @@ private final class Stimulus: NSView {
     let images: [CGImage]
     let scale: CGFloat
     var marker = 0
+    var instruction = "Synthetic display verification    ·    Esc to cancel"
     var rect: CGRect {
         CGRect(x: (bounds.width-1920/scale)/2, y: (bounds.height-1080/scale)/2,
                width: 1920/scale, height: 1080/scale)
@@ -88,7 +89,7 @@ private final class Stimulus: NSView {
         let ctx = NSGraphicsContext.current!.cgContext
         ctx.interpolationQuality = .none
         ctx.draw(images[marker], in: rect)
-        let label = "SightParcel    ·    Synthetic display verification    ·    Esc to cancel"
+        let label = "SightParcel    ·    " + instruction
         label.draw(at: CGPoint(x: 24,y: 28), withAttributes: [.foregroundColor: NSColor.white,
             .font: NSFont.systemFont(ofSize: 18,weight: .medium)])
     }
@@ -141,6 +142,13 @@ final class DeviceProbe: NSObject {
         self.menu = menu
         stop = cancel
         if mode == "preflight" { quit(); return }
+        if mode == "idle" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 70) { [weak self] in
+                record("idle_end \(micros()) budget \(capture_budget_used())")
+                self?.quit()
+            }
+            return
+        }
         if mode == "permission" {
             let before = NSPasteboard.general.changeCount
             NSApp.activate(ignoringOtherApps: true)
@@ -159,11 +167,16 @@ final class DeviceProbe: NSObject {
         do {
             let screen = NSScreen.screens[0]
             let view = try Stimulus(directory: directory, screen: screen)
+            if mode == "hotkey" {
+                view.instruction = "Press Control + Option + S once    ·    请按一次 ⌃⌥S    ·    30 s"
+            }
             stimulus = view
             let cover = NSWindow(contentRect: screen.frame, styleMask: .borderless,
                                  backing: .buffered, defer: false)
             window = cover
             cover.isReleasedWhenClosed = false
+            cover.colorSpace = .sRGB
+            cover.hasShadow = false
             cover.level = .statusBar
             cover.contentView = view
             cover.orderFrontRegardless()
@@ -204,7 +217,15 @@ final class DeviceProbe: NSObject {
             }
         } else { stimulus?.marker = 0 }
         stimulus?.display()
-        if mode == "hotkey" { record("awaiting_hotkey"); return }
+        if mode == "hotkey" {
+            record("awaiting_hotkey")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self, !self.running, self.index == 0 else { return }
+                record("hotkey_timeout")
+                self.quit()
+            }
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) { [weak self] in
             self?.menu?.performActionForItem(at: 2)
         }

@@ -36,5 +36,15 @@ func lifetimeTests(_ ticket: Ticket) throws {
     let p3 = try fixture(Counter(), CGColorSpace.displayP3)
     let converted = try p3.compact(CGRect(x: 0, y: 0, width: 1, height: 1), ticket: ticket)
     precondition(Array(converted) == [255,0,0,255])
+    precondition(Frozen.sourceProfile(nil) == nil)
+    precondition(Frozen.sourceProfile(CGColorSpaceCreateDeviceRGB()) == nil)
+    precondition(Frozen.sourceProfile(CGColorSpace(name: CGColorSpace.extendedSRGB)) == nil)
+    precondition(Frozen.sourceProfile(CGColorSpace(name: CGColorSpace.itur_2100_PQ)) == nil)
+    let linear = try fixture(Counter(), CGColorSpace.linearSRGB)
+    let midtone = try linear.compact(CGRect(x: 1, y: 0, width: 1, height: 1), ticket: ticket)
+    // Linear 0.5 and 0.25 convert to approximately 188 and 137 in sRGB.
+    // Rounding the premultiplied components occurs before unpremultiplication.
+    precondition((185...190).contains(midtone[0]) && (134...140).contains(midtone[1]))
+    precondition(midtone[2] == 0 && midtone[3] == 128)
     print("Swift padded provider released exactly once with live selection, sRGB and P3 passed")
 }
