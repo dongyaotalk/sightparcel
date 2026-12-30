@@ -2,7 +2,7 @@
 
 **截取所见，留作素材。** · [English](../README.md)
 
-视笺是一款开发中的轻量本地桌面截图工具。第一个目标是按下快捷键，在单块屏幕上框选内容，再把像素准确地粘贴到另一个应用。保存普通 PNG 同样是基本操作。标注、可编辑副本与悬浮贴图会分阶段加入。
+视笺是一款开发中的轻量本地桌面截图工具。第一个目标是按下快捷键，在单块屏幕上框选内容，再把像素准确地粘贴到另一个应用。保存普通 PNG 同样是基本操作。Rust 核心支持编辑和撤销标注，文件工具可从可编辑副本渲染结果。原生标注界面和悬浮贴图待开发。
 
 **开发中 · 0.1.0-dev**
 
@@ -17,6 +17,8 @@
 Windows 与 macOS 原生宿主负责权限、窗口及剪贴板。[Rust 核心](../crates/capture-core/src/lib.rs)负责有资源上限的像素处理和编辑状态。[可选交换格式](architecture.md#captureartifact-01)独立演进。
 
 ## 本地验证
+
+运行 `cargo run --locked -p sightparcel-cli -- export-image input.capart visible.png`，可以把矩形、直线、箭头和画笔标注渲染到新的裁剪 PNG。使用同一工具的 `share input.capart visible.capart` 可生成经验证的扁平副本。可编辑目录可能保留隐藏标注和裁剪框外的像素。详见[读回示例](protocol/consumer-guide.md)。
 
 准备 Git、Python 3.11 及以上版本、rustup 与[指定版本的 Rust](../rust-toolchain.toml)。在仓库根目录执行对应命令。
 

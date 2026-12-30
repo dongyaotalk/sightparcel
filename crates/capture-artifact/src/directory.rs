@@ -103,6 +103,8 @@ pub fn prepare_directory(
                 annotations,
                 derived,
             } => {
+                let required_features =
+                    crate::manifest::features_for(required_features, &annotations);
                 let budget = source_pixels.budget().clone();
                 let mut resources = Vec::with_capacity(1 + derived.len());
                 let (src_hash, src_len) =
@@ -196,23 +198,33 @@ pub fn prepare_directory(
             }
         };
 
-        manifest.validate_semantics()?;
-        let manifest_bytes = manifest.to_json_bytes()?;
-        let manifest_storage = budget.reserve(manifest_bytes.len())?;
-        // Round-trip self-check through the strict parser before writing anything.
-        let reparsed = Manifest::parse_without_feature_check(&manifest_bytes, &budget)?;
-        if reparsed != manifest {
-            return Err(Error::InvalidManifest(
-                "manifest canonical round-trip failed",
-            ));
-        }
-        Ok(PreparedArtifact {
-            manifest,
-            manifest_bytes,
-            _manifest_storage: manifest_storage,
-            blobs,
-            op: op.clone(),
-        })
+        finish_payload(manifest, blobs, &budget, op)
+    })
+}
+
+fn finish_payload(
+    manifest: Manifest,
+    blobs: BTreeMap<String, PreparedBlob>,
+    budget: &Budget,
+    op: &Operation,
+) -> Result<PreparedArtifact, Error> {
+    manifest.validate_semantics()?;
+    manifest.validate_supported_features()?;
+    let manifest_bytes = manifest.to_json_bytes()?;
+    let manifest_storage = budget.reserve(manifest_bytes.len())?;
+    // Round-trip self-check through the strict parser before writing anything.
+    let reparsed = Manifest::parse_without_feature_check(&manifest_bytes, budget)?;
+    if reparsed != manifest {
+        return Err(Error::InvalidManifest(
+            "manifest canonical round-trip failed",
+        ));
+    }
+    Ok(PreparedArtifact {
+        manifest,
+        manifest_bytes,
+        _manifest_storage: manifest_storage,
+        blobs,
+        op: op.clone(),
     })
 }
 
@@ -309,7 +321,7 @@ pub fn validate_directory(
     budget: &Budget,
     cancel: &Cancellation,
 ) -> Result<Manifest, Error> {
-    let (manifest, _) = inspect_directory(target, None, budget, cancel)?;
+    let (manifest, _) = inspect_directory(target, Load::Validate, budget, cancel)?;
     Ok(manifest)
 }
 
@@ -320,14 +332,108 @@ pub fn read_resource_pixels(
     budget: &Budget,
     cancel: &Cancellation,
 ) -> Result<(Manifest, Pixels), Error> {
-    let (manifest, pixels) = inspect_directory(target, Some(resource_id), budget, cancel)?;
+    let (manifest, pixels) =
+        inspect_directory(target, Load::Resource(resource_id), budget, cancel)?;
     let pixels = pixels.ok_or(Error::InvalidReference)?;
     Ok((manifest, pixels))
 }
 
+enum Load<'a> {
+    Validate,
+    Resource(&'a str),
+    Canvas,
+    Original(&'a mut Option<PreparedBlob>),
+}
+
+/// Resolve the primary pixels from the same validated snapshot. Editable
+/// previews are disposable and may predate the current commands.
+pub fn read_canvas(
+    target: &Path,
+    budget: &Budget,
+    cancel: &Cancellation,
+) -> Result<(Manifest, Pixels), Error> {
+    let (manifest, pixels) = inspect_directory(target, Load::Canvas, budget, cancel)?;
+    Ok((manifest, pixels.ok_or(Error::InvalidReference)?))
+}
+
+/// Use the same renderer for file export, flattened sharing and native preview.
+pub fn render_directory(
+    target: &Path,
+    budget: &Budget,
+    cancel: &Cancellation,
+) -> Result<(Manifest, Pixels), Error> {
+    let (manifest, pixels) = read_canvas(target, budget, cancel)?;
+    let result = if manifest.kind == ArtifactKind::Editable {
+        sightparcel_core::render(
+            &pixels,
+            manifest.crop,
+            &manifest.annotations,
+            cancel,
+            Default::default(),
+        )?
+        .into_local()
+    } else {
+        pixels
+    };
+    Ok((manifest, result))
+}
+
+/// Prepare a new directory revision. Retain the exact validated source PNG,
+/// even for a different encoder. Drop obsolete previews and derivations.
+pub fn prepare_revision(
+    session: &mut Session,
+    op: &Operation,
+    target: &Path,
+    expected: &Manifest,
+    next: Revision,
+    budget: &Budget,
+) -> Result<PreparedArtifact, Error> {
+    prepare(session, op, || {
+        let mut original = None;
+        let (manifest, _) = inspect_directory(
+            target,
+            Load::Original(&mut original),
+            budget,
+            op.cancellation(),
+        )?;
+        if &manifest != expected {
+            return Err(CoreError::Stale.into());
+        }
+        let src = manifest.source.as_ref().ok_or(Error::InvalidReference)?;
+        let entry = manifest
+            .resources
+            .iter()
+            .find(|r| r.id == src.resource_id)
+            .ok_or(Error::InvalidReference)?
+            .clone();
+        let blobs = BTreeMap::from([(
+            entry.sha256.clone(),
+            original.ok_or(Error::InvalidReference)?,
+        )]);
+        let mut updated =
+            manifest.advance_revision(next.id, next.crop, next.annotations, vec![entry])?;
+        if let Some(id) = next.branch {
+            if id == manifest.revision_id || id == manifest.artifact_id || id == updated.revision_id
+            {
+                return Err(Error::InvalidManifest("branch needs fresh identities"));
+            }
+            updated.artifact_id = id;
+            updated.revision = 1;
+        }
+        finish_payload(updated, blobs, budget, op)
+    })
+}
+
+pub struct Revision {
+    pub id: UuidV4,
+    pub branch: Option<UuidV4>,
+    pub crop: Rect,
+    pub annotations: Vec<Annotation>,
+}
+
 fn inspect_directory(
     target: &Path,
-    load_resource_id: Option<&str>,
+    mut load: Load<'_>,
     budget: &Budget,
     cancel: &Cancellation,
 ) -> Result<(Manifest, Option<Pixels>), Error> {
@@ -426,6 +532,18 @@ fn inspect_directory(
         return Err(Error::ResourceMismatch);
     }
 
+    let load_resource_id = match &load {
+        Load::Validate => None,
+        Load::Resource(id) => Some(*id),
+        Load::Canvas | Load::Original(_) => Some(
+            manifest
+                .source
+                .as_ref()
+                .map_or(manifest.resources[0].id.as_str(), |s| {
+                    s.resource_id.as_str()
+                }),
+        ),
+    };
     let load_target = match load_resource_id {
         Some(id) => {
             let entry = manifest
@@ -472,7 +590,14 @@ fn inspect_directory(
         }
         if let Some((ref target_hash, origin)) = load_target {
             if target_hash == &sha256 && loaded_pixels.is_none() {
-                loaded_pixels = Some(decode_png_pixels(&buf, origin, budget, cancel)?);
+                if let Load::Original(slot) = &mut load {
+                    **slot = Some(PreparedBlob {
+                        bytes: buf,
+                        _storage: _blob_storage,
+                    });
+                } else {
+                    loaded_pixels = Some(decode_png_pixels(&buf, origin, budget, cancel)?);
+                }
             }
         }
     }

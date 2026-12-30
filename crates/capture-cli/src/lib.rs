@@ -3,10 +3,10 @@
 
 use sightparcel_artifact::{
     commit_directory, encode_png, import_png_file, prepare_directory, read_resource_pixels,
-    save_new, validate_directory, verify_share_directory, verify_share_png, ArtifactKind,
+    render_directory, save_new, validate_directory, verify_share_directory, verify_share_png,
     ArtifactSpec, DerivedResourceSpec, Error as ArtifactError, Manifest, ResourceRole, UuidV4,
 };
-use sightparcel_core::{Budget, Cancellation, Pixels, Rect, Session};
+use sightparcel_core::{Budget, Cancellation, Rect, Session};
 use std::{
     ffi::OsString,
     hash::{BuildHasher, RandomState},
@@ -18,13 +18,16 @@ use std::{
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
-pub const EXIT_UNSUPPORTED: u8 = 3;
+pub const EXIT_UNSUPPORTED_INPUT: u8 = 3;
+pub const EXIT_BUDGET: u8 = 4;
+pub const EXIT_UNSUPPORTED: u8 = 8;
 
 const USAGE: &str = "\
 Usage:
   sightparcel-cli validate <input.capart>
   sightparcel-cli import <input.png> <output.capart> [--crop X,Y,W,H] [--flattened-share]
   sightparcel-cli export-png <input.capart> <output.png> [--resource <id>]
+  sightparcel-cli export-image <input.capart> <output.png>
   sightparcel-cli share <input.capart> <output.png | output.capart>
   sightparcel-cli --help
 ";
@@ -67,7 +70,10 @@ where
     let result = match first.as_ref() {
         "validate" => cmd_validate(&rest[1..], stdout),
         "import" => cmd_import(&rest[1..], stdout),
-        "export-png" => cmd_export_png(&rest[1..], stdout),
+        "export-image" if rest.len() != 3 => Err(CliError::Usage(
+            "export-image expects input and output".into(),
+        )),
+        "export-png" | "export-image" => cmd_export_png(&rest[1..], stdout),
         "share" => cmd_share(&rest[1..], stdout),
         other => Err(CliError::Usage(format!("unknown subcommand: {other}"))),
     };
@@ -79,11 +85,16 @@ where
         }
         Err(CliError::Artifact(err)) => {
             let code = match &err {
-                ArtifactError::UnsupportedFeature(_)
-                | ArtifactError::UnsupportedColorSpace
+                ArtifactError::Core(
+                    sightparcel_core::Error::BudgetExceeded
+                    | sightparcel_core::Error::AllocationFailed,
+                ) => EXIT_BUDGET,
+                ArtifactError::Core(sightparcel_core::Error::UnsupportedAnnotation)
+                | ArtifactError::UnsupportedFeature(_) => EXIT_UNSUPPORTED,
+                ArtifactError::UnsupportedColorSpace
                 | ArtifactError::UnsupportedPngFormat
                 | ArtifactError::UnflattenedAnnotations
-                | ArtifactError::UnsupportedFilesystem => EXIT_UNSUPPORTED,
+                | ArtifactError::UnsupportedFilesystem => EXIT_UNSUPPORTED_INPUT,
                 _ => EXIT_ERROR,
             };
             let _ = writeln!(stderr, "error: {err}");
@@ -262,15 +273,15 @@ fn cmd_export_png<W: Write>(args: &[OsString], stdout: &mut W) -> Result<(), Cli
 
     let budget = Budget::default();
     let cancel = Cancellation::default();
-    let manifest = validate_directory(&input, &budget, &cancel)?;
-    let chosen_id = match resource_opt {
-        Some(id) => id,
-        None => select_default_export_resource(&manifest)?,
-    };
-
     let mut session = Session::default();
     let cap = session.acquire()?;
-    let (_, pixels) = read_resource_pixels(&input, &chosen_id, &budget, cap.cancellation())?;
+    let (chosen_id, pixels) = if let Some(id) = resource_opt {
+        let (_, pixels) = read_resource_pixels(&input, &id, &budget, cap.cancellation())?;
+        (id, pixels)
+    } else {
+        let (_, pixels) = render_directory(&input, &budget, cap.cancellation())?;
+        ("rendered".into(), pixels)
+    };
     session.acquired(&cap)?;
     let op = session.prepare(&cap)?;
     let encoded = encode_png(&mut session, &op, &pixels)?;
@@ -313,59 +324,12 @@ fn cmd_share<W: Write>(args: &[OsString], stdout: &mut W) -> Result<(), CliError
 
     let budget = Budget::default();
     let cancel = Cancellation::default();
-    let manifest = validate_directory(&input, &budget, &cancel)?;
-
-    let rendered_entry = manifest
-        .resources
-        .iter()
-        .find(|r| r.role == ResourceRole::Rendered);
-    let has_visible_annotations = manifest.annotations.iter().any(|a| a.visible);
-    if has_visible_annotations {
-        let is_flattened = rendered_entry
-            .and_then(|r| r.derivation.as_ref())
-            .is_some_and(|d| d.recipe == "flatten");
-        if !is_flattened {
-            return Err(CliError::Artifact(ArtifactError::UnflattenedAnnotations));
-        }
-    }
-
     let mut session = Session::default();
     let cap = session.acquire()?;
-    let share_pixels = match rendered_entry {
-        Some(entry) => {
-            let (_, px) = read_resource_pixels(&input, &entry.id, &budget, cap.cancellation())?;
-            reorigin_zero(&px, &budget, cap.cancellation())?
-        }
-        None => {
-            let src = manifest
-                .source
-                .as_ref()
-                .ok_or(ArtifactError::InvalidReference)?;
-            let (_, src_px) =
-                read_resource_pixels(&input, &src.resource_id, &budget, cap.cancellation())?;
-            let cropped = src_px.crop(manifest.crop, cap.cancellation())?;
-            drop(src_px);
-            reorigin_zero(&cropped, &budget, cap.cancellation())?
-        }
-    };
-
-    let mut forbidden_owned = forbidden_path_tokens(&input, &output);
-    for ann in &manifest.annotations {
-        if !ann.visible {
-            forbidden_owned.push(ann.id.clone());
-        }
-    }
-    if manifest.kind == ArtifactKind::Editable {
-        if let Some(src) = &manifest.source {
-            if let Some(src_res) = manifest.resources.iter().find(|r| r.id == src.resource_id) {
-                let same_hash_as_rendered =
-                    rendered_entry.is_some_and(|r| r.sha256 == src_res.sha256);
-                if !same_hash_as_rendered {
-                    forbidden_owned.push(src_res.sha256.clone());
-                }
-            }
-        }
-    }
+    let (manifest, share_pixels) = render_directory(&input, &budget, cap.cancellation())?;
+    // Verify the exact pixels and a closed, single-resource share. Unedited
+    // content can legitimately encode to the same digest as the source.
+    let forbidden_owned = forbidden_path_tokens(&input, &output);
     let forbidden: Vec<&str> = forbidden_owned.iter().map(String::as_str).collect();
 
     session.acquired(&cap)?;
@@ -411,39 +375,6 @@ fn cmd_share<W: Write>(args: &[OsString], stdout: &mut W) -> Result<(), CliError
         write_manifest_json(stdout, "share", &verified)?;
     }
     Ok(())
-}
-
-fn reorigin_zero(
-    pixels: &Pixels,
-    budget: &Budget,
-    cancel: &Cancellation,
-) -> Result<Pixels, ArtifactError> {
-    let bounds = Rect::new(0, 0, pixels.bounds().width(), pixels.bounds().height())?;
-    Ok(Pixels::from_rgba(
-        budget,
-        bounds,
-        pixels.stride(),
-        pixels.bytes(),
-        cancel,
-    )?)
-}
-
-fn select_default_export_resource(manifest: &Manifest) -> Result<String, ArtifactError> {
-    if let Some(rendered) = manifest
-        .resources
-        .iter()
-        .find(|r| r.role == ResourceRole::Rendered)
-    {
-        return Ok(rendered.id.clone());
-    }
-    if let Some(src) = &manifest.source {
-        return Ok(src.resource_id.clone());
-    }
-    manifest
-        .resources
-        .first()
-        .map(|r| r.id.clone())
-        .ok_or(ArtifactError::InvalidReference)
 }
 
 fn parse_rect_arg(text: &str) -> Result<Rect, CliError> {

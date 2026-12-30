@@ -15,8 +15,9 @@ mod png_io;
 pub use commit::save_new;
 #[cfg(feature = "directory")]
 pub use directory::{
-    commit_directory, prepare_directory, read_resource_pixels, validate_directory, ArtifactSpec,
-    DerivedResourceSpec, PreparedArtifact,
+    commit_directory, prepare_directory, prepare_revision, read_canvas, read_resource_pixels,
+    render_directory, validate_directory, ArtifactSpec, DerivedResourceSpec, PreparedArtifact,
+    Revision,
 };
 #[cfg(feature = "directory")]
 pub use import::{import_png_file, verify_share_directory, verify_share_png, ImportedPng};
@@ -24,9 +25,10 @@ pub use import::{import_png_file, verify_share_directory, verify_share_png, Impo
 pub use json::{MAX_JSON_DEPTH, MAX_MANIFEST_BYTES};
 #[cfg(feature = "directory")]
 pub use manifest::{
-    Annotation, AnnotationGeometry, ArtifactKind, ConversionConfidence, Derivation, Manifest,
-    ResourceEntry, ResourceRole, SourceInfo, SubPixelPoint, SubPixelRect, UuidV4, FORMAT_NAME,
-    FORMAT_VERSION, MAX_RESOURCES, MAX_RESOURCE_BYTES, MAX_TOTAL_RESOURCE_BYTES, SUBPIXEL_SCALE,
+    Annotation, AnnotationGeometry, ArtifactKind, Cap, ConversionConfidence, Derivation, Join,
+    Manifest, ResourceEntry, ResourceRole, SourceInfo, SubPixelPoint, SubPixelRect, UuidV4,
+    FORMAT_NAME, FORMAT_VERSION, MAX_RESOURCES, MAX_RESOURCE_BYTES, MAX_TOTAL_RESOURCE_BYTES,
+    SUBPIXEL_SCALE,
 };
 pub use png_io::{encode_png, EncodedPng};
 

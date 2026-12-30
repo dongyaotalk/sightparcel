@@ -46,7 +46,14 @@ Run `cargo test --locked -p sightparcel-cli` and `bash scripts/check.sh` (plus `
 | Explicit surface | `--help` exits `0`; empty invocation, unknown subcommands/flags and URI paths (`http://`, `https://`, `file://`) exit `2` with no capture or file mutation |
 | External import | 8-bit sRGB RGBA and untagged RGB PNGs import cleanly with metadata chunks stripped and zero-alpha RGB cleared; `iCCP`, `cICP` (HDR), non-sRGB `gAMA` and 16-bit PNGs exit `3` with no output left behind |
 | Export and no-clobber | `export-png` writes rendered or `--resource` PNG via hard-link commit, verifies readback and exits `1` without touching an existing destination |
-| Verified share | `share` to `.png` or `.capart` strips source regions, hidden annotations, negative desktop offsets and paths, re-reads and verifies output pixels and bytes, and refuses unflattened visible annotations with exit `3` |
+| Verified share | `share` to `.png` or `.capart` strips source regions, hidden annotations, negative desktop offsets and paths, re-reads and verifies output pixels and bytes, and renders supported visible layers from source |
+
+## T07a renderer and consumer
+
+- Compare all 16 p16 phases with an independent distance oracle. Keep tile seams, clipped output, self-crossings, arrow junctions and two separately blended layers under exact pixel assertions.
+- Verify fill before outline, hidden layer omission, reversible layer edits, stale versions, cancellation before commit and release of the shared reservation. Reject excessive work before expansion. Repeat the [work benchmark](benchmark.md#t07a-headless-work).
+- Compare committed source digests and bytes across revisions. Check two independent descendants of one revision and a new history. Read Rust output and two valid layer orders using the [Python example](../protocol/consumer-guide.md).
+- Render editable shares from validated source, ignoring obsolete preview recipes. Check crop, pixel bytes, PNG chunks and directory contents. Reject unsupported annotations and unknown features with exit `8` and work exhaustion with `4`. Reject APNG import with `3`. Keep real GUI results separate.
 
 ## T02m evidence boundary
 

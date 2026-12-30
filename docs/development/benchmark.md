@@ -85,3 +85,9 @@ Repeat the same 5120 × 2880 window inclusion, grid, scale, trigger and external
 Record panel initialization, frozen background draw and window ordering. Require a completed draw and the normal display-link and responder checks before calling the panel interactive. A count of draws in this short synthetic drag does not measure continuous pointer frame rate.
 
 Run a separate 100-cycle retention series in one process. Repeat a static copy, a selection cancellation, a changing copy and a static save 25 times. Sample resident bytes, physical footprint and the core ledger before the series and at each boundary. Compare the same phase after 20 and 100 operations. Allow three seconds to settle at the end. Sample external RSS throughout, including active work. Keep the provider release test and the separate small-selection hold. Report process footprint independently from mapped pages and the explicit application ledger.
+
+## T07a headless work
+
+Run `cargo test --locked --release -p sightparcel-core --test work uhd_stack -- --nocapture`. The test constructs 4096 overlapping filled rectangles on a synthetic 3840 × 2160 canvas. The timer covers validation and rejection before mask or output allocation. It excludes fixture construction. The same layers on an interior 3 × 4 crop cost 49,152 candidate visits, 4096 fragment/tile pairs and 786,432 samples.
+
+On the Intel development machine, one optimized run with Rust 1.100.1 rejected the full stack in 1.134 ms. This is a single preflight observation. It provides no frame-rate or display latency evidence. The CLI regression separately checks exit 4 and absence of any output file.

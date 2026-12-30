@@ -210,7 +210,10 @@ pub fn verify_share_directory(
 
     let res_id = validated.resources[0].id.clone();
     let (manifest, decoded) = read_resource_pixels(target, &res_id, budget, cancel)?;
-    if decoded.bounds() != expected_crop || decoded.bytes() != expected.bytes() {
+    if manifest != validated
+        || decoded.bounds() != expected_crop
+        || decoded.bytes() != expected.bytes()
+    {
         return Err(Error::ShareLeakage(
             "decoded share directory pixels mismatch",
         ));
@@ -311,6 +314,7 @@ fn inspect_external_png_chunks(
                 dims = Some((width, height, color_type == 6));
             }
             (0, _) => return Err(Error::InvalidPng),
+            (_, b"acTL" | b"fcTL" | b"fdAT") => return Err(Error::UnsupportedPngFormat),
             (_, b"IHDR") => return Err(Error::InvalidPng),
             (_, b"iCCP" | b"cICP" | b"mDCV" | b"cLLI") => {
                 return Err(Error::UnsupportedColorSpace);

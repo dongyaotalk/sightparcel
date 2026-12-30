@@ -84,14 +84,11 @@ pub(crate) fn parse_strict(bytes: &[u8], budget: &Budget) -> Result<JsonValue, E
         .map_err(|_| Error::InvalidManifest("manifest must be valid UTF-8"))?;
     let ast_reserve = bytes.len().checked_mul(4).ok_or(CoreError::Overflow)?;
     let _work = budget.reserve(ast_reserve)?;
-    let mut parser = Parser {
-        bytes: text.as_bytes(),
-        pos: 0,
-    };
+    let mut parser = Parser { text, pos: 0 };
     parser.skip_ws();
     let value = parser.parse_value(0)?;
     parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
+    if parser.pos != parser.text.len() {
         return Err(Error::InvalidManifest("trailing content after JSON value"));
     }
     Ok(value)
@@ -174,13 +171,13 @@ fn write_string(s: &str, out: &mut Vec<u8>) {
 }
 
 struct Parser<'a> {
-    bytes: &'a [u8],
+    text: &'a str,
     pos: usize,
 }
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.text.as_bytes().get(self.pos).copied()
     }
 
     fn skip_ws(&mut self) {
@@ -194,7 +191,7 @@ impl<'a> Parser<'a> {
     }
 
     fn expect(&mut self, expected: &[u8]) -> Result<(), Error> {
-        if self.bytes[self.pos..].starts_with(expected) {
+        if self.text.as_bytes()[self.pos..].starts_with(expected) {
             self.pos += expected.len();
             Ok(())
         } else {
@@ -290,8 +287,8 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, Error> {
         self.pos += 1; // '"'
         let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        while self.pos < self.text.len() {
+            let b = self.text.as_bytes()[self.pos];
             match b {
                 b'"' => {
                     self.pos += 1;
@@ -341,8 +338,10 @@ impl<'a> Parser<'a> {
                     return Err(Error::InvalidManifest("unescaped control character"));
                 }
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| Error::InvalidManifest("invalid UTF-8"))?;
+                    let rest = self
+                        .text
+                        .get(self.pos..)
+                        .ok_or(Error::InvalidManifest("invalid UTF-8"))?;
                     let ch = rest
                         .chars()
                         .next()
@@ -356,11 +355,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, Error> {
-        if self.pos + 4 > self.bytes.len() {
+        if self.pos + 4 > self.text.len() {
             return Err(Error::InvalidManifest("truncated unicode escape"));
         }
-        let slice = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| Error::InvalidManifest("invalid unicode escape"))?;
+        let slice = self
+            .text
+            .get(self.pos..self.pos + 4)
+            .ok_or(Error::InvalidManifest("invalid unicode escape"))?;
         let val = u16::from_str_radix(slice, 16)
             .map_err(|_| Error::InvalidManifest("invalid hex in unicode escape"))?;
         self.pos += 4;
@@ -395,8 +396,10 @@ impl<'a> Parser<'a> {
                 "floating-point numbers are not allowed in manifest",
             ));
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| Error::InvalidManifest("invalid number bytes"))?;
+        let slice = self
+            .text
+            .get(start..self.pos)
+            .ok_or(Error::InvalidManifest("invalid number bytes"))?;
         if negative {
             if slice == "-0" {
                 return Err(Error::InvalidManifest("negative zero is not allowed"));
@@ -437,4 +440,19 @@ mod tests {
             Err(Error::InvalidManifest("manifest nesting exceeds depth 32"))
         ));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn utf8_boundaries_and_escaped_keys_stay_strict() {
+    let b = Budget::default();
+    let valid = r#""a視笺\ud83d\ude80b""#;
+    assert_eq!(
+        parse_strict(valid.as_bytes(), &b).unwrap().as_str(),
+        Some("a視笺🚀b")
+    );
+    for invalid in [r#""\u123视""#, r#"{"视":1,"\u89c6":2}"#, r#""\ud800x""#] {
+        assert!(parse_strict(invalid.as_bytes(), &b).is_err());
+    }
+    assert!(parse_strict(b"\"\xff\"", &b).is_err());
 }

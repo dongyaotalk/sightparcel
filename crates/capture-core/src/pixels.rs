@@ -72,6 +72,17 @@ impl Pixels {
         })
     }
 
+    pub(crate) fn over(&mut self, offset: usize, ink: [u8; 4]) {
+        let pixel: &mut [u8; 4] = (&mut self.data[offset..offset + 4]).try_into().unwrap();
+        *pixel = blend(ink, *pixel);
+    }
+
+    /// Change coordinates without copying or releasing the pixel reservation.
+    pub fn into_local(mut self) -> Self {
+        self.bounds = Rect::new(0, 0, self.bounds.width(), self.bounds.height()).unwrap();
+        self
+    }
+
     pub fn bounds(&self) -> Rect {
         self.bounds
     }

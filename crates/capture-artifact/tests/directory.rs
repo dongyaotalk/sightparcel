@@ -67,6 +67,9 @@ fn write_editable(target: &Path, budget: &Budget) -> (Manifest, Pixels, Pixels) 
             id: "ann-rect".into(),
             order: 0,
             visible: true,
+            fill: None,
+            cap: sightparcel_core::Cap::Round,
+            join: sightparcel_core::Join::Round,
             stroke_width_16: 32,
             color: [255, 0, 0, 255],
             geometry: AnnotationGeometry::Rect(SubPixelRect {
@@ -80,6 +83,9 @@ fn write_editable(target: &Path, budget: &Budget) -> (Manifest, Pixels, Pixels) 
             id: "ann-hidden-arrow".into(),
             order: 1,
             visible: false,
+            fill: None,
+            cap: sightparcel_core::Cap::Round,
+            join: sightparcel_core::Join::Round,
             stroke_width_16: 16,
             color: [0, 0, 0, 0],
             geometry: AnnotationGeometry::Arrow {
@@ -400,7 +406,7 @@ fn validates_structure_and_hashes_before_unsupported_required_features() {
     let (mut manifest, _, _) = write_editable(&dir, &budget);
 
     // Valid directory + valid manifest with unknown required feature -> UnsupportedFeature.
-    manifest.required_features = vec!["offline-ocr-v1".into()];
+    manifest.required_features.push("offline-ocr-v1".into());
     fs::write(dir.join("manifest.json"), manifest.to_json_bytes().unwrap()).unwrap();
     assert!(matches!(
         validate_directory(&dir, &budget, &Cancellation::default()),
@@ -506,4 +512,67 @@ fn rejects_manifest_semantic_cycles_stale_derivations_leakage_and_limits() {
         Err(Error::Core(CoreError::BudgetExceeded))
     ));
     assert_eq!(tiny.used(), 0);
+}
+
+#[test]
+fn revisions_preserve_source_bytes_and_fork_without_overwriting() {
+    use sightparcel_artifact::{prepare_revision, render_directory, Revision};
+    let root = TempRoot::new("revisions");
+    let b = Budget::default();
+    let cancel = Cancellation::default();
+    let original = root.path().join("v1.capart");
+    let (m, _, _) = write_editable(&original, &b);
+    assert_eq!(m.required_features, ["annotations-1"]);
+    let src_path = &m.resources[0].path;
+    let original_bytes = fs::read(original.join(src_path)).unwrap();
+    let old = fs::read(original.join("manifest.json")).unwrap();
+    let mut changes = m.annotations.clone();
+    let start = SubPixelPoint {
+        x_16: -160,
+        y_16: -64,
+    };
+    let end = SubPixelPoint { x_16: -96, y_16: 0 };
+    changes[0].geometry = AnnotationGeometry::Pen(vec![start, end]);
+    changes[1].geometry = AnnotationGeometry::Line { start, end };
+    let mut ids = std::collections::BTreeSet::new();
+    for i in 1..=3 {
+        let dest = root.path().join(format!("copy{i}.capart"));
+        let mut session = Session::default();
+        let ticket = session.acquire().unwrap();
+        session.acquired(&ticket).unwrap();
+        let op = session.prepare(&ticket).unwrap();
+        let next = Revision {
+            id: UuidV4::from_random_bytes([i; 16]),
+            branch: (i == 3).then(|| UuidV4::from_random_bytes([99; 16])),
+            crop: m.crop,
+            annotations: changes.clone(),
+        };
+        let prepared = prepare_revision(&mut session, &op, &original, &m, next, &b).unwrap();
+        commit_directory(&mut session, &prepared, &dest).unwrap();
+        let (edited, px) = render_directory(&dest, &b, &cancel).unwrap();
+        assert!(ids.insert(edited.revision_id.clone()));
+        assert_eq!(edited.revision, if i == 3 { 1 } else { 2 });
+        assert_eq!(edited.artifact_id == m.artifact_id, i != 3);
+        assert_eq!(edited.annotations, changes);
+        assert_eq!(edited.resources, &m.resources[..1]);
+        assert_eq!(fs::read(dest.join(src_path)).unwrap(), original_bytes);
+        assert_eq!(fs::read(original.join("manifest.json")).unwrap(), old);
+        assert_eq!(px.bounds().x(), 0);
+        assert!(dest.join("COMMITTED").is_file());
+    }
+    let mut bad = m.clone();
+    bad.required_features.clear();
+    assert!(bad.validate_semantics().is_err());
+    for width in [0, 1, 15, 16, 4096, 4097] {
+        let mut candidate = m.clone();
+        candidate.annotations[0].stroke_width_16 = width;
+        assert_eq!(
+            candidate.validate_semantics().is_ok(),
+            (1..=4096).contains(&width)
+        );
+        assert_eq!(
+            candidate.validate_supported_features().is_ok(),
+            (16..=4096).contains(&width)
+        );
+    }
 }

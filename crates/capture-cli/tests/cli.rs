@@ -143,7 +143,10 @@ fn import_strips_metadata_clears_zero_alpha_handles_rgb_and_rejects_hdr_or_icc()
         png::BitDepth::Eight,
         true,
         &rgba,
-        &[(b"tEXt", b"Author\0SecretUserName")],
+        &[
+            (b"tEXt", b"Author\0SecretUserName"),
+            (b"eXIf", b"II*\0PrivateThumbnail"),
+        ],
     );
     fs::write(&src_png, &png_bytes).unwrap();
 
@@ -170,6 +173,9 @@ fn import_strips_metadata_clears_zero_alpha_handles_rgb_and_rejects_hdr_or_icc()
     assert!(!stored_src_bytes
         .windows(b"SecretUserName".len())
         .any(|w| w == b"SecretUserName"));
+    assert!(!stored_src_bytes
+        .windows(16)
+        .any(|w| w == b"PrivateThumbnail"));
     let (_, decoded_src) =
         read_resource_pixels(&edit_capart, "src", &budget, &Cancellation::default()).unwrap();
     assert_eq!(decoded_src.sample(0, 0).unwrap(), [0, 0, 0, 0]);
@@ -218,7 +224,7 @@ fn import_strips_metadata_clears_zero_alpha_handles_rgb_and_rejects_hdr_or_icc()
     assert_eq!(flat_m.kind, ArtifactKind::FlattenedShare);
     assert!(flat_m.source.is_none());
 
-    // 4. Reject iCCP, cICP (HDR), non-sRGB gAMA, and 16-bit PNG with EXIT_UNSUPPORTED (3).
+    // 4. Reject iCCP, cICP (HDR), non-sRGB gAMA, and 16-bit PNG with EXIT_UNSUPPORTED_INPUT (3).
     for (name, bytes) in [
         (
             "iccp.png",
@@ -273,7 +279,7 @@ fn import_strips_metadata_clears_zero_alpha_handles_rgb_and_rejects_hdr_or_icc()
         let out = tmp.path().join(format!("{name}.capart"));
         fs::write(&p, &bytes).unwrap();
         let (code, _, _) = run_cli(&["import", p.to_str().unwrap(), out.to_str().unwrap()]);
-        assert_eq!(code, EXIT_UNSUPPORTED, "case {name}");
+        assert_eq!(code, 3, "case {name}");
         assert!(!out.exists(), "must leave no output for {name}");
     }
 }
@@ -300,6 +306,9 @@ fn validate_export_and_verified_share_prevent_leakage_and_overwrite() {
         id: "secret-hidden-note".into(),
         order: 0,
         visible: false,
+        fill: None,
+        cap: sightparcel_core::Cap::Round,
+        join: sightparcel_core::Join::Round,
         stroke_width_16: 16,
         color: [255, 0, 0, 255],
         geometry: AnnotationGeometry::Rect(SubPixelRect {
@@ -395,24 +404,73 @@ fn validate_export_and_verified_share_prevent_leakage_and_overwrite() {
     assert!(!shared_manifest_raw.contains(&input_manifest.resources[0].sha256));
     assert!(!shared_manifest_raw.contains("private_desktop_capture"));
 
-    // 4. Visible annotation without recipe == "flatten" is refused with EXIT_UNSUPPORTED (3).
+    // Visible layers must win over stale preview pixels, even when a
+    // producer calls its obsolete recipe "flatten".
     let mut visible_m = input_manifest.clone();
     visible_m.annotations[0].visible = true;
-    fs::write(
-        input_dir.join("manifest.json"),
-        visible_m.to_json_bytes().unwrap(),
-    )
-    .unwrap();
-    let refused_png = tmp.path().join("refused_share.png");
-    let (code, _, _) = run_cli(&[
-        "share",
-        input_dir.to_str().unwrap(),
-        refused_png.to_str().unwrap(),
-    ]);
-    assert_eq!(code, EXIT_UNSUPPORTED);
-    assert!(!refused_png.exists());
+    visible_m.annotations[0].fill = Some([255, 0, 0, 255]);
+    visible_m.resources[1].derivation.as_mut().unwrap().recipe = "flatten".into();
+    let write = |m: &sightparcel_artifact::Manifest| {
+        fs::write(input_dir.join("manifest.json"), m.to_json_bytes().unwrap()).unwrap();
+    };
+    write(&visible_m);
+    let visible = tmp.path().join("visible.png");
+    let exported = tmp.path().join("visible-export.png");
+    for (command, out) in [("share", &visible), ("export-image", &exported)] {
+        let (code, _, stderr) =
+            run_cli(&[command, input_dir.to_str().unwrap(), out.to_str().unwrap()]);
+        assert_eq!(code, EXIT_OK, "{stderr}");
+    }
+    assert_eq!(fs::read(&visible).unwrap(), fs::read(&exported).unwrap());
+    let png =
+        sightparcel_artifact::import_png_file(&visible, &budget, &Cancellation::default()).unwrap();
+    assert_eq!(png.pixels.bounds(), Rect::new(0, 0, 2, 2).unwrap());
+    assert_eq!(png.pixels.sample(0, 0).unwrap(), [255, 0, 0, 255]);
+    let flat = tmp.path().join("visible.capart");
+    assert_eq!(
+        run_cli(&["share", input_dir.to_str().unwrap(), flat.to_str().unwrap()]).0,
+        0
+    );
+    let (doc, result) =
+        read_resource_pixels(&flat, "rendered", &budget, &Cancellation::default()).unwrap();
+    assert!(doc.annotations.is_empty() && doc.source.is_none() && doc.required_features.is_empty());
+    assert_eq!(doc.resources.len(), 1);
+    assert_eq!(result.bytes(), png.pixels.bytes());
+    assert_ne!(doc.resources[0].sha256, input_manifest.resources[0].sha256);
 
-    // 5. Unknown required_features -> EXIT_UNSUPPORTED (3) when valid, EXIT_ERROR (1) when corrupted.
+    let refused = tmp.path().join("refused.png");
+    for w in 1..16 {
+        visible_m.annotations[0].stroke_width_16 = w;
+        write(&visible_m);
+        let (code, _, _) = run_cli(&[
+            "share",
+            input_dir.to_str().unwrap(),
+            refused.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 8);
+        assert!(!refused.exists());
+    }
+    visible_m.annotations[0].stroke_width_16 = 16;
+    visible_m.annotations[0].geometry = AnnotationGeometry::Redact(SubPixelRect {
+        x_16: -160 * 16,
+        y_16: -48 * 16,
+        width_16: 16,
+        height_16: 16,
+    });
+    visible_m.annotations[0].fill = None;
+    write(&visible_m);
+    assert_eq!(
+        run_cli(&[
+            "share",
+            input_dir.to_str().unwrap(),
+            refused.to_str().unwrap()
+        ])
+        .0,
+        8
+    );
+    assert!(!refused.exists());
+
+    // 5. Unknown required_features -> EXIT_UNSUPPORTED (8) when valid, EXIT_ERROR (1) when corrupted.
     let mut future_m = shared_m.clone();
     future_m.required_features = vec!["future-feature-v2".into()];
     fs::write(
@@ -471,4 +529,60 @@ fn cli_refuses_symlinks_on_import_validate_and_export() {
     symlink(&real_capart, &link_capart).unwrap();
     let (code, _, _) = run_cli(&["validate", link_capart.to_str().unwrap()]);
     assert_eq!(code, EXIT_ERROR);
+}
+
+#[test]
+fn animated_input_and_excessive_render_work_publish_nothing() {
+    let tmp = TempDir::new("budget");
+    let input = tmp.path().join("input.png");
+    let dir = tmp.path().join("input.capart");
+    let out = tmp.path().join("share.png");
+    let import = || run_cli(&["import", input.to_str().unwrap(), dir.to_str().unwrap()]).0;
+    let png = build_png(
+        1,
+        1,
+        png::ColorType::Rgba,
+        png::BitDepth::Eight,
+        true,
+        &[0; 4],
+        &[(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])],
+    );
+    fs::write(&input, png).unwrap();
+    assert_eq!(import(), 3);
+    assert!(!dir.exists());
+    let png = build_png(
+        256,
+        256,
+        png::ColorType::Rgba,
+        png::BitDepth::Eight,
+        true,
+        &vec![0; 256 * 256 * 4],
+        &[],
+    );
+    fs::write(&input, png).unwrap();
+    assert_eq!(import(), 0);
+    let mut m = validate_directory(&dir, &Budget::default(), &Cancellation::default()).unwrap();
+    m.required_features.push("annotations-1".into());
+    m.annotations = (0..4096)
+        .map(|order| Annotation {
+            id: format!("a{order}"),
+            order,
+            visible: true,
+            stroke_width_16: 16,
+            color: [0, 20, 30, 60],
+            cap: sightparcel_core::Cap::Round,
+            join: sightparcel_core::Join::Round,
+            fill: Some([0, 20, 30, 60]),
+            geometry: AnnotationGeometry::Rect(SubPixelRect {
+                x_16: 0,
+                y_16: 0,
+                width_16: 4096,
+                height_16: 4096,
+            }),
+        })
+        .collect();
+    fs::write(dir.join("manifest.json"), m.to_json_bytes().unwrap()).unwrap();
+    let (code, _, stderr) = run_cli(&["share", dir.to_str().unwrap(), out.to_str().unwrap()]);
+    assert_eq!(code, 4, "{stderr}");
+    assert!(!out.exists());
 }

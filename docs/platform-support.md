@@ -5,11 +5,11 @@
 | Target | Intended path | Build evidence for host | Device evidence | Next gate |
 | --- | --- | --- | --- | --- |
 | macOS Intel | ScreenCaptureKit, AppKit and Rust FFI | Local x86_64 build and three native harnesses | [T06 Intel, scaled 4K panel](development/macos-first-capture.md#t06-intel-regression) cold and warm paste, saves and 100 operations | Standard resolutions and desktop checks |
-| macOS Apple Silicon | Same interface, separate architecture | Native CI only, see PR jobs | Unverified | Separate Apple Silicon device evidence |
+| macOS Apple Silicon | Same interface, separate architecture | Native CI only, see daily checks | Unverified | Separate Apple Silicon device evidence |
 | Windows 11 x64 | DXGI, Win32 and per-monitor DPI awareness v2 | None | Unverified | T02w |
 | Linux | Desktop portal with explicit selection | None | Unverified | T14 if needed |
 
-Ordinary PNG output has Windows and Mac library tests. `sightparcel-artifact` (default `directory` feature) and `sightparcel-cli` add CaptureArtifact 0.1 `.capart` directory publication, root-handle no-follow validation, derivation checks, JSON Schema verification and explicit file import, export and verified share output, while `--no-default-features` stays PNG-only for Lite hosts. Interactive annotation rendering, pins, color sampling, multi-display capture, scrolling, ZIP, OCR and recording remain unimplemented. No format reader or writer is frozen for external compatibility. Record unsupported filesystem operations and their rejection tests as capabilities are introduced.
+Ordinary PNG output has Windows and Mac library tests. `sightparcel-artifact` (default `directory` feature) and `sightparcel-cli` add CaptureArtifact 0.1 `.capart` directory publication, root-handle no-follow validation, derivation checks, JSON Schema verification and explicit file import, export and verified share output, while `--no-default-features` stays PNG-only for Lite hosts. The [file renderer](decisions/0008-editable-annotations.md) supports rectangle, line, arrow and pen annotations. Native editing controls, pins, color sampling, multi-display capture, scrolling, ZIP, OCR and recording remain unimplemented. No format reader or writer is frozen for external compatibility. Record unsupported filesystem operations and their rejection tests as capabilities are introduced.
 
 Keep cross-builds, native harnesses, live capture and external readback in separate columns. For device claims record hardware, OS, architecture, density, permissions, lighting/color mode and topology. Distinguish static and changing content. See [acceptance](development/acceptance.md).
 

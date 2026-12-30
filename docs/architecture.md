@@ -1,6 +1,6 @@
 # Architecture
 
-The three default headless members implement the [pixel and session contract](decisions/0003-core-pixel-contract.md), [ordinary PNG output](decisions/0003a-png-output.md), [CaptureArtifact 0.1 directory publication and validation](decisions/0004-capture-artifact-directory.md) and the [explicit file CLI](decisions/0005-artifact-cli.md). The macOS host uses the non-default [FFI member](../crates/capture-ffi/Cargo.toml) (with `sightparcel-artifact` default features disabled) for single-display selection. Other hosts and interactive editing commands remain planned.
+The three default headless members implement the [pixel and session contract](decisions/0003-core-pixel-contract.md), [ordinary PNG output](decisions/0003a-png-output.md), [CaptureArtifact 0.1 directory publication and validation](decisions/0004-capture-artifact-directory.md) and the [explicit file CLI](decisions/0005-artifact-cli.md). The macOS host uses the non-default [FFI member](../crates/capture-ffi/Cargo.toml) (with `sightparcel-artifact` default features disabled) for single-display selection. The [shared renderer and bounded history](decisions/0008-editable-annotations.md) support file editing without a host GUI. Native editing controls and other hosts remain planned.
 
 | Owner | Responsibilities |
 | --- | --- |

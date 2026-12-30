@@ -129,40 +129,9 @@ pub struct SourceInfo {
     pub conversion_confidence: ConversionConfidence,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SubPixelPoint {
-    pub x_16: i64,
-    pub y_16: i64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SubPixelRect {
-    pub x_16: i64,
-    pub y_16: i64,
-    pub width_16: u32,
-    pub height_16: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AnnotationGeometry {
-    Rect(SubPixelRect),
-    Highlight(SubPixelRect),
-    Redact(SubPixelRect),
-    Arrow {
-        start: SubPixelPoint,
-        end: SubPixelPoint,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Annotation {
-    pub id: String,
-    pub order: u32,
-    pub visible: bool,
-    pub stroke_width_16: u32,
-    pub color: [u8; 4],
-    pub geometry: AnnotationGeometry,
-}
+pub use sightparcel_core::{
+    Annotation, AnnotationGeometry, Cap, Join, SubPixelPoint, SubPixelRect,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceRole {
@@ -308,6 +277,11 @@ impl Manifest {
             }
         }
 
+        if seen_features.contains("annotations-1") == self.annotations.is_empty() {
+            return Err(Error::InvalidManifest(
+                "annotations-1 must match the annotation list",
+            ));
+        }
         if self.resources.is_empty() || self.resources.len() > MAX_RESOURCES {
             return Err(Error::InvalidManifest("resource count out of range"));
         }
@@ -476,7 +450,16 @@ impl Manifest {
     }
 
     pub fn validate_supported_features(&self) -> Result<(), Error> {
-        if let Some(first) = self.required_features.first() {
+        if self.annotations.iter().any(|a| !a.supported()) {
+            return Err(Error::UnsupportedFeature(
+                "annotation style or geometry".into(),
+            ));
+        }
+        if let Some(first) = self
+            .required_features
+            .iter()
+            .find(|f| f.as_str() != "annotations-1")
+        {
             return Err(Error::UnsupportedFeature(first.clone()));
         }
         Ok(())
@@ -508,7 +491,7 @@ impl Manifest {
             revision_id: next_revision_id,
             revision: next_revision,
             kind: self.kind,
-            required_features: self.required_features.clone(),
+            required_features: features_for(self.required_features.clone(), &annotations),
             source: self.source.clone(),
             crop,
             annotations,
@@ -523,7 +506,12 @@ impl Manifest {
         new_artifact_id: UuidV4,
         new_revision_id: UuidV4,
     ) -> Result<Self, Error> {
-        if new_artifact_id == self.artifact_id || new_artifact_id == new_revision_id {
+        if new_artifact_id == self.artifact_id
+            || new_artifact_id == new_revision_id
+            || new_artifact_id == self.revision_id
+            || new_revision_id == self.revision_id
+            || new_revision_id == self.artifact_id
+        {
             return Err(Error::InvalidManifest(
                 "branch requires a distinct new artifact_id and revision_id",
             ));
@@ -635,62 +623,20 @@ fn check_acyclic<'a>(
 }
 
 fn validate_annotations(annotations: &[Annotation], bounds: Rect) -> Result<(), Error> {
-    let min_x = i128::from(bounds.x()) * SUBPIXEL_SCALE;
-    let min_y = i128::from(bounds.y()) * SUBPIXEL_SCALE;
-    let max_x = (i128::from(bounds.x()) + i128::from(bounds.width())) * SUBPIXEL_SCALE;
-    let max_y = (i128::from(bounds.y()) + i128::from(bounds.height())) * SUBPIXEL_SCALE;
-
-    let mut seen_ids = BTreeSet::new();
-    for (idx, ann) in annotations.iter().enumerate() {
-        if !is_identifier(&ann.id) || !seen_ids.insert(ann.id.as_str()) {
-            return Err(Error::InvalidManifest("invalid or duplicate annotation id"));
-        }
-        let expected_order =
-            u32::try_from(idx).map_err(|_| Error::InvalidManifest("too many annotations"))?;
-        if ann.order != expected_order {
-            return Err(Error::InvalidManifest(
-                "annotations must have sequential order 0..N",
-            ));
-        }
-        if ann.color[3] == 0 && (ann.color[0] != 0 || ann.color[1] != 0 || ann.color[2] != 0) {
-            return Err(Error::InvalidManifest(
-                "annotation transparent color must clear RGB",
-            ));
-        }
-        match ann.geometry {
-            AnnotationGeometry::Rect(r)
-            | AnnotationGeometry::Highlight(r)
-            | AnnotationGeometry::Redact(r) => {
-                if r.width_16 == 0 || r.height_16 == 0 {
-                    return Err(Error::InvalidManifest("annotation rect must be non-empty"));
-                }
-                let x0 = i128::from(r.x_16);
-                let y0 = i128::from(r.y_16);
-                let x1 = x0 + i128::from(r.width_16);
-                let y1 = y0 + i128::from(r.height_16);
-                if x0 < min_x || y0 < min_y || x1 > max_x || y1 > max_y {
-                    return Err(Error::InvalidManifest(
-                        "annotation rect outside source bounds",
-                    ));
-                }
-            }
-            AnnotationGeometry::Arrow { start, end } => {
-                if start == end {
-                    return Err(Error::InvalidManifest(
-                        "arrow start and end must be distinct",
-                    ));
-                }
-                for pt in [start, end] {
-                    let x = i128::from(pt.x_16);
-                    let y = i128::from(pt.y_16);
-                    if x < min_x || x > max_x || y < min_y || y > max_y {
-                        return Err(Error::InvalidManifest("arrow point outside source bounds"));
-                    }
-                }
-            }
-        }
+    if annotations.iter().any(|a| !is_identifier(&a.id)) {
+        return Err(Error::InvalidManifest("invalid annotation identifier"));
     }
-    Ok(())
+    sightparcel_core::validate_annotations(annotations, bounds)
+        .map_err(|_| Error::InvalidManifest("invalid annotation geometry, style, id or order"))
+}
+
+pub(crate) fn features_for(mut features: Vec<String>, annotations: &[Annotation]) -> Vec<String> {
+    if annotations.is_empty() {
+        features.retain(|f| f != "annotations-1");
+    } else if !features.iter().any(|f| f == "annotations-1") {
+        features.push("annotations-1".into());
+    }
+    features
 }
 
 fn rect_to_json(rect: Rect) -> JsonValue {
@@ -708,16 +654,36 @@ fn annotation_to_json(ann: &Annotation) -> JsonValue {
     m.insert("order".into(), JsonValue::Uint(u64::from(ann.order)));
     m.insert("visible".into(), JsonValue::Bool(ann.visible));
     m.insert(
-        "stroke_width_16".into(),
+        "stroke_width_p16".into(),
         JsonValue::Uint(u64::from(ann.stroke_width_16)),
     );
-    m.insert(
-        "color".into(),
+    let rgba = |c: [u8; 4]| {
         JsonValue::Array(
-            ann.color
-                .iter()
-                .map(|&c| JsonValue::Uint(u64::from(c)))
+            c.into_iter()
+                .map(|v| JsonValue::Uint(u64::from(v)))
                 .collect(),
+        )
+    };
+    m.insert("color".into(), rgba(ann.color));
+    m.insert("fill".into(), ann.fill.map_or(JsonValue::Null, rgba));
+    m.insert(
+        "cap".into(),
+        JsonValue::Str(
+            match ann.cap {
+                Cap::Round => "round",
+                Cap::Butt => "butt",
+            }
+            .into(),
+        ),
+    );
+    m.insert(
+        "join".into(),
+        JsonValue::Str(
+            match ann.join {
+                Join::Round => "round",
+                Join::Bevel => "bevel",
+            }
+            .into(),
         ),
     );
     let mut geom = BTreeMap::new();
@@ -734,8 +700,27 @@ fn annotation_to_json(ann: &Annotation) -> JsonValue {
             geom.insert("kind".into(), JsonValue::Str("redact".into()));
             insert_subpixel_rect(&mut geom, r);
         }
-        AnnotationGeometry::Arrow { start, end } => {
-            geom.insert("kind".into(), JsonValue::Str("arrow".into()));
+        AnnotationGeometry::Pen(ref points) => {
+            geom.insert("kind".into(), JsonValue::Str("pen".into()));
+            geom.insert(
+                "points_p16".into(),
+                JsonValue::Array(
+                    points
+                        .iter()
+                        .map(|p| {
+                            JsonValue::Array(vec![JsonValue::Int(p.x_16), JsonValue::Int(p.y_16)])
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        AnnotationGeometry::Line { start, end } | AnnotationGeometry::Arrow { start, end } => {
+            let kind = if matches!(ann.geometry, AnnotationGeometry::Line { .. }) {
+                "line"
+            } else {
+                "arrow"
+            };
+            geom.insert("kind".into(), JsonValue::Str(kind.into()));
             geom.insert("start_x_16".into(), JsonValue::Int(start.x_16));
             geom.insert("start_y_16".into(), JsonValue::Int(start.y_16));
             geom.insert("end_x_16".into(), JsonValue::Int(end.x_16));
@@ -874,6 +859,10 @@ fn parse_annotations(val: Option<&JsonValue>) -> Result<Vec<Annotation>, Error> 
     let items = val
         .and_then(JsonValue::as_array)
         .ok_or(Error::InvalidManifest("annotations must be an array"))?;
+    if items.len() > 4096 {
+        return Err(Error::InvalidManifest("too many annotations"));
+    }
+    let mut point_count = 0;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let obj = item
@@ -882,37 +871,43 @@ fn parse_annotations(val: Option<&JsonValue>) -> Result<Vec<Annotation>, Error> 
         require_exact_keys(
             obj,
             &[
+                "cap",
                 "color",
+                "fill",
                 "geometry",
                 "id",
+                "join",
                 "order",
-                "stroke_width_16",
+                "stroke_width_p16",
                 "visible",
             ],
         )?;
-        let color_arr = obj
-            .get("color")
-            .and_then(JsonValue::as_array)
-            .ok_or(Error::InvalidManifest("annotation color must be an array"))?;
-        if color_arr.len() != 4 {
-            return Err(Error::InvalidManifest(
-                "annotation color must have 4 RGBA8 bytes",
-            ));
-        }
-        let color = [
-            color_arr[0]
-                .as_u8()
-                .ok_or(Error::InvalidManifest("invalid color byte"))?,
-            color_arr[1]
-                .as_u8()
-                .ok_or(Error::InvalidManifest("invalid color byte"))?,
-            color_arr[2]
-                .as_u8()
-                .ok_or(Error::InvalidManifest("invalid color byte"))?,
-            color_arr[3]
-                .as_u8()
-                .ok_or(Error::InvalidManifest("invalid color byte"))?,
-        ];
+        let rgba = |v: &JsonValue| -> Result<[u8; 4], Error> {
+            let values = v
+                .as_array()
+                .filter(|c| c.len() == 4)
+                .ok_or(Error::InvalidManifest("expected RGBA"))?;
+            let mut c = [0; 4];
+            for (byte, v) in c.iter_mut().zip(values) {
+                *byte = v.as_u8().ok_or(Error::InvalidManifest("bad channel"))?;
+            }
+            Ok(c)
+        };
+        let color = rgba(&obj["color"])?;
+        let fill = match &obj["fill"] {
+            JsonValue::Null => None,
+            v => Some(rgba(v)?),
+        };
+        let cap = match req_str(obj, "cap")? {
+            "round" => Cap::Round,
+            "butt" => Cap::Butt,
+            _ => return Err(Error::InvalidManifest("invalid cap")),
+        };
+        let join = match req_str(obj, "join")? {
+            "round" => Join::Round,
+            "bevel" => Join::Bevel,
+            _ => return Err(Error::InvalidManifest("invalid join")),
+        };
         let visible = obj
             .get("visible")
             .and_then(JsonValue::as_bool)
@@ -936,21 +931,53 @@ fn parse_annotations(val: Option<&JsonValue>) -> Result<Vec<Annotation>, Error> 
                     _ => AnnotationGeometry::Redact(rect),
                 }
             }
-            "arrow" => {
+            kind @ ("line" | "arrow") => {
                 require_exact_keys(
                     geom_obj,
                     &["end_x_16", "end_y_16", "kind", "start_x_16", "start_y_16"],
                 )?;
-                AnnotationGeometry::Arrow {
-                    start: SubPixelPoint {
-                        x_16: req_i64(geom_obj, "start_x_16")?,
-                        y_16: req_i64(geom_obj, "start_y_16")?,
-                    },
-                    end: SubPixelPoint {
-                        x_16: req_i64(geom_obj, "end_x_16")?,
-                        y_16: req_i64(geom_obj, "end_y_16")?,
-                    },
+                let start = SubPixelPoint {
+                    x_16: req_i64(geom_obj, "start_x_16")?,
+                    y_16: req_i64(geom_obj, "start_y_16")?,
+                };
+                let end = SubPixelPoint {
+                    x_16: req_i64(geom_obj, "end_x_16")?,
+                    y_16: req_i64(geom_obj, "end_y_16")?,
+                };
+                if kind == "line" {
+                    AnnotationGeometry::Line { start, end }
+                } else {
+                    AnnotationGeometry::Arrow { start, end }
                 }
+            }
+            "pen" => {
+                require_exact_keys(geom_obj, &["kind", "points_p16"])?;
+                let bad = Error::InvalidManifest("invalid pen points");
+                let list = geom_obj["points_p16"]
+                    .as_array()
+                    .filter(|p| (2..=8192).contains(&p.len()))
+                    .ok_or(bad)?;
+                point_count += list.len();
+                if point_count > 65536 {
+                    return Err(Error::InvalidManifest("too many points"));
+                }
+                let mut points = Vec::with_capacity(list.len());
+                for pair in list {
+                    let coords = pair
+                        .as_array()
+                        .filter(|v| v.len() == 2)
+                        .ok_or(Error::InvalidManifest("invalid pen point"))?;
+                    let coord = |i: usize| {
+                        coords[i]
+                            .as_i64()
+                            .ok_or(Error::InvalidManifest("invalid pen coordinate"))
+                    };
+                    points.push(SubPixelPoint {
+                        x_16: coord(0)?,
+                        y_16: coord(1)?,
+                    });
+                }
+                AnnotationGeometry::Pen(points)
             }
             _ => return Err(Error::InvalidManifest("unknown annotation geometry kind")),
         };
@@ -958,8 +985,11 @@ fn parse_annotations(val: Option<&JsonValue>) -> Result<Vec<Annotation>, Error> 
             id: req_str(obj, "id")?.to_owned(),
             order: req_u32(obj, "order")?,
             visible,
-            stroke_width_16: req_u32(obj, "stroke_width_16")?,
+            stroke_width_16: req_u32(obj, "stroke_width_p16")?,
             color,
+            fill,
+            cap,
+            join,
             geometry,
         });
     }
