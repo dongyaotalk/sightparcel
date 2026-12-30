@@ -1,6 +1,6 @@
 # Architecture
 
-The two default members implement the [pixel and session contract](decisions/0003-core-pixel-contract.md) and [ordinary PNG output](decisions/0003a-png-output.md). The macOS host uses the non-default [FFI member](../crates/capture-ffi/Cargo.toml) for single-display selection. Other hosts, editing commands, directory exchange and the CLI remain planned.
+The two default members implement the [pixel and session contract](decisions/0003-core-pixel-contract.md), [ordinary PNG output](decisions/0003a-png-output.md) and [CaptureArtifact 0.1 directory publication and validation](decisions/0004-capture-artifact-directory.md). The macOS host uses the non-default [FFI member](../crates/capture-ffi/Cargo.toml) (with `sightparcel-artifact` default features disabled) for single-display selection. Other hosts, editing commands and the CLI remain planned.
 
 | Owner | Responsibilities |
 | --- | --- |
@@ -25,7 +25,7 @@ Use checked half-open pixel rectangles with a top-left origin. Distinguish logic
 
 ## CaptureArtifact 0.1
 
-This is a proposed development format. T02 has no directory reader, directory writer, schema or compatibility promise. PNG remains the everyday output.
+This is a development format implemented by T03 without a frozen external compatibility promise. PNG remains the everyday output.
 
 - Reserve a fresh `.capart` directory exclusively. Write `resources/<lowercase-sha256>.png`, then `manifest.json` and finally an exclusive empty `COMMITTED` marker. Reject incomplete directories. Open components relative to a selected root handle without following links or reparse points. Hash and decode the same bounded bytes.
 - The UTF-8 manifest names `capture-artifact` and `format_version` of `0.1`. Reject duplicate keys and trailing content. Validate structure, resource lengths and hashes, dimensions, references, derivation graph and geometry before checking supported features. Distinguish invalid data from valid unsupported features.

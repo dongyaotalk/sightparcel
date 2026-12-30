@@ -24,6 +24,19 @@ cargo test --locked -p sightparcel-artifact --no-default-features
 
 Record PR and main push Actions evidence separately, including both native file jobs. Simulated permission, unsupported-link and clipboard results cover program behavior only. Desktop acquisition, real clipboard transfers, external decoders, crash recovery and hardware timings remain unverified.
 
+## T03 directory checks
+
+Run `bash scripts/check.sh --bootstrap-schema` (after reviewing wheel hashes in `scripts/requirements-schema.txt`) plus both default and `--no-default-features` `sightparcel-artifact` tests and `cargo check --locked -p sightparcel-ffi --all-targets`.
+
+| Evidence | Required observation |
+| --- | --- |
+| Publication and commit | Exclusive `.capart` creation refuses existing paths, writes `resources/<sha256>.png` then `manifest.json` then empty `COMMITTED` under `Session::commit`, and leaves zero output when cancelled before commit |
+| Containment and links | Root, `resources/`, `manifest.json`, `COMMITTED` and resource PNG symlinks/reparse points, path traversal components, missing/non-empty `COMMITTED`, extra root files and orphan resources are rejected |
+| Integrity and leakage | Single-buffer SHA-256 and PNG decode under shared `Budget`, zero-alpha RGB leakage rejected, `flattened_share` rejects retained source/annotations/non-zero origin, strict JSON rejects duplicate keys, BOM, floats, depth > 32 and > 2 MiB |
+| Semantics and schema | UUIDv4, positive revision, branch/advance helpers, `1/16`-pixel geometry containment, derivation cycles/conflicts/stale revisions and structural errors are reported before `UnsupportedFeature`; `scripts/check_schema.py` and `test_schema.py` pass |
+
+Unix symlink tests run on macOS/Linux; Windows reparse-point enforcement uses `FILE_FLAG_OPEN_REPARSE_POINT` and is verified on `fs_windows` CI. Unsupported platforms return `Error::UnsupportedFilesystem`.
+
 ## T02m evidence boundary
 
 Follow the [Intel run sheet](macos-first-capture.md). Verify local native Rust, C and Swift calls and both Mac CI job architectures independently. Run the permission-free harnesses only on matching hardware. Build-only slices, registration success, injected input and live Carbon events are distinct observations. Check that one external process reads the published bytes and executes a paste, and that an independent file read matches the expected selected region.

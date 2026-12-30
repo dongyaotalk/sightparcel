@@ -1,0 +1,509 @@
+#![forbid(unsafe_code)]
+#![cfg(feature = "directory")]
+
+use sha2::{Digest, Sha256};
+use sightparcel_artifact::{
+    commit_directory, prepare_directory, read_resource_pixels, validate_directory, Annotation,
+    AnnotationGeometry, ArtifactKind, ArtifactSpec, ConversionConfidence, DerivedResourceSpec,
+    Error, Manifest, ResourceRole, SubPixelPoint, SubPixelRect, UuidV4, MAX_MANIFEST_BYTES,
+};
+use sightparcel_core::{
+    Budget, Cancellation, Delivery, Error as CoreError, Outcome, Phase, Pixels, Rect, Session,
+};
+use std::{
+    fs,
+    hash::{BuildHasher, RandomState},
+    io,
+    path::{Path, PathBuf},
+};
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new(label: &str) -> Self {
+        let suffix = RandomState::new().hash_one((std::process::id(), label));
+        let path = std::env::temp_dir().join(format!("sightparcel-t03-{label}-{suffix:016x}"));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sample_pixels(budget: &Budget, bounds: Rect, rgba: &[u8]) -> Pixels {
+    Pixels::from_rgba(
+        budget,
+        bounds,
+        bounds.width() as usize * 4,
+        rgba,
+        &Cancellation::default(),
+    )
+    .unwrap()
+}
+
+fn write_editable(target: &Path, budget: &Budget) -> (Manifest, Pixels, Pixels) {
+    let mut session = Session::default();
+    let cap = session.acquire().unwrap();
+    let src_bounds = Rect::new(-10, -4, 4, 4).unwrap();
+    let mut src_rgba = vec![0u8; 4 * 4 * 4];
+    for (i, px) in src_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px.copy_from_slice(&[(i * 15) as u8, 100, 200, if i == 0 { 0 } else { 255 }]);
+    }
+    let src = sample_pixels(budget, src_bounds, &src_rgba);
+    let crop = Rect::new(-9, -3, 2, 2).unwrap();
+    let cropped = src.crop(crop, cap.cancellation()).unwrap();
+    session.acquired(&cap).unwrap();
+    let op = session.prepare(&cap).unwrap();
+    let annotations = vec![
+        Annotation {
+            id: "ann-rect".into(),
+            order: 0,
+            visible: true,
+            stroke_width_16: 32,
+            color: [255, 0, 0, 255],
+            geometry: AnnotationGeometry::Rect(SubPixelRect {
+                x_16: -10 * 16 + 4,
+                y_16: -4 * 16 + 8,
+                width_16: 32,
+                height_16: 24,
+            }),
+        },
+        Annotation {
+            id: "ann-hidden-arrow".into(),
+            order: 1,
+            visible: false,
+            stroke_width_16: 16,
+            color: [0, 0, 0, 0],
+            geometry: AnnotationGeometry::Arrow {
+                start: SubPixelPoint {
+                    x_16: -10 * 16,
+                    y_16: -4 * 16,
+                },
+                end: SubPixelPoint {
+                    x_16: -6 * 16,
+                    y_16: 0,
+                },
+            },
+        },
+    ];
+    let prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::Editable {
+            artifact_id: UuidV4::from_random_bytes([0x11; 16]),
+            revision_id: UuidV4::from_random_bytes([0x22; 16]),
+            revision: 1,
+            required_features: vec![],
+            source_id: "src".into(),
+            source_pixels: &src,
+            conversion_confidence: ConversionConfidence::AssumedSrgb,
+            crop,
+            annotations,
+            derived: vec![DerivedResourceSpec {
+                id: "rendered".into(),
+                role: ResourceRole::Rendered,
+                pixels: &cropped,
+                inputs: vec!["src".into()],
+                recipe: "crop".into(),
+            }],
+        },
+    )
+    .unwrap();
+    let manifest = prepared.manifest().clone();
+    commit_directory(&mut session, &prepared, target).unwrap();
+    assert_eq!(
+        session.phase(),
+        Phase::Finished(Outcome::Committed(Delivery::Success))
+    );
+    (manifest, src, cropped)
+}
+
+#[test]
+fn editable_and_flattened_share_round_trip_and_identity_rules() {
+    let tmp = TempRoot::new("roundtrip");
+    let budget = Budget::default();
+    let editable_dir = tmp.path().join("edit.capart");
+    let (written, src, cropped) = write_editable(&editable_dir, &budget);
+
+    // Exact directory layout: COMMITTED (0 bytes), manifest.json, resources/<sha256>.png
+    assert_eq!(
+        fs::metadata(editable_dir.join("COMMITTED")).unwrap().len(),
+        0
+    );
+    let validated = validate_directory(&editable_dir, &budget, &Cancellation::default()).unwrap();
+    assert_eq!(validated, written);
+    assert_eq!(validated.kind, ArtifactKind::Editable);
+
+    let (_, read_src) =
+        read_resource_pixels(&editable_dir, "src", &budget, &Cancellation::default()).unwrap();
+    assert_eq!(read_src.bounds(), src.bounds());
+    assert_eq!(read_src.bytes(), src.bytes());
+
+    let (_, read_rend) =
+        read_resource_pixels(&editable_dir, "rendered", &budget, &Cancellation::default()).unwrap();
+    assert_eq!(read_rend.bounds(), cropped.bounds());
+    assert_eq!(read_rend.bytes(), cropped.bytes());
+
+    // Advance revision increments revision and preserves artifact_id; branch starts new history at 1.
+    let next = validated
+        .advance_revision(
+            UuidV4::from_random_bytes([0x33; 16]),
+            validated.crop,
+            validated.annotations.clone(),
+            validated.resources.clone(),
+        )
+        .unwrap();
+    assert_eq!(next.artifact_id, validated.artifact_id);
+    assert_eq!(next.revision, 2);
+    assert_eq!(next.resources[1].derivation.as_ref().unwrap().revision, 2);
+
+    let branch = next
+        .branch_history(
+            UuidV4::from_random_bytes([0x44; 16]),
+            UuidV4::from_random_bytes([0x55; 16]),
+        )
+        .unwrap();
+    assert_ne!(branch.artifact_id, next.artifact_id);
+    assert_eq!(branch.revision, 1);
+    assert_eq!(branch.resources[1].derivation.as_ref().unwrap().revision, 1);
+
+    // Flattened share carries only rendered pixels at (0,0), no source, no annotations.
+    let share_dir = tmp.path().join("share.capart");
+    let mut session = Session::default();
+    let cap = session.acquire().unwrap();
+    session.acquired(&cap).unwrap();
+    let op = session.prepare(&cap).unwrap();
+    let share_prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::FlattenedShare {
+            artifact_id: UuidV4::from_random_bytes([0x66; 16]),
+            revision_id: UuidV4::from_random_bytes([0x77; 16]),
+            revision: 1,
+            required_features: vec![],
+            rendered_id: "rendered".into(),
+            rendered_pixels: &cropped,
+        },
+    )
+    .unwrap();
+    commit_directory(&mut session, &share_prepared, &share_dir).unwrap();
+    let share_validated =
+        validate_directory(&share_dir, &budget, &Cancellation::default()).unwrap();
+    assert_eq!(share_validated.kind, ArtifactKind::FlattenedShare);
+    assert!(share_validated.source.is_none());
+    assert!(share_validated.annotations.is_empty());
+    assert_eq!(share_validated.resources.len(), 1);
+    assert_eq!(share_validated.crop, Rect::new(0, 0, 2, 2).unwrap());
+
+    // Exclusive reservation refuses existing destination without modifying it.
+    let mut s2 = Session::default();
+    let cap2 = s2.acquire().unwrap();
+    s2.acquired(&cap2).unwrap();
+    let op2 = s2.prepare(&cap2).unwrap();
+    let dup = prepare_directory(
+        &mut s2,
+        &op2,
+        ArtifactSpec::FlattenedShare {
+            artifact_id: UuidV4::from_random_bytes([0x88; 16]),
+            revision_id: UuidV4::from_random_bytes([0x99; 16]),
+            revision: 1,
+            required_features: vec![],
+            rendered_id: "rendered".into(),
+            rendered_pixels: &cropped,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        commit_directory(&mut s2, &dup, &share_dir),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(
+        validate_directory(&share_dir, &budget, &Cancellation::default()).unwrap(),
+        share_validated
+    );
+
+    drop((src, cropped, read_src, read_rend, share_prepared, dup));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn rejects_uncommitted_nonempty_marker_extra_and_orphan_files() {
+    let tmp = TempRoot::new("uncommitted");
+    let budget = Budget::default();
+    let dir = tmp.path().join("sample.capart");
+    let (manifest, _, _) = write_editable(&dir, &budget);
+
+    // Non-empty COMMITTED marker rejected.
+    fs::write(dir.join("COMMITTED"), b"x").unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &budget, &Cancellation::default()),
+        Err(Error::UncommittedDirectory)
+    ));
+
+    // Missing COMMITTED marker rejected.
+    fs::remove_file(dir.join("COMMITTED")).unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &budget, &Cancellation::default()),
+        Err(Error::UncommittedDirectory)
+    ));
+
+    // Restore empty COMMITTED, add unexpected root entry -> rejected.
+    fs::write(dir.join("COMMITTED"), b"").unwrap();
+    fs::write(dir.join("extra.txt"), b"leak").unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &budget, &Cancellation::default()),
+        Err(Error::InvalidDirectory(_))
+    ));
+    fs::remove_file(dir.join("extra.txt")).unwrap();
+
+    // Add orphan resource PNG -> rejected.
+    let orphan = dir
+        .join("resources")
+        .join(format!("{}.png", "0".repeat(64)));
+    fs::write(&orphan, b"orphan").unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &budget, &Cancellation::default()),
+        Err(Error::ResourceMismatch)
+    ));
+    fs::remove_file(&orphan).unwrap();
+
+    // Corrupt a resource byte while keeping length -> SHA-256 mismatch.
+    let res_path = dir.join(&manifest.resources[0].path);
+    let mut bytes = fs::read(&res_path).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&res_path, &bytes).unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &budget, &Cancellation::default()),
+        Err(Error::ResourceMismatch)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinks_on_root_resources_manifest_and_committed() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempRoot::new("symlinks");
+    let budget = Budget::default();
+    let real_dir = tmp.path().join("real.capart");
+    let (manifest, _, _) = write_editable(&real_dir, &budget);
+
+    // 1. Symlinked root .capart directory.
+    let linked_root = tmp.path().join("link.capart");
+    symlink(&real_dir, &linked_root).unwrap();
+    assert!(matches!(
+        validate_directory(&linked_root, &budget, &Cancellation::default()),
+        Err(Error::LinkNotAllowed)
+    ));
+
+    // 2. Symlinked COMMITTED file.
+    let outside_empty = tmp.path().join("empty");
+    fs::write(&outside_empty, b"").unwrap();
+    fs::remove_file(real_dir.join("COMMITTED")).unwrap();
+    symlink(&outside_empty, real_dir.join("COMMITTED")).unwrap();
+    assert!(matches!(
+        validate_directory(&real_dir, &budget, &Cancellation::default()),
+        Err(Error::LinkNotAllowed)
+    ));
+    fs::remove_file(real_dir.join("COMMITTED")).unwrap();
+    fs::write(real_dir.join("COMMITTED"), b"").unwrap();
+
+    // 3. Symlinked manifest.json.
+    let outside_manifest = tmp.path().join("manifest.json");
+    fs::copy(real_dir.join("manifest.json"), &outside_manifest).unwrap();
+    fs::remove_file(real_dir.join("manifest.json")).unwrap();
+    symlink(&outside_manifest, real_dir.join("manifest.json")).unwrap();
+    assert!(matches!(
+        validate_directory(&real_dir, &budget, &Cancellation::default()),
+        Err(Error::LinkNotAllowed)
+    ));
+    fs::remove_file(real_dir.join("manifest.json")).unwrap();
+    fs::copy(&outside_manifest, real_dir.join("manifest.json")).unwrap();
+
+    // 4. Symlinked resource PNG.
+    let res_rel = &manifest.resources[0].path;
+    let outside_png = tmp.path().join("outside.png");
+    fs::copy(real_dir.join(res_rel), &outside_png).unwrap();
+    fs::remove_file(real_dir.join(res_rel)).unwrap();
+    symlink(&outside_png, real_dir.join(res_rel)).unwrap();
+    assert!(matches!(
+        validate_directory(&real_dir, &budget, &Cancellation::default()),
+        Err(Error::LinkNotAllowed)
+    ));
+    fs::remove_file(real_dir.join(res_rel)).unwrap();
+    fs::copy(&outside_png, real_dir.join(res_rel)).unwrap();
+
+    // 5. Symlinked resources directory.
+    let outside_res = tmp.path().join("outside_resources");
+    fs::rename(real_dir.join("resources"), &outside_res).unwrap();
+    symlink(&outside_res, real_dir.join("resources")).unwrap();
+    assert!(matches!(
+        validate_directory(&real_dir, &budget, &Cancellation::default()),
+        Err(Error::LinkNotAllowed)
+    ));
+}
+
+#[test]
+fn rejects_zero_alpha_rgb_leakage_in_png_resource() {
+    let tmp = TempRoot::new("leak-alpha");
+    let budget = Budget::default();
+    let dir = tmp.path().join("alpha.capart");
+    let (mut manifest, _, _) = write_editable(&dir, &budget);
+
+    // Craft a valid PNG containing non-zero RGB under alpha == 0.
+    let mut leaked_png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut leaked_png, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        enc.set_deflate_compression(png::DeflateCompression::Level(1));
+        enc.set_filter(png::Filter::NoFilter);
+        let mut writer = enc.write_header().unwrap();
+        writer
+            .write_image_data(&[
+                99, 88, 77, 0, // leaked RGB under zero alpha
+                1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255,
+            ])
+            .unwrap();
+    }
+    let old_rel = manifest.resources[1].path.clone();
+    fs::remove_file(dir.join(&old_rel)).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(&leaked_png);
+    let new_hash = format!("{:x}", hasher.finalize());
+    manifest.resources[1].sha256 = new_hash.clone();
+    manifest.resources[1].path = format!("resources/{new_hash}.png");
+    manifest.resources[1].byte_length = leaked_png.len() as u64;
+    fs::write(dir.join(&manifest.resources[1].path), &leaked_png).unwrap();
+    fs::write(dir.join("manifest.json"), manifest.to_json_bytes().unwrap()).unwrap();
+
+    assert!(matches!(
+        validate_directory(&dir, &budget, &Cancellation::default()),
+        Err(Error::InvalidPng)
+    ));
+}
+
+#[test]
+fn validates_structure_and_hashes_before_unsupported_required_features() {
+    let tmp = TempRoot::new("features-order");
+    let budget = Budget::default();
+    let dir = tmp.path().join("future.capart");
+    let (mut manifest, _, _) = write_editable(&dir, &budget);
+
+    // Valid directory + valid manifest with unknown required feature -> UnsupportedFeature.
+    manifest.required_features = vec!["offline-ocr-v1".into()];
+    fs::write(dir.join("manifest.json"), manifest.to_json_bytes().unwrap()).unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &budget, &Cancellation::default()),
+        Err(Error::UnsupportedFeature(ref f)) if f == "offline-ocr-v1"
+    ));
+
+    // Break a resource hash while keeping required_features -> MUST report ResourceMismatch, NOT UnsupportedFeature!
+    let res_path = dir.join(&manifest.resources[0].path);
+    let mut bytes = fs::read(&res_path).unwrap();
+    bytes[5] ^= 0xff;
+    fs::write(&res_path, &bytes).unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &budget, &Cancellation::default()),
+        Err(Error::ResourceMismatch)
+    ));
+}
+
+#[test]
+fn rejects_manifest_semantic_cycles_stale_derivations_leakage_and_limits() {
+    let budget = Budget::default();
+    let tmp = TempRoot::new("semantics");
+    let dir = tmp.path().join("base.capart");
+    let (base, _, _) = write_editable(&dir, &budget);
+
+    // 1. Stale derivation revision.
+    let mut stale = base.clone();
+    stale.resources[1].derivation.as_mut().unwrap().revision = 99;
+    assert!(matches!(
+        stale.validate_semantics(),
+        Err(Error::StaleDerivation)
+    ));
+
+    // 2. Derivation cycle (A -> B -> A).
+    let mut cyclic = base.clone();
+    let mut b_res = cyclic.resources[1].clone();
+    b_res.id = "derived-b".into();
+    b_res.role = ResourceRole::Derived;
+    b_res.derivation.as_mut().unwrap().inputs = vec!["rendered".into()];
+    cyclic.resources[1].derivation.as_mut().unwrap().inputs = vec!["derived-b".into()];
+    cyclic.resources.push(b_res);
+    assert!(matches!(
+        cyclic.validate_semantics(),
+        Err(Error::DerivationCycle)
+    ));
+
+    // 3. Duplicate resource id conflict.
+    let mut dup_id = base.clone();
+    let dup = dup_id.resources[1].clone();
+    dup_id.resources.push(dup);
+    assert!(matches!(
+        dup_id.validate_semantics(),
+        Err(Error::ResourceConflict)
+    ));
+
+    // 4. Missing derivation reference.
+    let mut missing = base.clone();
+    missing.resources[1].derivation.as_mut().unwrap().inputs = vec!["nonexistent".into()];
+    assert!(matches!(
+        missing.validate_semantics(),
+        Err(Error::InvalidReference)
+    ));
+
+    // 5. Crop outside source bounds.
+    let mut bad_crop = base.clone();
+    bad_crop.crop = Rect::new(-11, -4, 2, 2).unwrap();
+    assert!(matches!(
+        bad_crop.validate_semantics(),
+        Err(Error::InvalidManifest(_))
+    ));
+
+    // 6. Annotation 1/16 pixel geometry outside source bounds.
+    let mut bad_ann = base.clone();
+    bad_ann.annotations[0].geometry = AnnotationGeometry::Rect(SubPixelRect {
+        x_16: -10 * 16 - 1,
+        y_16: -4 * 16,
+        width_16: 16,
+        height_16: 16,
+    });
+    assert!(matches!(
+        bad_ann.validate_semantics(),
+        Err(Error::InvalidManifest(_))
+    ));
+
+    // 7. FlattenedShare retaining source or annotations or non-zero origin is rejected.
+    let mut leaky = base.clone();
+    leaky.kind = ArtifactKind::FlattenedShare;
+    assert!(matches!(
+        leaky.validate_semantics(),
+        Err(Error::InvalidManifest(_))
+    ));
+
+    // 8. Manifest > 2 MiB rejected before parsing.
+    let huge = vec![b' '; MAX_MANIFEST_BYTES + 1];
+    assert!(matches!(
+        Manifest::parse_and_validate(&huge, &budget),
+        Err(Error::InvalidManifest(_))
+    ));
+
+    // 9. Tight budget fails validation without leaking budget reservation.
+    let tiny = Budget::new(32).unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &tiny, &Cancellation::default()),
+        Err(Error::Core(CoreError::BudgetExceeded))
+    ));
+    assert_eq!(tiny.used(), 0);
+}

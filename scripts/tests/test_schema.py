@@ -1,0 +1,162 @@
+import copy
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_schema as cs
+
+
+class SchemaTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.validator = staticmethod(cs.compile_artifact_schema())
+
+    def validate(self, manifest):
+        return cs.validate_manifest_bytes(json.dumps(manifest).encode("utf-8"), self.validator)
+
+    def test_valid_editable_and_flattened_share(self):
+        self.validate(cs.sample_editable_manifest())
+        self.validate(cs.sample_flattened_share_manifest())
+
+    def test_strict_json_duplicate_keys_trailing_bom_depth_and_size(self):
+        self.assertRaises(cs.InvalidManifestError, cs.load_strict_json, b'{"a":1,"a":2}')
+        self.assertRaises(cs.InvalidManifestError, cs.load_strict_json, b'{"a":1} extra')
+        self.assertRaises(cs.InvalidManifestError, cs.load_strict_json, b"\xef\xbb\xbf{}")
+        self.assertRaises(cs.InvalidManifestError, cs.load_strict_json, b'{"a":1.5}')
+        depth_32 = ("[" * 32 + "0" + "]" * 32).encode("utf-8")
+        cs.load_strict_json(depth_32)
+        depth_33 = ("[" * 33 + "0" + "]" * 33).encode("utf-8")
+        self.assertRaises(cs.InvalidManifestError, cs.load_strict_json, depth_33)
+        self.assertRaises(
+            cs.InvalidManifestError,
+            cs.load_strict_json,
+            b" " * (cs.MAX_MANIFEST_BYTES + 1),
+        )
+
+    def test_closed_object_rejects_unknown_metadata_keys(self):
+        m = cs.sample_editable_manifest()
+        m["window_title"] = "private"
+        self.assertRaises(cs.InvalidManifestError, self.validate, m)
+        m2 = cs.sample_editable_manifest()
+        m2["source"]["device_id"] = "display-0"
+        self.assertRaises(cs.InvalidManifestError, self.validate, m2)
+
+    def test_uuid_v4_and_revision_rules(self):
+        for bad_uuid in (
+            "11111111-1111-1111-8111-111111111111",  # version 1
+            "11111111-1111-4111-c111-111111111111",  # invalid variant
+            "11111111-1111-4111-8111-11111111111A",  # uppercase
+        ):
+            m = cs.sample_flattened_share_manifest()
+            m["artifact_id"] = bad_uuid
+            self.assertRaises(cs.InvalidManifestError, self.validate, m)
+        same = cs.sample_flattened_share_manifest()
+        same["revision_id"] = same["artifact_id"]
+        self.assertRaises(cs.InvalidManifestError, self.validate, same)
+        zero_rev = cs.sample_flattened_share_manifest()
+        zero_rev["revision"] = 0
+        self.assertRaises(cs.InvalidManifestError, self.validate, zero_rev)
+
+    def test_resource_count_size_and_pixel_limits(self):
+        # 129 resources exceeds MAX_RESOURCES=128
+        m = cs.sample_editable_manifest()
+        h = m["resources"][1]["sha256"]
+        for i in range(127):
+            m["resources"].append({
+                "id": f"extra-{i}",
+                "role": "derived",
+                "media_type": "image/png",
+                "sha256": h,
+                "path": f"resources/{h}.png",
+                "byte_length": 256,
+                "width": 32,
+                "height": 16,
+                "derivation": {"inputs": ["src"], "recipe": "crop", "revision": 1},
+            })
+        self.assertEqual(len(m["resources"]), 129)
+        self.assertRaises(cs.InvalidManifestError, self.validate, m)
+
+        # > 160 MiB single resource
+        big_item = cs.sample_flattened_share_manifest()
+        big_item["resources"][0]["byte_length"] = cs.MAX_RESOURCE_BYTES + 1
+        self.assertRaises(cs.InvalidManifestError, self.validate, big_item)
+
+        # > 512 MiB total encoded data across 4 resources of 150 MiB each
+        big_total = cs.sample_editable_manifest()
+        big_total["resources"][0]["byte_length"] = 150 * 1024 * 1024
+        big_total["resources"][1]["byte_length"] = 150 * 1024 * 1024
+        for idx in range(2):
+            hx = f"{idx + 1:064x}"
+            big_total["resources"].append({
+                "id": f"big-{idx}",
+                "role": "derived",
+                "media_type": "image/png",
+                "sha256": hx,
+                "path": f"resources/{hx}.png",
+                "byte_length": 150 * 1024 * 1024,
+                "width": 32,
+                "height": 16,
+                "derivation": {"inputs": ["src"], "recipe": "crop", "revision": 1},
+            })
+        self.assertRaises(cs.InvalidManifestError, self.validate, big_total)
+
+        # > 32 MiPixels (8192 * 8192 = 64 MiPixels)
+        huge_canvas = cs.sample_flattened_share_manifest()
+        huge_canvas["resources"][0]["width"] = 8192
+        huge_canvas["resources"][0]["height"] = 8192
+        huge_canvas["crop"]["width"] = 8192
+        huge_canvas["crop"]["height"] = 8192
+        self.assertRaises(cs.InvalidManifestError, self.validate, huge_canvas)
+
+    def test_derivation_cycles_stale_revisions_and_missing_refs(self):
+        # Stale revision
+        stale = cs.sample_editable_manifest()
+        stale["resources"][1]["derivation"]["revision"] = 2
+        self.assertRaises(cs.InvalidManifestError, self.validate, stale)
+
+        # Missing input reference
+        missing = cs.sample_editable_manifest()
+        missing["resources"][1]["derivation"]["inputs"] = ["ghost"]
+        self.assertRaises(cs.InvalidManifestError, self.validate, missing)
+
+        # 2-node cycle
+        cyc = cs.sample_editable_manifest()
+        b = copy.deepcopy(cyc["resources"][1])
+        b["id"] = "other"
+        b["role"] = "derived"
+        b["derivation"]["inputs"] = ["rendered"]
+        cyc["resources"][1]["derivation"]["inputs"] = ["other"]
+        cyc["resources"].append(b)
+        self.assertRaises(cs.InvalidManifestError, self.validate, cyc)
+
+    def test_geometry_and_flattened_share_leakage_rules(self):
+        bad_crop = cs.sample_editable_manifest()
+        bad_crop["crop"]["x"] = -11
+        self.assertRaises(cs.InvalidManifestError, self.validate, bad_crop)
+
+        bad_ann = cs.sample_editable_manifest()
+        bad_ann["annotations"][0]["geometry"]["x_16"] = -10 * 16 - 1
+        self.assertRaises(cs.InvalidManifestError, self.validate, bad_ann)
+
+        leak_origin = cs.sample_flattened_share_manifest()
+        leak_origin["crop"]["x"] = 1
+        self.assertRaises(cs.InvalidManifestError, self.validate, leak_origin)
+
+        leak_ann = cs.sample_flattened_share_manifest()
+        leak_ann["annotations"] = cs.sample_editable_manifest()["annotations"]
+        self.assertRaises(cs.InvalidManifestError, self.validate, leak_ann)
+
+    def test_invalid_data_reported_before_unsupported_feature(self):
+        valid_future = cs.sample_flattened_share_manifest()
+        valid_future["required_features"] = ["future-layer-v2"]
+        self.assertRaises(cs.UnsupportedFeatureError, self.validate, valid_future)
+
+        invalid_future = copy.deepcopy(valid_future)
+        invalid_future["resources"][0]["path"] = "resources/" + ("f" * 64) + ".png"
+        self.assertRaises(cs.InvalidManifestError, self.validate, invalid_future)
+
+
+if __name__ == "__main__":
+    unittest.main()
