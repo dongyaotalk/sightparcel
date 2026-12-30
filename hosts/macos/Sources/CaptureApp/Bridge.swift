@@ -1,0 +1,144 @@
+import Foundation
+
+struct CaptureFailure: LocalizedError {
+    let code: Int32
+    init(_ code: Int32) { self.code = code }
+
+    var errorDescription: String? {
+        switch Int(code) {
+        case SP_CANCELLED: return "Capture cancelled."
+        case SP_STALE: return "This selection is no longer current."
+        case SP_CLEARED: return "Copy failed after the clipboard was cleared."
+        case SP_LIMIT: return "This capture exceeds the available memory budget."
+        case SP_EXISTS: return "The file already exists. Choose a new name."
+        case SP_IO: return "Could not publish a new file. Use a writable local folder that supports hard links."
+        case SP_BUSY: return "Finish the current capture first."
+        case SP_PANIC: return "The capture worker stopped. Quit and reopen SightParcel."
+        default: return "The capture could not be processed (code \(code))."
+        }
+    }
+}
+
+func checked(_ code: Int32) throws {
+    if code != 0 { throw CaptureFailure(code) }
+}
+
+final class Lease {
+    private let raw: OpaquePointer
+
+    init(_ count: Int) throws {
+        guard count > 0 else { throw CaptureFailure(1) }
+        var pointer: OpaquePointer?
+        try checked(capture_reserve(UInt64(count), &pointer))
+        raw = pointer!
+    }
+
+    deinit { _ = capture_release(raw) }
+}
+
+// The lease follows all copies of the Data backing store, including handoff
+// from the dedicated worker to the main thread.
+func allocatedBytes(_ count: Int) throws -> Data {
+    let lease = try Lease(count)
+    guard let bytes = calloc(count, 1) else { throw CaptureFailure(7) }
+    return Data(bytesNoCopy: bytes, count: count, deallocator: .custom { ptr, _ in
+        free(ptr)
+        withExtendedLifetime(lease) {}
+    })
+}
+
+final class Ticket: @unchecked Sendable {
+    let raw: OpaquePointer
+    let generation: UInt64
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(_ raw: OpaquePointer, _ generation: UInt64) {
+        self.raw = raw
+        self.generation = generation
+    }
+
+    @discardableResult
+    func cancel() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if capture_cancel_token_request(raw) != 0 { return false }
+        stopped = true
+        return true
+    }
+
+    func check() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopped { throw CaptureFailure(6) }
+    }
+
+    // Swift ARC keeps this owned token reference alive through all shared calls.
+    deinit { _ = capture_cancel_token_release(raw) }
+}
+
+final class Bridge {
+    private(set) var session: OpaquePointer?
+    private(set) var owner = pthread_mach_thread_np(pthread_self())
+
+    init() throws {
+        try checked(capture_session_new(1, 0, UInt32(MemoryLayout<CaptureInput>.size), &session))
+    }
+
+    func begin(_ generation: UInt64, epoch: UInt64) throws -> Ticket {
+        var pointer: OpaquePointer?
+        try checked(capture_cancel_token_new(session, generation, epoch, &pointer))
+        return Ticket(pointer!, generation)
+    }
+
+    func ingest(_ ticket: Ticket, rgba: Data, width: Int, height: Int) throws {
+        let size = try PixelSize(width, height)
+        var desc = CaptureInput(abi_major: 1, abi_minor: 0,
+            struct_size: UInt32(MemoryLayout<CaptureInput>.size),
+            width: UInt32(width), height: UInt32(height), reserved: 0,
+            generation: ticket.generation, stride: UInt64(size.stride), len: UInt64(rgba.count))
+        try rgba.withUnsafeBytes { bytes in
+            try checked(capture_session_ingest_rgba(session, ticket.raw, &desc,
+                                                    bytes.bindMemory(to: UInt8.self).baseAddress))
+        }
+    }
+
+    func prepare(_ ticket: Ticket) throws {
+        try checked(capture_prepare_png(session, ticket.raw, ticket.generation))
+    }
+
+    func png(_ ticket: Ticket) throws -> Data {
+        var count: UInt64 = 0
+        try checked(capture_result_size(session, ticket.raw, ticket.generation, &count))
+        guard let n = Int(exactly: count) else { throw CaptureFailure(7) }
+        var data = try allocatedBytes(n)
+        try data.withUnsafeMutableBytes { bytes in
+            try checked(capture_result_copy_png(session, ticket.raw, ticket.generation,
+                bytes.bindMemory(to: UInt8.self).baseAddress, UInt64(n), &count))
+        }
+        guard n == count else { throw CaptureFailure(8) }
+        return data
+    }
+
+    func save(_ ticket: Ticket, to url: URL) throws {
+        guard url.isFileURL else { throw CaptureFailure(1) }
+        let bytes = Array(url.path.utf8)
+        try bytes.withUnsafeBufferPointer {
+            try checked(capture_save_png_new(session, ticket.raw, ticket.generation,
+                                             $0.baseAddress, UInt64($0.count)))
+        }
+    }
+
+    func end(_ ticket: Ticket) throws {
+        try checked(capture_session_end(session, ticket.raw, ticket.generation))
+    }
+
+    func close() throws {
+        guard let raw = session else { return }
+        let status = capture_session_close(raw)
+        if status != SP_PANIC { try checked(status) }
+        try checked(capture_session_free(raw))
+        session = nil
+        try checked(status)
+    }
+}

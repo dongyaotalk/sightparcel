@@ -1,0 +1,307 @@
+import AppKit
+import UniformTypeIdentifiers
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let worker = CaptureWorker()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let menu = NSMenu()
+    private let status = NSMenuItem(title: "Ready", action: nil, keyEquivalent: "")
+    private var hotkey: Hotkey?
+    private var monitor: Any?
+    private var ticket: Ticket?
+    private var display: Display?
+    private var frame: Frozen?
+    private var overlay: Overlay?
+    private var picker: NSSavePanel?
+    private var generation: UInt64 = 0
+    private var epoch: UInt64 = 0
+    private var busy = false
+    private var quitting = false
+    private var waitingForFrame = false
+    #if DEVICE_TRIALS
+    private var probe: DeviceProbe?
+    #endif
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "SightParcel")
+        item.button?.toolTip = "SightParcel"
+        menu.addItem(status)
+        menu.addItem(.separator())
+        let capture = menu.addItem(withTitle: "Capture Selection", action: #selector(fromMenu), keyEquivalent: "")
+        capture.target = self
+        menu.addItem(withTitle: "Cancel Capture", action: #selector(cancel), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit SightParcel", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item.menu = menu
+        hotkey = Hotkey { [weak self] in self?.trigger(hotkey: true) }
+        if hotkey == nil { status.title = "Shortcut unavailable · use the menu" }
+        else { capture.title += "     ⌃⌥S" }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, busy, event.keyCode == 53 else { return event }
+            cancel()
+            return nil
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(topologyChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        #if DEVICE_TRIALS
+        probe = DeviceProbe(hotkey: hotkey != nil)
+        probe?.start(menu: menu, cancel: { [weak self] in self?.cancel() })
+        #endif
+    }
+
+    @objc private func topologyChanged() {
+        if epoch < .max { epoch += 1 }
+        cancel()
+    }
+
+    @objc private func fromMenu() {
+        // Let the menu close before starting the snapshot.
+        DispatchQueue.main.async { self.trigger() }
+    }
+
+    private func trigger(hotkey: Bool = false) {
+        guard !busy, !quitting, generation < .max, epoch < .max else { return }
+        #if DEVICE_TRIALS
+        guard let probe, probe.acceptsTrigger(hotkey: hotkey) else { return }
+        #endif
+        generation += 1
+        let id = generation
+        busy = true
+        #if DEVICE_TRIALS
+        probe.triggered(hotkey: hotkey)
+        #endif
+        status.title = "Waiting for capture…"
+        NSApp.activate(ignoringOtherApps: true)
+        guard Permissions.requestIfNeeded() else {
+            if busy { finish(ScreenError.permission) }
+            return
+        }
+        guard busy, generation == id else { return }
+        do {
+            let source = try Display.current()
+            display = source
+            let currentEpoch = epoch
+            enqueue({ try $0.begin(id, epoch: currentEpoch) }) { result in
+                if !self.busy || id != self.generation {
+                    if case .success(let late) = result { self.retire(late) }
+                    return
+                }
+                do {
+                    let token = try result.get()
+                    self.ticket = token
+                    try self.validate(token)
+                    self.waitingForFrame = true
+                    ScreenCapture.freeze(source, ticket: token) { result in
+                        DispatchQueue.main.async { self.show(result, source, token) }
+                    }
+                    #if DEVICE_TRIALS
+                    self.probe?.acquiring()
+                    #endif
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak token] in
+                        guard let self, let token, self.ticket === token, self.waitingForFrame else { return }
+                        self.finish(ScreenError.frame)
+                    }
+                } catch { self.finish(error) }
+            }
+        } catch { finish(error) }
+    }
+
+    private func enqueue<T>(_ job: @escaping (Bridge) throws -> T,
+                            _ callback: @escaping (Result<T,Error>) -> Void) {
+        guard worker.submit({ bridge in
+            let result = Result { try job(bridge.get()) }
+            DispatchQueue.main.async { callback(result) }
+        }) else { callback(.failure(CaptureFailure(13))); return }
+    }
+
+    private func validate(_ token: Ticket) throws {
+        guard busy, token === ticket, generation == token.generation, !quitting else { throw CaptureFailure(5) }
+        try token.check()
+        guard Permissions.allowed else { throw ScreenError.permission }
+        guard try Display.current() == display else { throw ScreenError.display }
+    }
+
+    private func show(_ result: Result<Frozen,Error>, _ source: Display, _ token: Ticket) {
+        guard ticket === token else {
+            #if DEVICE_TRIALS
+            probe?.discarded()
+            #endif
+            return
+        }
+        waitingForFrame = false
+        do {
+            try validate(token)
+            let frozen = try result.get()
+            #if DEVICE_TRIALS
+            probe?.received(frozen)
+            #endif
+            frame = frozen
+            status.title = "Select a region"
+            overlay = Overlay(display: source, frozen: frozen, confirm: { [weak self] rect, destination in
+                self?.select(rect, destination, token)
+            }, cancel: { [weak self] in self?.cancel() })
+            #if DEVICE_TRIALS
+            if let overlay { probe?.presented(overlay) }
+            #endif
+        } catch { finish(error) }
+    }
+
+    private func select(_ rect: CGRect, _ destination: Destination, _ token: Ticket) {
+        guard ticket === token, let frozen = frame else { return }
+        #if DEVICE_TRIALS
+        probe?.confirmed()
+        #endif
+        overlay?.detach()
+        overlay = nil
+        frame = nil
+        status.title = "Preparing selection…"
+        // Empty the one-shot handoff before scheduling the UI callback. The
+        // queue can still hold the completed job when the UI observes it.
+        var handoff: Frozen? = frozen
+        enqueue({ bridge in
+            guard let source = handoff else { throw ScreenError.frame }
+            defer { handoff = nil }
+            let bytes = try source.compact(rect, ticket: token)
+            #if DEVICE_TRIALS
+            if DeviceProbe.active { try Grid.verify(bytes) }
+            #endif
+            try bridge.ingest(token, rgba: bytes, width: Int(rect.width), height: Int(rect.height))
+        }) { result in
+            guard self.ticket === token else { return }
+            do {
+                try result.get()
+                try self.validate(token)
+                #if DEVICE_TRIALS
+                if let probe = self.probe {
+                    try probe.selected()
+                    if probe.memoryCheck {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                            guard self.ticket === token else { return }
+                            self.prepare(token, path: nil)
+                        }
+                        return
+                    }
+                    if let url = probe.saveURL {
+                        self.prepare(token, path: url)
+                        return
+                    }
+                }
+                #endif
+                if destination == .save { self.choosePath(token) }
+                else { self.prepare(token, path: nil) }
+            } catch { self.finish(error) }
+        }
+    }
+
+    private func choosePath(_ token: Ticket) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "Selection.png"
+        panel.canCreateDirectories = false
+        panel.message = "Choose a new name in a local folder. Existing files will not be replaced."
+        picker = panel
+        panel.begin { [weak self, weak panel] response in
+            guard let self, self.ticket === token else { return }
+            let url = panel?.url
+            self.picker = nil
+            guard response == .OK, let url else { self.cancel(); return }
+            self.prepare(token, path: url)
+        }
+    }
+
+    private func prepare(_ token: Ticket, path: URL?) {
+        enqueue({ bridge -> Data? in
+            try bridge.prepare(token)
+            return path == nil ? try bridge.png(token) : nil
+        }) { result in
+            guard self.ticket === token else { return }
+            do {
+                let data = try result.get()
+                try self.validate(token)
+                #if DEVICE_TRIALS
+                if let probe = self.probe {
+                    probe.prepared(copyBytes: data?.count)
+                    if probe.cancelBeforeCommit { self.cancel(); return }
+                }
+                #endif
+                if let path {
+                    self.enqueue({ try $0.save(token, to: path) }) { saved in
+                        guard self.ticket === token else { return }
+                        do { try saved.get(); self.finish(nil, message: "Saved PNG") }
+                        catch { self.finish(error) }
+                    }
+                } else if let data {
+                    try Clipboard.publish(data, ticket: token)
+                    self.finish(nil, message: "Copied PNG")
+                }
+            } catch { self.finish(error) }
+        }
+    }
+
+    @objc private func cancel() {
+        guard busy else { return }
+        if let ticket, !ticket.cancel() { status.title = "Finishing…"; return }
+        finish(nil, message: "Cancelled")
+    }
+
+    private func retire(_ token: Ticket) {
+        worker.submit { result in
+            do { try result.get().end(token) }
+            catch { DispatchQueue.main.async { self.status.title = "Worker unavailable · reopen SightParcel" } }
+        }
+    }
+
+    private func finish(_ error: Error?, message: String = "Ready") {
+        busy = false
+        waitingForFrame = false
+        #if DEVICE_TRIALS
+        probe?.completed(error: error, message: message, token: ticket)
+        #endif
+        if let token = ticket {
+            if error != nil { token.cancel() }
+            retire(token)
+        }
+        ticket = nil
+        frame = nil
+        display = nil
+        overlay?.detach()
+        overlay = nil
+        picker?.cancel(nil)
+        picker = nil
+        status.title = error?.localizedDescription ?? message
+        item.button?.toolTip = "SightParcel · \(status.title)"
+        #if DEVICE_TRIALS
+        if probe != nil { return }
+        #endif
+        if let error, !quitting {
+            let alert = NSAlert()
+            alert.messageText = "SightParcel"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if quitting { return .terminateLater }
+        quitting = true
+        cancel()
+        hotkey = nil
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        // terminate(_:) can spin a modal loop while already on the main queue.
+        // A second main-queue block cannot run until that first block returns.
+        worker.shutdown { [self] error in
+            performSelector(onMainThread: #selector(replyToQuit(_:)),
+                            with: NSNumber(value: error == nil), waitUntilDone: false,
+                            modes: [RunLoop.Mode.modalPanel.rawValue, RunLoop.Mode.default.rawValue,
+                                    RunLoop.Mode.common.rawValue])
+        }
+        return .terminateLater
+    }
+
+    @objc private func replyToQuit(_ drained: NSNumber) {
+        #if DEVICE_TRIALS
+        if probe != nil { print("drained \(drained.boolValue)") ; fflush(stdout) }
+        #endif
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
+}

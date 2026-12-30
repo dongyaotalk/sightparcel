@@ -1,12 +1,18 @@
 # Capture measurement protocol
 
-T01 defines a protocol and verifies the arithmetic with synthetic input. **All capture measurements are N/A.** The [summary script](../../scripts/bench_capture.py) reads existing records. It has no desktop control or capture functions.
+T01 defines a protocol and verifies the arithmetic with synthetic input. The [Intel trial record](macos-first-capture.md) separates device measurements from fixture tests. The [summary script](../../scripts/bench_capture.py) reads existing records. It has no desktop control or capture functions.
 
 ## T02 library baseline
 
 Account for borrowed bytes, owned frame, compact selection, worker scratch and full encoded capacity at their actual overlapping lifetimes. The [pixel contract](../decisions/0003-core-pixel-contract.md) defines the shared ledger. The [PNG contract](../decisions/0003a-png-output.md) includes a streaming readback in preparation. Include it in future PNG-ready latency. Report file synchronization and publication separately.
 
-The synthetic tests verify reservation release while a small selection or encoded output survives. They exercise independent maximum width and height under 3 MiB. They do not measure process memory or full-canvas throughput. The [dependency ledger](../../THIRD_PARTY.md#t02-cargo-dependencies) records an isolated build and size estimate. No capture or paste trials have run.
+The synthetic tests verify reservation release while a small selection or encoded output survives. They exercise independent maximum width and height under 3 MiB. They do not measure process memory or full-canvas throughput. The [dependency ledger](../../THIRD_PARTY.md#t02-cargo-dependencies) records an isolated build and size estimate. T02 included no capture or paste trials.
+
+## Intel probe
+
+Use the [T02m run sheet](macos-first-capture.md). The opt-in device bundle emits only stage times, outcomes, anonymous trial numbers, marker state and resource counters. The controller and external reader use the same system uptime in integer microseconds. Record the cost of launching a process separately. A menu action dispatched by the probe is a menu trial. Only a Carbon callback counts as a hotkey.
+
+After the frozen image has been drawn, flush the layer transaction and wait for at least two display-link ticks. Require a key panel at the capture level, a visible window, visible occlusion state and the correct first responder before dispatching the drag. Abort if presentation takes more than two seconds. This is a conservative software proxy for visibility with frame-interval uncertainty and scheduling jitter. It cannot establish physical photon timing. Include conversion, worker scheduling, the synthetic guard, encode, clipboard write or link and the independent reader in their respective intervals. Record file checks separately. The external AppKit receiver decodes using ImageIO and performs a paste action into an editable image view. Any mismatch stops the group.
 
 ## Plan a paired run
 

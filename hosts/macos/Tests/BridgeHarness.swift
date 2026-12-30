@@ -1,0 +1,489 @@
+import AppKit
+import QuartzCore
+import ImageIO
+
+private func micros() -> UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
+
+private func record(_ message: String) {
+    print(message)
+    fflush(stdout)
+}
+
+// Match the first 64 rows of either original 1080p test pattern. A mismatch
+// stops before any copy or save. Never write or print unexpected pixels.
+enum Grid {
+    static let width = 1920
+    static let height = 64
+
+    static func verify(_ bytes: Data) throws {
+        guard bytes.count == width * height * 4 else { throw ScreenError.frame }
+        try bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let marker = raw[width*4]
+            guard marker == 0 || marker == 255 else { throw ScreenError.color }
+            for y in 0..<height {
+                for x in 0..<width {
+                    let i = (y*width+x)*4
+                    let band = 8*x/width
+                    let rule = x%32 == 0 || y%32 == 0
+                    let start = x < 32 && y > 0 && y < 32
+                    for c in 0..<3 {
+                        let value: UInt8 = start ? marker : (rule || band & (4 >> c) != 0 ? 255 : 0)
+                        guard raw[i+c] == value else { throw ScreenError.color }
+                    }
+                    guard raw[i+3] == 255 else { throw ScreenError.color }
+                }
+            }
+        }
+    }
+
+    static func verify(_ image: CGImage) throws -> Int {
+        guard image.width == width, image.height == height else { throw ScreenError.frame }
+        var pixels = Data(count: width*height*4)
+        try pixels.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            guard let ctx = CGContext(data: raw.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width*4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw ScreenError.color }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        try verify(pixels)
+        return pixels[width*4] == 0 ? 0 : 1
+    }
+
+    static func decode(_ data: Data) throws -> Int {
+        guard data.count < 1024*1024, let src = CGImageSourceCreateWithData(data as CFData,nil),
+              let image = CGImageSourceCreateImageAtIndex(src,0,nil) else { throw ScreenError.frame }
+        return try verify(image)
+    }
+}
+
+#if DEVICE_TRIALS
+
+// Compiled only into the explicitly requested local test bundle. No hooks or
+// device runner are linked into the ordinary Lite application.
+private final class Stimulus: NSView {
+    let images: [CGImage]
+    let scale: CGFloat
+    var marker = 0
+    var instruction = "Synthetic display verification    ·    Esc to cancel"
+    var rect: CGRect {
+        CGRect(x: (bounds.width-1920/scale)/2, y: (bounds.height-1080/scale)/2,
+               width: 1920/scale, height: 1080/scale)
+    }
+
+    init(directory: URL, screen: NSScreen) throws {
+        scale = screen.backingScaleFactor
+        images = try (0...1).map { i in
+            let url = directory.appendingPathComponent("grid-1080p-\(i).png")
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  image.width == 1920, image.height == 1080 else { throw ScreenError.frame }
+            return image
+        }
+        super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.setFill()
+        bounds.fill()
+        let ctx = NSGraphicsContext.current!.cgContext
+        ctx.interpolationQuality = .none
+        ctx.draw(images[marker], in: rect)
+        let label = "SightParcel    ·    " + instruction
+        label.draw(at: CGPoint(x: 24,y: 28), withAttributes: [.foregroundColor: NSColor.white,
+            .font: NSFont.systemFont(ofSize: 18,weight: .medium)])
+    }
+}
+
+final class DeviceProbe: NSObject {
+    static let active = CommandLine.arguments.dropFirst().first == "--device-test"
+    private(set) static var sourceWindow: CGWindowID?
+    private let mode: String
+    private let directory: URL
+    private var stimulus: Stimulus?
+    private var window: NSWindow?
+    private var menu: NSMenu?
+    private var sequence = [String]()
+    private var index = 0
+    private var current: String { sequence[index] }
+    private var change = 0
+    private var late = 0
+    private var stop: (() -> Void)?
+    private var animation: Timer?
+    private var refresh: CADisplayLink?
+    private var ticks = 0
+    private weak var overlay: Overlay?
+    private weak var frozen: Frozen?
+    private let receiver = Process()
+    private let inbox = Pipe()
+    private let reply = Pipe()
+    private weak var fullImage: CGImage?
+    private var running = false
+    private var armed = false
+
+    func acceptsTrigger(hotkey: Bool) -> Bool {
+        armed && !running && index < sequence.count && (mode == "hotkey") == hotkey
+    }
+
+    var memoryCheck: Bool { mode == "memory" }
+    var cancelBeforeCommit: Bool { current == "cancel-copy" || current == "cancel-save" }
+    var saveURL: URL? {
+        if current == "write-error" { return directory.appendingPathComponent("absent/test.png") }
+        if current == "exists" { return directory.appendingPathComponent("sentinel.png") }
+        if current.contains("save") { return directory.appendingPathComponent("trial-\(index).png") }
+        return nil
+    }
+
+    init?(hotkey: Bool) {
+        let args = CommandLine.arguments
+        guard Self.active, args.count == 4 else { return nil }
+        mode = args[2]
+        directory = URL(fileURLWithPath: args[3], isDirectory: true)
+        super.init()
+        record("ready \(micros()) pid \(getpid()) registered \(hotkey) access \(Permissions.allowed)")
+    }
+
+    func start(menu: NSMenu, cancel: @escaping () -> Void) {
+        self.menu = menu
+        stop = cancel
+        if mode == "preflight" { quit(); return }
+        if mode == "idle" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 70) { [weak self] in
+                record("idle_end \(micros()) budget \(capture_budget_used())")
+                self?.quit()
+            }
+            return
+        }
+        if mode == "permission" {
+            let before = NSPasteboard.general.changeCount
+            NSApp.activate(ignoringOtherApps: true)
+            let allowed = Permissions.requestIfNeeded()
+            record("permission \(allowed) unchanged \(NSPasteboard.general.changeCount == before)")
+            quit()
+            return
+        }
+        guard Permissions.allowed else { record("denied"); quit(); return }
+        switch mode {
+        case "hotkey", "smoke", "memory": sequence = [mode]
+        case "faults": sequence = ["escape-frame","escape-select","rapid","exists","write-error","cancel-copy","cancel-save"]
+        case "normal": sequence = (0..<30).flatMap { _ in ["static","dynamic"] } + ["static-save","dynamic-save"]
+        default: record("unknown"); quit(); return
+        }
+        do {
+            let screen = NSScreen.screens[0]
+            let view = try Stimulus(directory: directory, screen: screen)
+            if mode == "hotkey" {
+                view.instruction = "Press Control + Option + S once    ·    请按一次 ⌃⌥S    ·    30 s"
+            }
+            stimulus = view
+            let cover = NSWindow(contentRect: screen.frame, styleMask: .borderless,
+                                 backing: .buffered, defer: false)
+            window = cover
+            cover.isReleasedWhenClosed = false
+            cover.colorSpace = .sRGB
+            cover.hasShadow = false
+            cover.level = .statusBar
+            cover.contentView = view
+            cover.setFrame(screen.frame, display: false)
+            guard cover.frame == screen.frame, view.bounds.size == screen.frame.size else {
+                throw ScreenError.display
+            }
+            cover.orderFrontRegardless()
+            cover.display()
+            Self.sourceWindow = CGWindowID(exactly: cover.windowNumber)
+            if mode == "faults" {
+                try Data("sentinel".utf8).write(to: directory.appendingPathComponent("sentinel.png"),
+                                                options: .withoutOverwriting)
+            }
+            let harness = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("BridgeHarness")
+            receiver.executableURL = harness
+            receiver.arguments = ["--receive-grid"]
+            receiver.standardInput = inbox
+            receiver.standardOutput = reply
+            try receiver.run()
+            record("display \(Int(view.bounds.width*view.scale))x\(Int(view.bounds.height*view.scale)) scale \(view.scale)")
+            reply.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return }
+                let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                DispatchQueue.main.async { self?.answer(message) }
+            }
+        } catch { record("setup_failed"); quit() }
+    }
+
+    private func next() {
+        guard index < sequence.count else { record("complete \(index) late \(late)"); quit(); return }
+        change = NSPasteboard.general.changeCount
+        record("trial \(index) \(current) budget \(capture_budget_used())")
+        if current.hasPrefix("dynamic") {
+            stimulus?.marker = 1
+            animation = Timer.scheduledTimer(withTimeInterval: 0.20, repeats: true) { [weak self] _ in
+                guard let view = self?.stimulus else { return }
+                view.marker = 1 - view.marker
+                view.display()
+                record("flip \(micros()) \(view.marker)")
+            }
+        } else { stimulus?.marker = 0 }
+        stimulus?.display()
+        if mode == "hotkey" {
+            armed = true
+            record("awaiting_hotkey")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self, !self.running, self.index == 0 else { return }
+                record("hotkey_timeout")
+                self.quit()
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) { [weak self] in
+            self?.armed = true
+            self?.menu?.performActionForItem(at: 2)
+        }
+    }
+
+    func triggered(hotkey: Bool) {
+        armed = false
+        running = true
+        record("trigger \(micros()) \(hotkey ? "hotkey" : "menu")")
+    }
+
+    func acquiring() {
+        if current == "escape-frame" { escape() }
+        if current == "rapid" { menu?.performActionForItem(at: 2) }
+    }
+
+    func discarded() { late += 1; record("late_discarded") }
+
+    private func escape() {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: overlay?.windowNumber ?? 0,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53)!
+        NSApp.postEvent(event, atStart: true)
+    }
+
+    func received(_ frame: Frozen) {
+        frozen = frame
+        fullImage = frame.image
+        record("frame \(micros()) stride \(frame.image.bytesPerRow) budget \(capture_budget_used())")
+    }
+
+    func presented(_ panel: Overlay) {
+        overlay = panel
+        CATransaction.flush()
+        ticks = 0
+        refresh = panel.displayLink(target: self, selector: #selector(vsync))
+        refresh?.add(to: .main, forMode: .common)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak panel] in
+            guard let self, let panel, self.overlay === panel, self.refresh != nil else { return }
+            record("presentation_timeout visible \(panel.isVisible) occlusion \(panel.occlusionState.contains(.visible)) key \(panel.isKeyWindow)")
+            self.stop?()
+        }
+    }
+
+    @objc private func vsync() {
+        ticks += 1
+        guard ticks >= 2, refresh != nil, let panel = overlay,
+              panel.level == .screenSaver, panel.isKeyWindow,
+              let view = panel.contentView as? SelectionView,
+              panel.isVisible, panel.occlusionState.contains(.visible), let stimulus else { return }
+        refresh?.invalidate()
+        refresh = nil
+        record("visible \(micros())")
+        guard panel.firstResponder === view else { record("no_responder"); stop?(); return }
+        record("interactive \(micros())")
+        if current == "escape-select" { escape(); return }
+        let top = CGPoint(x: stimulus.rect.minX, y: stimulus.rect.maxY)
+        let end = CGPoint(x: stimulus.rect.maxX, y: top.y - CGFloat(Grid.height)/stimulus.scale)
+        for (type,point) in [(NSEvent.EventType.leftMouseDown,top),(.leftMouseDragged,end),(.leftMouseUp,end)] {
+            let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            switch type {
+            case .leftMouseDown: view.mouseDown(with: event)
+            case .leftMouseDragged: view.mouseDragged(with: event)
+            default: view.mouseUp(with: event)
+            }
+        }
+        let save = saveURL != nil
+        let key = NSEvent.keyEvent(with: .keyDown, location: end, modifierFlags: save ? [.command] : [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+            context: nil, characters: save ? "s" : "\r", charactersIgnoringModifiers: save ? "s" : "\r",
+            isARepeat: false, keyCode: save ? 1 : 36)!
+        if save { _ = view.performKeyEquivalent(with: key) } else { view.keyDown(with: key) }
+    }
+
+    func confirmed() { record("confirm \(micros())") }
+
+    func selected() throws {
+        record("selection \(micros()) released \(frozen == nil && fullImage == nil) budget \(capture_budget_used())")
+        guard frozen == nil && fullImage == nil else { throw ScreenError.frame }
+    }
+
+    func prepared(copyBytes: Int?) {
+        record("png \(micros()) budget \(capture_budget_used()) transfer \(copyBytes ?? 0)")
+    }
+
+    func completed(error: Error?, message: String, token: Ticket?) {
+        guard running else { return }
+        let time = micros()
+        running = false
+        animation?.invalidate()
+        animation = nil
+        refresh?.invalidate()
+        refresh = nil
+        let board = NSPasteboard.general
+        if let error {
+            let code = (error as? CaptureFailure)?.code ?? -1
+            record("error \(code) \(error.localizedDescription) unchanged \(board.changeCount == change)")
+            if current == "exists" && code == SP_EXISTS && board.changeCount == change,
+               let url = saveURL, (try? Data(contentsOf: url)) == Data("sentinel".utf8) { advance() }
+            else if current == "write-error" && code == SP_IO && board.changeCount == change { advance() }
+            else { quit() }
+            return
+        }
+        if message == "Cancelled" {
+            let unchanged = board.changeCount == change && !(saveURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+            record("cancelled \(time) unchanged \(unchanged)")
+            if unchanged && (current.hasPrefix("escape-") || cancelBeforeCommit) { advance() }
+            else { quit() }
+            return
+        }
+        record("commit \(time) late_cancel \(token?.cancel() == true)")
+        let command = saveURL.map { "file \($0.path)" } ?? "copy \(board.changeCount)"
+        inbox.fileHandleForWriting.write(Data((command + "\n").utf8))
+    }
+
+    private func answer(_ message: String) {
+        if message == "receiver ready" { next(); return }
+        record(message)
+        guard message.hasPrefix("read "), saveURL != nil || message.contains(" paste ") else { quit(); return }
+        advance()
+    }
+
+    private func advance() {
+        let delay = current == "escape-frame" ? 1.5 : 0.12
+        index += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.next() }
+    }
+
+    private func quit() {
+        Self.sourceWindow = nil
+        animation?.invalidate()
+        refresh?.invalidate()
+        window?.orderOut(nil)
+        inbox.fileHandleForWriting.closeFile()
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
+}
+#else
+
+// Independent AppKit process. Device mode only, one handoff per command.
+// Read the general pasteboard only at the exact change count sent by the writer.
+private func receive() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 480, height: 80))
+    view.isEditable = true
+    view.allowsCutCopyPaste = true
+    let board = NSPasteboard.general
+    record("receiver ready")
+    while let command = readLine() {
+        autoreleasepool {
+            do {
+                let fields = command.split(separator: " ", maxSplits: 1)
+                guard fields.count == 2 else { throw ScreenError.frame }
+                if fields[0] == "file" {
+                    let file = URL(fileURLWithPath: String(fields[1]))
+                    let marker = try Grid.decode(Data(contentsOf: file))
+                    record("read \(micros()) marker \(marker)")
+                    return
+                }
+                guard let count = Int(fields[1]), fields[0] == "copy",
+                      count == board.changeCount, let data = board.data(forType: .png),
+                      count == board.changeCount else { throw ScreenError.frame }
+                let marker = try Grid.decode(data)
+                let read = micros()
+                view.image = nil
+                guard count == board.changeCount,
+                      app.sendAction(#selector(NSText.paste(_:)), to: view, from: nil),
+                      let image = view.image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                      try Grid.verify(image) == marker, board.changeCount == count else {
+                    record("read \(read) marker \(marker) paste_failed")
+                    return
+                }
+                record("read \(read) marker \(marker) paste \(micros())")
+                view.image = nil
+            } catch { record("read_failed") }
+        }
+    }
+}
+
+// The default harness never requests screen access or touches a pasteboard.
+@main
+enum BridgeHarness {
+    static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "--receive-grid" { receive(); return }
+        precondition(capture_api_version() == 65536)
+        precondition(MemoryLayout<CaptureInput>.size == 48 && MemoryLayout<CaptureInput>.alignment == 8)
+        precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
+        precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
+        try coordinateTests()
+        for _ in 0..<2 { try runWorker() }
+        precondition(capture_budget_used() == 0)
+        print("Swift bridge and shutdown checks passed")
+    }
+
+    private static func runWorker() throws {
+        let worker = CaptureWorker()
+        let done = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let mainID = pthread_mach_thread_np(pthread_self())
+        var owner: UInt32 = 0
+        var ui: Ticket?
+        for id in 1...12 {
+            precondition(worker.submit { result in
+                let bridge = try! result.get()
+                if owner == 0 { owner = bridge.owner }
+                precondition(owner != mainID && owner == pthread_mach_thread_np(pthread_self()))
+                let ticket = try! bridge.begin(UInt64(id), epoch: 1)
+                if id == 1 { try! lifetimeTests(ticket) }
+                let bytes = Data([255,0,0,255])
+                try! bridge.ingest(ticket, rgba: bytes, width: 1, height: 1)
+                if id == 2 {
+                    ui = ticket
+                    done.signal()
+                    precondition(resume.wait(timeout: .now() + 5) == .success)
+                    precondition(capture_prepare_png(bridge.session, ticket.raw, 2) == SP_CANCELLED)
+                } else {
+                    try! bridge.prepare(ticket)
+                    let png = try! bridge.png(ticket)
+                    precondition(Array(png.prefix(4)) == [137,80,78,71])
+                    precondition(capture_clipboard_begin_commit(ticket.raw, UInt64(id)) == SP_OK)
+                    precondition(!ticket.cancel())
+                    precondition(capture_clipboard_finish(ticket.raw, UInt64(id), 1) == SP_OK)
+                }
+                try! bridge.end(ticket)
+                precondition(capture_prepare_png(bridge.session, ticket.raw, UInt64(id)) == SP_STALE)
+                done.signal()
+            })
+            precondition(done.wait(timeout: .now() + 10) == .success)
+            if id == 2 {
+                precondition(ui!.cancel())
+                ui = nil
+                resume.signal()
+                precondition(done.wait(timeout: .now() + 10) == .success)
+            }
+        }
+        worker.shutdown { error in
+            precondition(error == nil && owner == pthread_mach_thread_np(pthread_self()))
+            done.signal()
+        }
+        precondition(done.wait(timeout: .now() + 5) == .success)
+        precondition(!worker.submit { _ in preconditionFailure() })
+        print("Worker owner \(owner), 12 wakeups, independent cancellation and close passed")
+    }
+}
+
+#endif
