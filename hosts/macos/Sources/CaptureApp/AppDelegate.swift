@@ -61,11 +61,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func trigger(hotkey: Bool = false) {
         guard !busy, !quitting, generation < .max, epoch < .max else { return }
+        #if DEVICE_TRIALS
+        guard let probe, probe.acceptsTrigger(hotkey: hotkey) else { return }
+        #endif
         generation += 1
         let id = generation
         busy = true
         #if DEVICE_TRIALS
-        probe?.triggered(hotkey: hotkey)
+        probe.triggered(hotkey: hotkey)
         #endif
         status.title = "Waiting for capture…"
         NSApp.activate(ignoringOtherApps: true)
@@ -152,10 +155,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay = nil
         frame = nil
         status.title = "Preparing selection…"
-        // The first job owns the last frame reference. Its pool drains before
-        // any PNG job runs, even if the main queue responds immediately.
+        // Empty the one-shot handoff before scheduling the UI callback. The
+        // queue can still hold the completed job when the UI observes it.
+        var handoff: Frozen? = frozen
         enqueue({ bridge in
-            let bytes = try frozen.compact(rect, ticket: token)
+            guard let source = handoff else { throw ScreenError.frame }
+            defer { handoff = nil }
+            let bytes = try source.compact(rect, ticket: token)
             #if DEVICE_TRIALS
             if DeviceProbe.active { try Grid.verify(bytes) }
             #endif

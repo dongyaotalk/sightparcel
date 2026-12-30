@@ -37,26 +37,40 @@ final class Frozen {
 
     // A CGImage can carry an ICC profile without a Core Graphics constant
     // name. Require a real SDR RGB source and a usable path to sRGB.
-    static func sourceProfile(_ space: CGColorSpace?) -> String? {
+    static func sourceProfile(_ space: CGColorSpace?, boundedSDR: Bool = false) -> String? {
         guard let space, space.model == .rgb, space.numberOfComponents == 3,
-              !CGColorSpaceUsesITUR_2100TF(space), !CGColorSpaceUsesExtendedRange(space) else { return nil }
+              !CGColorSpaceUsesITUR_2100TF(space) else { return nil }
+        // Extended sRGB has the same encoding on [0,1]. Only unsigned 8-bit
+        // SDR pixels without a custom decode array establish this bound.
+        if CGColorSpaceUsesExtendedRange(space) {
+            guard boundedSDR, space.name == CGColorSpace.extendedSRGB else { return nil }
+            return "extended-sRGB-8"
+        }
         if space.name == CGColorSpace.sRGB { return "sRGB" }
         if space.name == CGColorSpace.displayP3 { return "DisplayP3" }
         guard !CFEqual(space, CGColorSpaceCreateDeviceRGB()),
               let profile = space.copyICCData(), CFDataGetLength(profile) > 0,
-              let color = CGColorSpace(name: CGColorSpace.sRGB),
-              CGColorConversionInfo(src: space, dst: color) != nil else { return nil }
+              let color = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        // Core Graphics may return no conversion object for identity transforms.
+        if CFEqual(space, color) || CFEqual(profile, color.copyICCData()) { return "sRGB-ICC" }
+        guard CGColorConversionInfo(src: space, dst: color) != nil else { return nil }
         return "SDR-ICC"
     }
 
     init(_ image: CGImage, size: PixelSize, lease: Lease) throws {
-        let profile = Self.sourceProfile(image.colorSpace)
+        let bounded = image.bitsPerComponent == 8 && image.bitsPerPixel == 32
+            && !image.bitmapInfo.contains(.floatComponents) && image.decode == nil
+        let profile = Self.sourceProfile(image.colorSpace, boundedSDR: bounded)
         #if DEVICE_TRIALS
         print("format \(image.width)x\(image.height) bits \(image.bitsPerComponent)/\(image.bitsPerPixel) stride \(image.bytesPerRow) profile \(profile ?? "unsupported")")
+        if profile == nil, let space = image.colorSpace {
+            print("rgb \(space.model == .rgb) bounded \(bounded) named \(space.name != nil) device \(CFEqual(space, CGColorSpaceCreateDeviceRGB()))")
+            print("hdr \(CGColorSpaceUsesITUR_2100TF(space)) extended \(CGColorSpaceUsesExtendedRange(space)) icc \(space.copyICCData() != nil)")
+        }
         #endif
         guard image.width == size.width, image.height == size.height,
               image.bytesPerRow >= size.stride, image.bytesPerRow <= size.stride + 4096,
-              image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+              bounded,
               profile != nil else { throw ScreenError.color }
         self.image = image
         self.size = size
@@ -125,6 +139,7 @@ enum ScreenCapture {
                 #endif
                 let config = SCStreamConfiguration()
                 config.captureResolution = .best
+                if #available(macOS 15.0, *) { config.captureDynamicRange = .SDR }
                 config.width = display.size.width
                 config.height = display.size.height
                 config.pixelFormat = kCVPixelFormatType_32BGRA

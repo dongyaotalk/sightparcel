@@ -119,6 +119,11 @@ final class DeviceProbe: NSObject {
     private let reply = Pipe()
     private weak var fullImage: CGImage?
     private var running = false
+    private var armed = false
+
+    func acceptsTrigger(hotkey: Bool) -> Bool {
+        armed && !running && index < sequence.count && (mode == "hotkey") == hotkey
+    }
 
     var memoryCheck: Bool { mode == "memory" }
     var cancelBeforeCommit: Bool { current == "cancel-copy" || current == "cancel-save" }
@@ -218,6 +223,7 @@ final class DeviceProbe: NSObject {
         } else { stimulus?.marker = 0 }
         stimulus?.display()
         if mode == "hotkey" {
+            armed = true
             record("awaiting_hotkey")
             DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
                 guard let self, !self.running, self.index == 0 else { return }
@@ -227,11 +233,13 @@ final class DeviceProbe: NSObject {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) { [weak self] in
+            self?.armed = true
             self?.menu?.performActionForItem(at: 2)
         }
     }
 
     func triggered(hotkey: Bool) {
+        armed = false
         running = true
         record("trigger \(micros()) \(hotkey ? "hotkey" : "menu")")
     }

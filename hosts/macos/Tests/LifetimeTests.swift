@@ -40,6 +40,11 @@ func lifetimeTests(_ ticket: Ticket) throws {
     precondition(Frozen.sourceProfile(CGColorSpaceCreateDeviceRGB()) == nil)
     precondition(Frozen.sourceProfile(CGColorSpace(name: CGColorSpace.extendedSRGB)) == nil)
     precondition(Frozen.sourceProfile(CGColorSpace(name: CGColorSpace.itur_2100_PQ)) == nil)
+    precondition(Frozen.sourceProfile(CGColorSpace(name: CGColorSpace.itur_2100_PQ), boundedSDR: true) == nil)
+    precondition(Frozen.sourceProfile(CGColorSpaceCreateDeviceRGB(), boundedSDR: true) == nil)
+    let ext = try fixture(Counter(), CGColorSpace.extendedSRGB)
+    let bounded = try ext.compact(CGRect(x: 1, y: 0, width: 1, height: 1), ticket: ticket)
+    precondition(bounded == selection)
     let linear = try fixture(Counter(), CGColorSpace.linearSRGB)
     let midtone = try linear.compact(CGRect(x: 1, y: 0, width: 1, height: 1), ticket: ticket)
     // Linear 0.5 and 0.25 convert to approximately 188 and 137 in sRGB.
