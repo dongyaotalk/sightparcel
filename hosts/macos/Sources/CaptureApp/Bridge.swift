@@ -50,12 +50,14 @@ func allocatedBytes(_ count: Int) throws -> Data {
 final class Ticket: @unchecked Sendable {
     let raw: OpaquePointer
     let generation: UInt64
+    let epoch: UInt64
     private let lock = NSLock()
     private var stopped = false
 
-    init(_ raw: OpaquePointer, _ generation: UInt64) {
+    init(_ raw: OpaquePointer, _ generation: UInt64, epoch: UInt64) {
         self.raw = raw
         self.generation = generation
+        self.epoch = epoch
     }
 
     @discardableResult
@@ -82,18 +84,23 @@ final class Bridge {
     private(set) var owner = pthread_mach_thread_np(pthread_self())
 
     init() throws {
-        try checked(capture_session_new(1, 0, UInt32(MemoryLayout<CaptureInput>.size), &session))
+        guard capture_api_version() == (CAPTURE_MAJOR << 16 | CAPTURE_MINOR) else {
+            throw CaptureFailure(Int32(SP_VERSION))
+        }
+        try checked(capture_session_new(CAPTURE_MAJOR, CAPTURE_MINOR,
+                                        UInt32(MemoryLayout<CaptureInput>.size), &session))
     }
 
     func begin(_ generation: UInt64, epoch: UInt64) throws -> Ticket {
         var pointer: OpaquePointer?
         try checked(capture_cancel_token_new(session, generation, epoch, &pointer))
-        return Ticket(pointer!, generation)
+        return Ticket(pointer!, generation, epoch: epoch)
     }
 
     func ingest(_ ticket: Ticket, rgba: Data, width: Int, height: Int) throws {
         let size = try PixelSize(width, height)
-        var desc = CaptureInput(abi_major: 1, abi_minor: 0,
+        guard rgba.count == size.bytes else { throw CaptureFailure(Int32(SP_INVALID)) }
+        var desc = CaptureInput(abi_major: CAPTURE_MAJOR, abi_minor: CAPTURE_MINOR,
             struct_size: UInt32(MemoryLayout<CaptureInput>.size),
             width: UInt32(width), height: UInt32(height), reserved: 0,
             generation: ticket.generation, stride: UInt64(size.stride), len: UInt64(rgba.count))

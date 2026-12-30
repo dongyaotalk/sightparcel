@@ -196,3 +196,108 @@ fn explicit_path_is_checked_and_never_replaced() {
         assert_eq!(capture_session_free(s), OK);
     }
 }
+
+#[test]
+fn descriptor_bounds_and_transfer_are_checked_before_copy() {
+    let s = owner();
+    let t = start(s, 1);
+    let d = descriptor(1);
+    let rgba = [255; 9];
+    let mut n = 71;
+    // SAFETY: all non-null pointers are backed by live, separate allocations.
+    // Malformed scalar lengths are rejected before any slice is formed.
+    unsafe {
+        for (bad, code) in [
+            (CaptureInput { abi_minor: 1, ..d }, VERSION),
+            (
+                CaptureInput {
+                    struct_size: 0,
+                    ..d
+                },
+                VERSION,
+            ),
+            (CaptureInput { reserved: 1, ..d }, INVALID),
+            (CaptureInput { stride: 3, ..d }, INVALID),
+            (CaptureInput { stride: 6, ..d }, INVALID),
+            (CaptureInput { len: u64::MAX, ..d }, LIMIT),
+        ] {
+            assert_eq!(capture_session_ingest_rgba(s, t, &bad, rgba.as_ptr()), code);
+        }
+        assert_eq!(capture_session_ingest_rgba(s, t, &d, rgba.as_ptr()), OK);
+        assert_eq!(
+            capture_result_copy_rgba(s, t, 1, ptr::null_mut(), 8, &mut n),
+            INVALID
+        );
+        assert_eq!(n, 0);
+        let mut dst = [77; 8];
+        assert_eq!(
+            capture_result_copy_rgba(s, t, 1, dst.as_mut_ptr(), 7, &mut n),
+            CAPACITY
+        );
+        assert_eq!((n, dst), (8, [77; 8]));
+        assert_eq!(
+            capture_result_copy_rgba(s, t, 1, dst.as_mut_ptr(), u64::MAX, &mut n),
+            LIMIT
+        );
+        assert_eq!((n, dst), (0, [77; 8]));
+        assert_eq!(capture_session_close(s), OK);
+        assert_eq!(capture_session_free(s), OK);
+        assert_eq!(capture_cancel_token_release(t), OK);
+    }
+}
+
+#[test]
+fn cancel_and_publish_have_only_one_winner() {
+    use std::sync::{Arc, Barrier};
+    let s = owner();
+    // SAFETY: every spawned thread gets its own retained reference and is
+    // joined before the owner ends the operation. All buffers are local.
+    unsafe {
+        for id in 1..=32 {
+            let t = start(s, id);
+            assert_eq!(
+                capture_session_ingest_rgba(s, t, &descriptor(id), [255; 9].as_ptr()),
+                OK
+            );
+            assert_eq!(capture_prepare_png(s, t, id), OK);
+            let mut n = 0;
+            let mut png = [0; 512];
+            assert_eq!(
+                capture_result_copy_png(s, t, id, png.as_mut_ptr(), 512, &mut n),
+                OK
+            );
+            assert_eq!(
+                capture_result_copy_png(s, t, id, png.as_mut_ptr(), 512, &mut n),
+                STALE
+            );
+            assert_eq!(n, 0);
+            let gate = Arc::new(Barrier::new(2));
+            let other = Arc::clone(&gate);
+            assert_eq!(capture_cancel_token_retain(t), OK);
+            let address = t as usize;
+            let cancel = thread::spawn(move || {
+                let token = address as *const CaptureToken;
+                other.wait();
+                let result = capture_cancel_token_request(token);
+                assert_eq!(capture_cancel_token_release(token), OK);
+                result
+            });
+            gate.wait();
+            let begin = capture_clipboard_begin_commit(t, id);
+            match (begin, cancel.join().unwrap()) {
+                (OK, STALE) => {
+                    assert_eq!(capture_session_end(s, t, id), BUSY);
+                    assert_eq!(capture_clipboard_finish(t, id, 2), INVALID);
+                    assert_eq!(capture_clipboard_finish(t, id, 1), OK);
+                    assert_eq!(capture_clipboard_begin_commit(t, id), STALE);
+                }
+                (CANCELLED, OK) => assert_eq!(capture_clipboard_finish(t, id, 1), STALE),
+                pair => panic!("invalid arbitration {pair:?}"),
+            }
+            assert_eq!(capture_session_end(s, t, id), OK);
+            assert_eq!(capture_cancel_token_release(t), OK);
+        }
+        assert_eq!(capture_session_close(s), OK);
+        assert_eq!(capture_session_free(s), OK);
+    }
+}

@@ -96,6 +96,23 @@ private final class Stimulus: NSView {
 }
 
 final class DeviceProbe: NSObject {
+    static func mark(_ event: String) { record("\(event) \(micros())") }
+
+    // Measure the app's own mappings and physical footprint separately.
+    // This does not attribute any memory used by the compositor or GPU.
+    private func sample() {
+        var info = task_vm_info_data_t()
+        let words = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(words)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: words) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { record("memory_unavailable"); return }
+        record("memory \(micros()) cycle \(index) rss \(info.resident_size) footprint \(info.phys_footprint) budget \(capture_budget_used())")
+    }
+
     static let active = CommandLine.arguments.dropFirst().first == "--device-test"
     private(set) static var sourceWindow: CGWindowID?
     private let mode: String
@@ -147,8 +164,20 @@ final class DeviceProbe: NSObject {
         self.menu = menu
         stop = cancel
         if mode == "preflight" { quit(); return }
-        if mode == "idle" {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 70) { [weak self] in
+        if mode == "denial" {
+            // Exercise the same permission guard without a prompt or any
+            // screen acquisition, even if consent changes during the probe.
+            let before = NSPasteboard.general.changeCount
+            let denied = !Permissions.allowed
+            record("denied \(denied) unchanged \(NSPasteboard.general.changeCount == before)")
+            quit()
+            return
+        }
+        if mode == "idle" || mode == "idle-long" {
+            sample()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.sample() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (mode == "idle" ? 70 : 605)) { [weak self] in
+                self?.sample()
                 record("idle_end \(micros()) budget \(capture_budget_used())")
                 self?.quit()
             }
@@ -162,9 +191,18 @@ final class DeviceProbe: NSObject {
             quit()
             return
         }
-        guard Permissions.allowed else { record("denied"); quit(); return }
+        guard Permissions.allowed else {
+            record("denied")
+            quit()
+            return
+        }
         switch mode {
-        case "hotkey", "smoke", "memory": sequence = [mode]
+        case "hotkey", "smoke", "memory", "quit-frame": sequence = [mode]
+        case "cold-static": sequence = ["static"]
+        case "cold-dynamic": sequence = ["dynamic"]
+        case "files": sequence = (0..<30).flatMap { _ in ["static-save","dynamic-save"] }
+        case "retention":
+            sequence = (0..<25).flatMap { _ in ["static","escape-select","dynamic","static-save"] }
         case "faults": sequence = ["escape-frame","escape-select","rapid","exists","write-error","cancel-copy","cancel-save"]
         case "normal": sequence = (0..<30).flatMap { _ in ["static","dynamic"] } + ["static-save","dynamic-save"]
         default: record("unknown"); quit(); return
@@ -213,6 +251,7 @@ final class DeviceProbe: NSObject {
     }
 
     private func next() {
+        if mode == "retention" { sample() }
         guard index < sequence.count else { record("complete \(index) late \(late)"); quit(); return }
         change = NSPasteboard.general.changeCount
         record("trial \(index) \(current) budget \(capture_budget_used())")
@@ -249,6 +288,11 @@ final class DeviceProbe: NSObject {
     }
 
     func acquiring() {
+        if mode == "quit-frame" {
+            record("quit_in_flight")
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+            return
+        }
         if current == "escape-frame" { escape() }
         if current == "rapid" { menu?.performActionForItem(at: 2) }
     }
@@ -286,7 +330,7 @@ final class DeviceProbe: NSObject {
         ticks += 1
         guard ticks >= 2, refresh != nil, let panel = overlay,
               panel.level == .screenSaver, panel.isKeyWindow,
-              let view = panel.contentView as? SelectionView,
+              let view = panel.contentView as? SelectionView, view.hasDrawn,
               panel.isVisible, panel.occlusionState.contains(.visible), let stimulus else { return }
         refresh?.invalidate()
         refresh = nil
@@ -344,6 +388,10 @@ final class DeviceProbe: NSObject {
             return
         }
         if message == "Cancelled" {
+            if mode == "quit-frame" {
+                record("quit_cancelled unchanged \(board.changeCount == change)")
+                return
+            }
             let unchanged = board.changeCount == change && !(saveURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
             record("cancelled \(time) unchanged \(unchanged)")
             if unchanged && (current.hasPrefix("escape-") || cancelBeforeCommit) { advance() }
@@ -358,14 +406,16 @@ final class DeviceProbe: NSObject {
     private func answer(_ message: String) {
         if message == "receiver ready" { next(); return }
         record(message)
-        guard message.hasPrefix("read "), saveURL != nil || message.contains(" paste ") else { quit(); return }
+        guard message.hasPrefix("read "), saveURL != nil || message.contains(" paste "),
+              current.hasPrefix("dynamic") || message.contains(" marker 0") else { quit(); return }
         advance()
     }
 
     private func advance() {
         let delay = current == "escape-frame" ? 1.5 : 0.12
         index += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.next() }
+        let settled = (mode == "retention" && index == sequence.count) ? 3.0 : delay
+        DispatchQueue.main.asyncAfter(deadline: .now() + settled) { [weak self] in self?.next() }
     }
 
     private func quit() {
@@ -430,9 +480,47 @@ enum BridgeHarness {
         precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
         try coordinateTests()
+        try drainInFlight()
         for _ in 0..<2 { try runWorker() }
         precondition(capture_budget_used() == 0)
         print("Swift bridge and shutdown checks passed")
+    }
+
+    // Stop admission while a job owns a live session. UI cancellation
+    // must still reach that job, and shutdown must drain on the same thread.
+    private static func drainInFlight() throws {
+        let worker = CaptureWorker()
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var ui: Ticket?
+        weak var lifetime: Ticket?
+        var owner: UInt32 = 0
+        precondition(worker.submit { result in
+            let bridge = try! result.get()
+            owner = bridge.owner
+            let ticket = try! bridge.begin(7, epoch: 8)
+            ui = ticket
+            lifetime = ticket
+            precondition(ticket.epoch == 8)
+            try! bridge.ingest(ticket, rgba: Data([1,2,3,255]), width: 1, height: 1)
+            started.signal()
+            precondition(resume.wait(timeout: .now() + 5) == .success)
+            precondition(capture_prepare_png(bridge.session, ticket.raw, 7) == SP_CANCELLED)
+            // Let session_close retire this operation on shutdown.
+        })
+        precondition(started.wait(timeout: .now() + 5) == .success)
+        worker.shutdown { error in
+            precondition(error == nil && owner == pthread_mach_thread_np(pthread_self()))
+            finished.signal()
+        }
+        precondition(!worker.submit { _ in preconditionFailure() })
+        precondition(ui!.cancel() && !ui!.cancel())
+        ui = nil
+        resume.signal()
+        precondition(finished.wait(timeout: .now() + 5) == .success)
+        precondition(lifetime == nil && capture_budget_used() == 0)
+        print("In-flight shutdown released ticket and session exactly once")
     }
 
     private static func runWorker() throws {
@@ -448,7 +536,16 @@ enum BridgeHarness {
                 if owner == 0 { owner = bridge.owner }
                 precondition(owner != mainID && owner == pthread_mach_thread_np(pthread_self()))
                 let ticket = try! bridge.begin(UInt64(id), epoch: 1)
-                if id == 1 { try! lifetimeTests(ticket) }
+                if id == 1 {
+                    try! lifetimeTests(ticket)
+                    do {
+                        try bridge.ingest(ticket, rgba: Data([0,1,2]), width: 1, height: 1)
+                        preconditionFailure("Accepted a short row")
+                    } catch { precondition((error as? CaptureFailure)?.code == Int32(SP_INVALID)) }
+                    var count: UInt64 = 123
+                    precondition(capture_result_size(bridge.session, ticket.raw, 1, &count) == SP_STALE)
+                    precondition(count == 0)
+                }
                 let bytes = Data([255,0,0,255])
                 try! bridge.ingest(ticket, rgba: bytes, width: 1, height: 1)
                 if id == 2 {
@@ -458,8 +555,13 @@ enum BridgeHarness {
                     precondition(capture_prepare_png(bridge.session, ticket.raw, 2) == SP_CANCELLED)
                 } else {
                     try! bridge.prepare(ticket)
+                    var required: UInt64 = 0
+                    precondition(capture_result_copy_png(bridge.session, ticket.raw,
+                        ticket.generation, nil, 0, &required) == SP_CAPACITY)
                     let png = try! bridge.png(ticket)
+                    precondition(required == png.count)
                     precondition(Array(png.prefix(4)) == [137,80,78,71])
+                    precondition(capture_clipboard_begin_commit(ticket.raw, UInt64(id + 1)) == SP_STALE)
                     precondition(capture_clipboard_begin_commit(ticket.raw, UInt64(id)) == SP_OK)
                     precondition(!ticket.cancel())
                     precondition(capture_clipboard_finish(ticket.raw, UInt64(id), 1) == SP_OK)

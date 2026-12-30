@@ -24,8 +24,8 @@ typedef struct {
 
 /* All calls are synchronous. Provide correctly aligned, live, disjoint storage
    for the complete indicated size. No input or output buffer is retained.
-   Every out is initialized, even on failure. SP_CAPACITY returns the required
-   length. Never alias a handle, input, destination or length. On SP_PANIC
+   Each valid out is initialized, even on failure. SP_CAPACITY returns the required
+   length. Ignore destination bytes unless SP_OK. Never alias a handle, input, destination or length. On SP_PANIC
    retire the session. Unwind containment cannot catch aborts or invalid memory. */
 uint32_t capture_api_version(void);
 FfiStatus capture_session_new(uint32_t major, uint32_t minor, uint32_t input_size,
@@ -45,7 +45,8 @@ FfiStatus capture_result_copy_png(CaptureSession *, const CaptureToken *, uint64
 FfiStatus capture_result_copy_rgba(CaptureSession *, const CaptureToken *, uint64_t generation,
                                    uint8_t *dst, uint64_t capacity, uint64_t *out);
 /* Pass only an explicit absolute UTF-8 PNG path in a controlled local parent.
-   No NUL or traversal. No replacement. PNG copy arms the clipboard instead. */
+   No NUL or traversal. No replacement. One successful PNG copy arms the
+   clipboard exactly once. A capacity probe does not arm the token. */
 FfiStatus capture_save_png_new(CaptureSession *, const CaptureToken *, uint64_t generation,
                                const uint8_t *path, uint64_t len);
 FfiStatus capture_session_end(CaptureSession *, const CaptureToken *, uint64_t generation);
