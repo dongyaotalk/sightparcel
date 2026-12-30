@@ -5,6 +5,8 @@ mod commit;
 #[cfg(feature = "directory")]
 mod directory;
 #[cfg(feature = "directory")]
+mod import;
+#[cfg(feature = "directory")]
 mod json;
 #[cfg(feature = "directory")]
 mod manifest;
@@ -16,6 +18,8 @@ pub use directory::{
     commit_directory, prepare_directory, read_resource_pixels, validate_directory, ArtifactSpec,
     DerivedResourceSpec, PreparedArtifact,
 };
+#[cfg(feature = "directory")]
+pub use import::{import_png_file, verify_share_directory, verify_share_png, ImportedPng};
 #[cfg(feature = "directory")]
 pub use json::{MAX_JSON_DEPTH, MAX_MANIFEST_BYTES};
 #[cfg(feature = "directory")]
@@ -59,6 +63,14 @@ pub enum Error {
     ResourceMismatch,
     #[cfg(feature = "directory")]
     UnsupportedFeature(String),
+    #[cfg(feature = "directory")]
+    UnsupportedColorSpace,
+    #[cfg(feature = "directory")]
+    UnsupportedPngFormat,
+    #[cfg(feature = "directory")]
+    UnflattenedAnnotations,
+    #[cfg(feature = "directory")]
+    ShareLeakage(&'static str),
 }
 
 impl From<sightparcel_core::Error> for Error {
@@ -110,6 +122,20 @@ impl fmt::Display for Error {
             Self::ResourceMismatch => f.write_str("resource length, hash or dimensions mismatch"),
             #[cfg(feature = "directory")]
             Self::UnsupportedFeature(feat) => write!(f, "unsupported required feature: {feat}"),
+            #[cfg(feature = "directory")]
+            Self::UnsupportedColorSpace => {
+                f.write_str("unsupported or unverified PNG color profile")
+            }
+            #[cfg(feature = "directory")]
+            Self::UnsupportedPngFormat => {
+                f.write_str("unsupported PNG bit depth, color type or interlacing")
+            }
+            #[cfg(feature = "directory")]
+            Self::UnflattenedAnnotations => {
+                f.write_str("visible annotations require explicit flattening before sharing")
+            }
+            #[cfg(feature = "directory")]
+            Self::ShareLeakage(msg) => write!(f, "share output failed leakage verification: {msg}"),
         }
     }
 }

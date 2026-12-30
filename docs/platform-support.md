@@ -9,7 +9,7 @@
 | Windows 11 x64 | DXGI, Win32 and per-monitor DPI awareness v2 | None | Unverified | T02w |
 | Linux | Desktop portal with explicit selection | None | Unverified | T14 if needed |
 
-Ordinary PNG output has Windows and Mac library tests. `sightparcel-artifact` (default `directory` feature) adds CaptureArtifact 0.1 `.capart` directory publication, root-handle no-follow validation, derivation checks and the JSON Schema hook, while `--no-default-features` stays PNG-only for Lite hosts. CLI import/export, annotations rendering, pins, color sampling, multi-display capture, scrolling, ZIP, OCR and recording remain unimplemented. No format reader or writer is frozen for external compatibility. Record unsupported filesystem operations and their rejection tests as capabilities are introduced.
+Ordinary PNG output has Windows and Mac library tests. `sightparcel-artifact` (default `directory` feature) and `sightparcel-cli` add CaptureArtifact 0.1 `.capart` directory publication, root-handle no-follow validation, derivation checks, JSON Schema verification and explicit file import, export and verified share output, while `--no-default-features` stays PNG-only for Lite hosts. Interactive annotation rendering, pins, color sampling, multi-display capture, scrolling, ZIP, OCR and recording remain unimplemented. No format reader or writer is frozen for external compatibility. Record unsupported filesystem operations and their rejection tests as capabilities are introduced.
 
 Keep cross-builds, native harnesses, live capture and external readback in separate columns. For device claims record hardware, OS, architecture, density, permissions, lighting/color mode and topology. Distinguish static and changing content. See [acceptance](development/acceptance.md).
 

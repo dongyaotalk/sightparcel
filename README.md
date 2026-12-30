@@ -6,7 +6,7 @@ SightParcel is a lightweight, local-first desktop capture tool in development. T
 
 **Development · 0.1.0-dev**
 
-This repository contains a Rust workspace skeleton, design decisions and automated checks. There is no desktop executable or download yet. See the [platform matrix](docs/platform-support.md) for what has been verified.
+This repository implements the headless Rust libraries (`sightparcel-core`, `sightparcel-artifact`), the explicit file CLI (`sightparcel-cli`), the `CaptureArtifact 0.1` schema checks and the single-display macOS host (`sightparcel-ffi` + AppKit). There is no packaged installer, signed release or public download yet. See the [platform matrix](docs/platform-support.md) for what has been verified.
 
 ## The intended workflow
 
@@ -28,7 +28,7 @@ bash scripts/check.sh
 pwsh -File scripts/check.ps1
 ```
 
-The initial crate has no behavior tests. The Python suite exercises the merge policy and task contract. [Check commands](scripts/README.md) include the separate dependency audit.
+The Rust workspace tests cover the core pixel/session contract, ordinary PNG output, `CaptureArtifact 0.1` directories and `sightparcel-cli`. The Python suite exercises the merge policy, task contract, fixture generator and JSON Schema validator. [Check commands](scripts/README.md) include the separate dependency audit and `--bootstrap-schema`.
 
 ## Project guide
 
