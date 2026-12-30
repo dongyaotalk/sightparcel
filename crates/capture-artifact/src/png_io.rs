@@ -28,23 +28,165 @@ pub fn encode_png(
     pixels: &Pixels,
 ) -> Result<EncodedPng, Error> {
     prepare(session, op, || {
-        let (capacity, scratch) = limits(pixels.bounds())?;
-        let storage = pixels.budget().reserve(capacity)?;
-        let _work = pixels.budget().reserve(scratch)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(capacity)
-            .map_err(|_| CoreError::AllocationFailed)?;
-        data.resize(capacity, 0);
-        let size = write_rows(&mut data, pixels, || op.cancellation().check())?;
-        data.truncate(size);
-        validate_chunks(&data, pixels.bounds(), op.cancellation())?;
-        read_back(&data, pixels, op.cancellation())?;
+        let (data, storage) = encode_pixels_checked(pixels, op.cancellation())?;
         Ok(EncodedPng {
             data,
             _storage: storage,
             op: op.clone(),
         })
     })
+}
+
+pub(crate) fn encode_pixels_checked(
+    pixels: &Pixels,
+    cancel: &Cancellation,
+) -> Result<(Vec<u8>, Reservation), Error> {
+    let (capacity, scratch) = limits(pixels.bounds())?;
+    let storage = pixels.budget().reserve(capacity)?;
+    let _work = pixels.budget().reserve(scratch)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(capacity)
+        .map_err(|_| CoreError::AllocationFailed)?;
+    data.resize(capacity, 0);
+    let size = write_rows(&mut data, pixels, || cancel.check())?;
+    data.truncate(size);
+    validate_chunks(&data, pixels.bounds(), cancel)?;
+    read_back(&data, pixels, cancel)?;
+    Ok((data, storage))
+}
+
+#[cfg(feature = "directory")]
+pub(crate) fn verify_png_resource(
+    bytes: &[u8],
+    budget: &sightparcel_core::Budget,
+    cancel: &Cancellation,
+) -> Result<(u32, u32), Error> {
+    let bounds = parse_strict_chunks(bytes, cancel)?;
+    let row_bytes = (bounds.width() as usize)
+        .checked_mul(4)
+        .ok_or(CoreError::Overflow)?;
+    let scratch = row_bytes
+        .checked_add(CODEC + CHUNK)
+        .ok_or(CoreError::Overflow)?;
+    let _work = budget.reserve(scratch)?;
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_limits(png::Limits { bytes: CODEC });
+    let mut reader = decoder.read_info().map_err(|_| Error::InvalidPng)?;
+    let info = reader.info();
+    if info.width != bounds.width()
+        || info.height != bounds.height()
+        || info.color_type != png::ColorType::Rgba
+        || info.bit_depth != png::BitDepth::Eight
+        || info.interlaced
+        || info.srgb != Some(png::SrgbRenderingIntent::Perceptual)
+    {
+        return Err(Error::InvalidPng);
+    }
+    for _ in 0..bounds.height() {
+        cancel.check()?;
+        let row = reader
+            .next_row()
+            .map_err(|_| Error::InvalidPng)?
+            .ok_or(Error::InvalidPng)?;
+        if row.data().len() != row_bytes {
+            return Err(Error::InvalidPng);
+        }
+        for rgba in row.data().as_chunks::<4>().0 {
+            if rgba[3] == 0 && (rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0) {
+                return Err(Error::InvalidPng);
+            }
+        }
+    }
+    if reader.next_row().map_err(|_| Error::InvalidPng)?.is_some() {
+        return Err(Error::InvalidPng);
+    }
+    reader.finish().map_err(|_| Error::InvalidPng)?;
+    Ok((bounds.width(), bounds.height()))
+}
+
+#[cfg(feature = "directory")]
+pub(crate) fn decode_png_pixels(
+    bytes: &[u8],
+    origin: (i64, i64),
+    budget: &sightparcel_core::Budget,
+    cancel: &Cancellation,
+) -> Result<Pixels, Error> {
+    let (width, height) = verify_png_resource(bytes, budget, cancel)?;
+    let bounds = Rect::new(origin.0, origin.1, width, height)?;
+    let total = bounds.rgba_len()?;
+    let row_bytes = (width as usize).checked_mul(4).ok_or(CoreError::Overflow)?;
+    let raw = {
+        let scratch = row_bytes
+            .checked_add(CODEC + CHUNK)
+            .ok_or(CoreError::Overflow)?;
+        let _work = budget.reserve(scratch)?;
+        let _staging = budget.reserve(total)?;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(total)
+            .map_err(|_| CoreError::AllocationFailed)?;
+        let mut decoder = png::Decoder::new(Cursor::new(bytes));
+        decoder.set_limits(png::Limits { bytes: CODEC });
+        let mut reader = decoder.read_info().map_err(|_| Error::InvalidPng)?;
+        for _ in 0..height {
+            cancel.check()?;
+            let row = reader
+                .next_row()
+                .map_err(|_| Error::InvalidPng)?
+                .ok_or(Error::InvalidPng)?;
+            if row.data().len() != row_bytes {
+                return Err(Error::InvalidPng);
+            }
+            raw.extend_from_slice(row.data());
+        }
+        reader.finish().map_err(|_| Error::InvalidPng)?;
+        raw
+    };
+    Ok(Pixels::from_rgba(budget, bounds, row_bytes, &raw, cancel)?)
+}
+
+#[cfg(feature = "directory")]
+fn parse_strict_chunks(bytes: &[u8], cancel: &Cancellation) -> Result<Rect, Error> {
+    if bytes.is_empty() || bytes.len() > MAX_PNG {
+        return Err(Error::InvalidPng);
+    }
+    let mut rest = bytes
+        .strip_prefix(b"\x89PNG\r\n\x1a\n")
+        .ok_or(Error::InvalidPng)?;
+    let mut index = 0usize;
+    let mut bounds: Option<Rect> = None;
+    loop {
+        cancel.check()?;
+        let (size, tail) = rest.split_first_chunk::<4>().ok_or(Error::InvalidPng)?;
+        let len = u32::from_be_bytes(*size) as usize;
+        if len > CHUNK {
+            return Err(Error::InvalidPng);
+        }
+        let (body, tail) = tail.split_at_checked(4 + len).ok_or(Error::InvalidPng)?;
+        let (crc, tail) = tail.split_first_chunk::<4>().ok_or(Error::InvalidPng)?;
+        if crc32fast::hash(body) != u32::from_be_bytes(*crc) {
+            return Err(Error::InvalidPng);
+        }
+        let (kind, data) = body.split_at(4);
+        match (index, kind) {
+            (0, b"IHDR") if len == 13 && data[8..] == [8, 6, 0, 0, 0] => {
+                let width =
+                    u32::from_be_bytes(data[0..4].try_into().map_err(|_| Error::InvalidPng)?);
+                let height =
+                    u32::from_be_bytes(data[4..8].try_into().map_err(|_| Error::InvalidPng)?);
+                let rect = Rect::new(0, 0, width, height).map_err(|_| Error::InvalidPng)?;
+                rect.rgba_len().map_err(|_| Error::InvalidPng)?;
+                bounds = Some(rect);
+            }
+            (1, b"sRGB") if data == [0] => {}
+            (2.., b"IDAT") if len > 0 => {}
+            (3.., b"IEND") if len == 0 && tail.is_empty() => {
+                return bounds.ok_or(Error::InvalidPng);
+            }
+            _ => return Err(Error::InvalidPng),
+        }
+        rest = tail;
+        index += 1;
+    }
 }
 
 fn limits(bounds: Rect) -> Result<(usize, usize), CoreError> {

@@ -1,10 +1,29 @@
-//! Ordinary static PNG output from a frozen, canonical selection.
+//! Ordinary static PNG output and optional CaptureArtifact 0.1 directories.
 #![forbid(unsafe_code)]
 
 mod commit;
+#[cfg(feature = "directory")]
+mod directory;
+#[cfg(feature = "directory")]
+mod json;
+#[cfg(feature = "directory")]
+mod manifest;
 mod png_io;
 
 pub use commit::save_new;
+#[cfg(feature = "directory")]
+pub use directory::{
+    commit_directory, prepare_directory, read_resource_pixels, validate_directory, ArtifactSpec,
+    DerivedResourceSpec, PreparedArtifact,
+};
+#[cfg(feature = "directory")]
+pub use json::{MAX_JSON_DEPTH, MAX_MANIFEST_BYTES};
+#[cfg(feature = "directory")]
+pub use manifest::{
+    Annotation, AnnotationGeometry, ArtifactKind, ConversionConfidence, Derivation, Manifest,
+    ResourceEntry, ResourceRole, SourceInfo, SubPixelPoint, SubPixelRect, UuidV4, FORMAT_NAME,
+    FORMAT_VERSION, MAX_RESOURCES, MAX_RESOURCE_BYTES, MAX_TOTAL_RESOURCE_BYTES, SUBPIXEL_SCALE,
+};
 pub use png_io::{encode_png, EncodedPng};
 
 use sightparcel_core::{Operation, Session};
@@ -18,6 +37,28 @@ pub enum Error {
     InvalidDestination,
     StageChanged,
     Io(io::Error),
+    #[cfg(feature = "directory")]
+    UncommittedDirectory,
+    #[cfg(feature = "directory")]
+    LinkNotAllowed,
+    #[cfg(feature = "directory")]
+    UnsupportedFilesystem,
+    #[cfg(feature = "directory")]
+    InvalidDirectory(&'static str),
+    #[cfg(feature = "directory")]
+    InvalidManifest(&'static str),
+    #[cfg(feature = "directory")]
+    ResourceConflict,
+    #[cfg(feature = "directory")]
+    InvalidReference,
+    #[cfg(feature = "directory")]
+    DerivationCycle,
+    #[cfg(feature = "directory")]
+    StaleDerivation,
+    #[cfg(feature = "directory")]
+    ResourceMismatch,
+    #[cfg(feature = "directory")]
+    UnsupportedFeature(String),
 }
 
 impl From<sightparcel_core::Error> for Error {
@@ -47,6 +88,28 @@ impl fmt::Display for Error {
             Self::InvalidDestination => f.write_str("expected a file in a controlled directory"),
             Self::StageChanged => f.write_str("staging file identity changed"),
             Self::Io(e) => e.fmt(f),
+            #[cfg(feature = "directory")]
+            Self::UncommittedDirectory => f.write_str("artifact directory is uncommitted"),
+            #[cfg(feature = "directory")]
+            Self::LinkNotAllowed => f.write_str("symlinks and reparse points are not allowed"),
+            #[cfg(feature = "directory")]
+            Self::UnsupportedFilesystem => f.write_str("filesystem lacks required no-follow check"),
+            #[cfg(feature = "directory")]
+            Self::InvalidDirectory(msg) => write!(f, "invalid artifact directory: {msg}"),
+            #[cfg(feature = "directory")]
+            Self::InvalidManifest(msg) => write!(f, "invalid manifest: {msg}"),
+            #[cfg(feature = "directory")]
+            Self::ResourceConflict => f.write_str("conflicting resource declaration"),
+            #[cfg(feature = "directory")]
+            Self::InvalidReference => f.write_str("missing or invalid resource reference"),
+            #[cfg(feature = "directory")]
+            Self::DerivationCycle => f.write_str("cycle in resource derivation graph"),
+            #[cfg(feature = "directory")]
+            Self::StaleDerivation => f.write_str("derived resource revision does not match"),
+            #[cfg(feature = "directory")]
+            Self::ResourceMismatch => f.write_str("resource length, hash or dimensions mismatch"),
+            #[cfg(feature = "directory")]
+            Self::UnsupportedFeature(feat) => write!(f, "unsupported required feature: {feat}"),
         }
     }
 }

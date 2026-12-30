@@ -65,3 +65,27 @@ A local cost probe on Intel macOS 15.8.5 with Rust 1.100.1, one job and a fresh 
 The new, unpublished MIT member `sightparcel-ffi` has only two local dependencies, `sightparcel-core` and `sightparcel-artifact` with default features disabled. The T02 registry graph, package versions, features and notice obligations are unchanged. The C declaration, Swift host, test code and build script are original. No reference source, assets, Swift packages or binary SDKs were added.
 
 The host uses the installed macOS SDK through Xcode. AppKit owns the UI and pasteboard, ScreenCaptureKit supplies one screenshot, Carbon registers the shortcut, and Core Graphics handles pixel conversion. Foundation, Core Video and Uniform Type Identifiers support host operations. The device probe also uses QuartzCore and ImageIO. The Intel Rust static library reported `-lSystem -lc -lm`. The build reads the actual list for each target. Apple system frameworks and SDK tools remain system components under their own terms. No SDK files are copied into the bundle. Recheck linked components and distribution obligations before packaging.
+
+## T03 CaptureArtifact 0.1 dependencies
+
+`sightparcel-artifact` gates directory hashing behind its default `directory` feature (`default = ["directory"]`, `directory = ["dep:sha2"]`). `sightparcel-ffi` disables default features on `sightparcel-artifact`, so the Lite macOS binary and `--no-default-features` graph do not pull in `sha2` or its transitive crates. JSON parsing, manifest validation and directory handling are original safe Rust (`#![forbid(unsafe_code)]`) with no additional crates.
+
+- `sha2 0.10.9` (`default-features = false`) supplies a reviewed SHA-256 implementation with runtime CPU dispatch (`cpufeatures`) instead of maintaining a hand-written cryptographic hash. Select MIT on every dual-licensed crate.
+
+| Package and version | Use and resolved features | Published license expression |
+| --- | --- | --- |
+| sha2 0.10.9 | Direct optional (`directory` feature), defaults disabled | MIT OR Apache-2.0 |
+| digest 0.10.7 | sha2, block-buffer, core-api | MIT OR Apache-2.0 |
+| block-buffer 0.10.4 | digest, no features | MIT OR Apache-2.0 |
+| crypto-common 0.1.7 | digest, no features | MIT OR Apache-2.0 |
+| generic-array 0.14.7 | crypto-common, block-buffer, no features | MIT |
+| typenum 1.20.1 | generic-array, no features | MIT OR Apache-2.0 |
+| version_check 0.9.5 | generic-array build dependency | MIT/Apache-2.0 |
+| cpufeatures 0.2.17 | sha2 on x86/x86_64/aarch64, no features | MIT OR Apache-2.0 |
+| libc 0.2.192 | cpufeatures on Linux/Android/Apple aarch64 only, defaults disabled | MIT OR Apache-2.0 |
+
+The schema verification hook in `scripts/requirements-schema.txt` pins one pure-Python universal wheel for developer and CI verification (not linked into Rust or desktop builds):
+
+- `fastjsonschema 2.22.3` (`fastjsonschema-2.22.3-py3-none-any.whl`, SHA-256 `f670b443830b75aca3f00b75949efa20f4b2a80302ec7a21505c28dd54cffd43`, `BSD-3-Clause`, zero runtime dependencies). Used only inside `.venv-schema` by `scripts/check_schema.py` and `scripts/tests/test_schema.py`.
+
+Local `cargo deny --locked --all-features check` (`cargo-deny 0.22.2`) passed with `advisories ok, bans ok, licenses ok, sources ok` using RustSec `3231c6234257742c4c9db43aa07cf9eaad7f9279` dated `2026-12-30T13:50:10+01:00`. No license exceptions or duplicate versions were added beyond the existing `miniz_oxide` pair from T02. Preserve the MIT copyright and permission texts from each new locked RustCrypto/libc archive when distributing default-feature builds.
