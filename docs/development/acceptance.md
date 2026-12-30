@@ -49,7 +49,7 @@ T02m and T02w each record their own first-device result. Before using it for T03
 
 ## Candidate targets
 
-These are goals, with no measurements yet. For 1080p and 4K respectively, aim for p95 at most 120/180 ms from hotkey to frozen overlay and 150/300 ms from selection to external clipboard readback. Measure file output separately. Cold startup targets p95 at most one second. Track idle polling, memory, copy count and frame intervals. Document and obtain acceptance of any timing shortfall independently of functional results.
+The [first Intel run](macos-first-capture.md) covers a separate 5K configuration. For 1080p and 4K respectively, aim for p95 at most 120/180 ms from hotkey to frozen overlay and 150/300 ms from selection to external clipboard readback. Measure file output separately. Cold startup targets p95 at most one second. Track idle polling, memory, copy count and frame intervals. Document and obtain acceptance of any timing shortfall independently of functional results.
 
 For a preview, test reopening, changing an arrow, exporting flattened pixels and reading the directory independently. Exchange in both directions before claiming two-platform compatibility. Keep untested configurations out of the supported set.
 
@@ -60,4 +60,4 @@ For a preview, test reopening, changing an arrow, exporting flattened pixels and
 | Peak and lifetime | Aim for at most two full copies. Track native and GPU allocations separately. At 100 cycles require no crash or deadlock and at most 10 MiB growth from steady state or explain a bounded cache |
 | Lite size | Windows standalone release executable at most 8 MiB and single-architecture compressed Mac app at most 12 MiB. Record raw size, signing and system dependencies separately |
 
-These targets have no device results yet. Investigate repeated regressions over 20% or budget overruns before expanding features.
+Keep the measured resolution, input method and sampling interval with each result. Investigate repeated regressions over 20% or budget overruns before expanding features.
