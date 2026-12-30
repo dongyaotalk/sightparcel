@@ -21,7 +21,7 @@ Only one acquisition may be active. Bind each operation to a generation, operati
 
 Prepare the output under a budget. Decide cancellation versus commit in one serialized transition. Cancellation before commit has no visible output. Once commit wins, report the actual outcome. Never overwrite an existing file. Clipboard formats may partially succeed, so list successful formats and report a cleared clipboard accurately. File, pin and clipboard commits are independent.
 
-Use checked half-open pixel rectangles with a top-left origin. Distinguish logical screen coordinates, native display pixels and view zoom. Start with one display. Require separate evidence for scaling, seams, rotation, frame timing and color conversion. Reject unsupported HDR or wide-gamut input unless conversion is verified.
+Use checked half-open pixel rectangles with a top-left origin. Distinguish logical screen coordinates, physical panel pixels, captured frame pixels and view zoom. Map the selection from view points into the returned frame. On a scaled macOS desktop its dimensions may exceed the panel resolution. Start with one display. Require separate evidence for scaling, seams, rotation, frame timing and color conversion. Reject unsupported HDR or wide-gamut input unless conversion is verified.
 
 ## CaptureArtifact 0.1
 
