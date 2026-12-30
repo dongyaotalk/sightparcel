@@ -6,7 +6,7 @@ target=
 tests=0
 while (($#)); do
   case "$1" in
-    --target) [[ $# -ge 2 && -z "$target" ]] || usage; target=$2; shift 2 ;;
+    --target) [[ $# -ge 2 && -z "$target" && -n "$2" ]] || usage; target=$2; shift 2 ;;
     --run-tests) [[ $tests == 0 ]] || usage; tests=1; shift ;;
     --feature)
       [[ $# -ge 2 ]] || usage
@@ -23,6 +23,10 @@ case "$target" in
   *) usage ;;
 esac
 [[ "$(uname -s)" == Darwin ]] || usage
+case "${SIGHTPARCEL_DEVICE_TESTS:-0}:$tests" in
+  0:0|0:1|1:1) ;;
+  *) usage ;;
+esac
 if [[ $tests == 1 ]]; then
   [[ "$(uname -m)" == "$arch" && "$(sysctl -in sysctl.proc_translated)" != 1 ]] ||
     { echo 'Native hardware required for --run-tests' >&2; exit 2; }
@@ -52,6 +56,14 @@ with open("hosts/macos/Info.plist", "rb") as source:
 info.update(CFBundleShortVersionString=short, CFBundleVersion=build, SightParcelVersion=version)
 with open(sys.argv[2], "wb") as output:
     plistlib.dump(info, output)
+with open(sys.argv[2], "rb") as output:
+    product = plistlib.load(output)
+expected = dict(CFBundleIdentifier="io.github.dongyaotalk.sightparcel", CFBundleExecutable="SightParcel",
+                LSMinimumSystemVersion="14.0", CFBundleShortVersionString=short,
+                CFBundleVersion=build, SightParcelVersion=version)
+if any(product.get(key) != value for key, value in expected.items()):
+    sys.exit("Unexpected bundle metadata")
+print("Verified bundle", short, version, build)
 PY
 plutil -lint "$app/Contents/Info.plist"
 libdir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_directory"])' "$out/metadata.json")/$target/release"
@@ -60,6 +72,10 @@ cargo rustc --locked --release -p sightparcel-ffi --target "$target" -- --print 
 flags=$(sed -n 's/^.*native-static-libs: //p' "$out/link.txt" | tail -1)
 [[ -n "$flags" ]] || { echo 'No native library list' >&2; exit 1; }
 read -r -a native <<< "$flags"
+archive="$libdir/libsightparcel_ffi.a"
+file "$archive"
+[[ "$(xcrun lipo -archs "$archive")" == "$arch" ]]
+[[ -s "$libdir/libsightparcel_ffi.rlib" ]]
 link=(-L "$libdir" -lsightparcel_ffi "${native[@]}")
 header=crates/capture-ffi/include/capture_ffi.h
 src=hosts/macos/Sources/CaptureApp
@@ -77,9 +93,12 @@ xcrun --sdk macosx clang -target "$triple" -isysroot "$sdk" -std=c11 -Wall -Wext
     "$testdir/CoordinateTests.swift" "$testdir/LifetimeTests.swift" "${link[@]}" -o "$out/BridgeHarness"
 for binary in "$exe" "$out/AbiHarness" "$out/BridgeHarness"; do
   file "$binary"
-  [[ "$(xcrun lipo -archs "$binary")" == "$arch" ]]
+  actual=$(xcrun lipo -archs "$binary")
+  echo "Verified architecture $actual"
+  [[ "$actual" == "$arch" ]]
+  xcrun otool -L "$binary" > "$out/$(basename "$binary").libraries"
 done
-xcrun otool -L "$exe" | tee "$out/libraries.txt"
+cat "$out/SightParcel.libraries" | tee "$out/libraries.txt"
 if grep -E '/(AVFoundation|Vision|VideoToolbox)\.framework/' "$out/libraries.txt"; then
   echo 'Unexpected optional framework' >&2
   exit 1

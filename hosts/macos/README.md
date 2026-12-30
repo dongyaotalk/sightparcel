@@ -29,3 +29,14 @@ The host does not retain an editing history. The OS and pasteboard owner determi
 ## Device verification
 
 For an explicitly authorized local run only, prefix a native build with `SIGHTPARCEL_DEVICE_TESTS=1`. This additionally produces `Device/SightParcel.app` with the test driver linked. Keep the adjacent `BridgeHarness` available in the target directory. The ordinary application contains no trial entry point. Use only the [synthetic inputs and test protocol](../../docs/development/macos-first-capture.md). These opt-in runs take over the screen and replace the general pasteboard. Never run them on personal content or a shared session.
+
+### T06 verification modes
+
+Build with the native test flag and the device opt-in described above. Read the [run sheet](../../docs/development/macos-first-capture.md#reproduction) before launch. Keep the test application under Device alongside the matching receiver. Only the operator may enable or revoke Screen Recording. Recheck the exact test bundle after a rebuild. The production application has no test entry point.
+
+- Use `preflight` for access only and `denial` for a second permission check with a pasteboard change-count comparison. Neither acquires an image.
+- Use `cold-static` and `cold-dynamic` with a fresh process per trial. Use `normal` for warm copies and two saves, and `files` for the separate 30 static and 30 changing saves.
+- Use `quit-frame` to request shutdown with a frame pending. Use `retention` for 25 repetitions of copy, cancel, changing copy and save. The process samples its own resident bytes, physical footprint and charged buffers at the boundaries.
+- Use `idle-long` for a 605-second observation with triggering disabled. Sample CPU time externally over the inner ten minutes.
+
+Run one mode at a time with fresh private destinations. Active capture modes take over the display and may replace the general pasteboard. They only admit the instrumented process's on-screen stimulus window. Missing identity or a pixel mismatch stops the trial.

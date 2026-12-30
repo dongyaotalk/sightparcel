@@ -73,13 +73,16 @@ final class Frozen {
     }
 
     init(_ image: CGImage, size: PixelSize, lease: Lease, configuration: SCStreamConfiguration? = nil) throws {
+        let alpha = image.alphaInfo
+        guard alpha == .premultipliedFirst || alpha == .premultipliedLast ||
+              alpha == .noneSkipFirst || alpha == .noneSkipLast else { throw ScreenError.color }
         let bounded = image.bitsPerComponent == 8 && image.bitsPerPixel == 32
             && !image.bitmapInfo.contains(.floatComponents) && image.decode == nil
         let tagged = Self.sourceProfile(image.colorSpace, boundedSDR: bounded)
         let assume = bounded && tagged == nil && Self.canAssumeSRGB(image, configuration: configuration)
         #if DEVICE_TRIALS
         let profile = assume ? "assumed_srgb" : tagged
-        print("format \(image.width)x\(image.height) bits \(image.bitsPerComponent)/\(image.bitsPerPixel) stride \(image.bytesPerRow) profile \(profile ?? "unsupported")")
+        print("format \(image.width)x\(image.height) bits \(image.bitsPerComponent)/\(image.bitsPerPixel) stride \(image.bytesPerRow) alpha \(alpha.rawValue) profile \(profile ?? "unsupported")")
         if profile == nil, let space = image.colorSpace {
             print("rgb \(space.model == .rgb) bounded \(bounded) named \(space.name != nil) device \(CFEqual(space, CGColorSpaceCreateDeviceRGB()))")
             print("hdr \(CGColorSpaceUsesITUR_2100TF(space)) extended \(CGColorSpaceUsesExtendedRange(space)) icc \(space.copyICCData() != nil)")
@@ -107,7 +110,8 @@ final class Frozen {
     // P3 -> sRGB conversion and respects the source provider's actual stride.
     func compact(_ rect: CGRect, ticket: Ticket) throws -> Data {
         try ticket.check()
-        guard !rect.isEmpty, rect.integral == rect,
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite,
+              !rect.isEmpty, rect.integral == rect,
               CGRect(x: 0, y: 0, width: size.width, height: size.height).contains(rect)
         else { throw ScreenError.frame }
         let crop = try PixelSize(Int(rect.width), Int(rect.height))

@@ -8,8 +8,9 @@ private final class Counter {
 private func fixture(_ count: Counter, _ space: CFString) throws -> Frozen {
     let size = try PixelSize(2, 2)
     // Two rows with four bytes of padding. Upper right uses premultiplied alpha.
-    let values: [UInt8] = [255,0,0,255, 64,32,0,128, 99,99,99,99,
+    var values: [UInt8] = [255,0,0,255, 64,32,0,128, 99,99,99,99,
                            0,0,255,255, 0,255,0,255, 98,98,98,98]
+    if space == CGColorSpace.displayP3 { values[0...2] = [189,92,77] }
     let p = UnsafeMutableRawPointer.allocate(byteCount: values.count, alignment: 4)
     values.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: values.count) }
     let provider = CGDataProvider(dataInfo: Unmanaged.passRetained(count).toOpaque(),
@@ -38,7 +39,11 @@ func lifetimeTests(_ ticket: Ticket) throws {
     let p3 = try fixture(Counter(), CGColorSpace.displayP3)
     precondition(!p3.assumedSRGB)
     let converted = try p3.compact(CGRect(x: 0, y: 0, width: 1, height: 1), ticket: ticket)
-    precondition(Array(converted) == [255,0,0,255])
+    // A primary at full red clips to the same bytes in both spaces. The
+    // P3 midtone instead maps to approximately (203.31,84.67,71.05).
+    precondition((201...205).contains(converted[0]) && (83...87).contains(converted[1]))
+    precondition((69...73).contains(converted[2]) && converted[3] == 255)
+    print("P3 midtone 189 92 77 to sRGB", Array(converted))
     precondition(Frozen.sourceProfile(nil) == nil)
     precondition(Frozen.sourceProfile(CGColorSpaceCreateDeviceRGB()) == nil)
     precondition(Frozen.sourceProfile(CGColorSpace(name: CGColorSpace.extendedSRGB)) == nil)

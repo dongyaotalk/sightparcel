@@ -13,6 +13,17 @@ fn artifact_error(error: ArtifactError) -> FfiStatus {
     }
 }
 
+// Compare addresses only. This can reject an overlap or wrap, but cannot
+// establish that a caller actually owns the declared number of bytes.
+fn disjoint<T>(bytes: *const u8, count: usize, slot: *const T) -> Call {
+    let end = bytes.addr().checked_add(count).ok_or(LIMIT)?;
+    let slot_end = slot.addr().checked_add(size_of::<T>()).ok_or(LIMIT)?;
+    if count != 0 && bytes.addr() < slot_end && slot.addr() < end {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
 /// # Safety
 /// Handles, POD and at least len initialized bytes must be live and disjoint.
 /// The input is borrowed only until this synchronous copy returns.
@@ -33,7 +44,13 @@ pub unsafe extern "C" fn capture_session_ingest_rgba(
         let bounds = Rect::new(0, 0, d.width, d.height).map_err(core_error)?;
         let tight = bounds.rgba_len().map_err(core_error)?;
         let (stride, len) = (length(d.stride)?, length(d.len)?);
-        if len > sightparcel_core::CPU_LIMIT || len < tight {
+        disjoint(src, len, desc)?;
+        let row = bounds.width() as usize * 4;
+        let span = (bounds.height() as usize - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(row))
+            .ok_or(LIMIT)?;
+        if len > sightparcel_core::CPU_LIMIT || len < tight || stride < row || span > len {
             return Err(INVALID);
         }
         s.action(t, d.generation, |a| {
@@ -96,13 +113,15 @@ pub unsafe extern "C" fn capture_result_size(
 
 unsafe fn copy(bytes: &[u8], dst: *mut u8, capacity: u64, out: &mut u64) -> Call {
     let capacity = length(capacity)?;
-    *out = bytes.len() as u64;
     if capacity < bytes.len() {
+        *out = bytes.len() as u64;
         return Err(CAPACITY);
     }
     if dst.is_null() {
         return Err(INVALID);
     }
+    disjoint(dst, capacity, out)?;
+    *out = bytes.len() as u64;
     // SAFETY: caller provides capacity writable non-overlapping bytes. Source
     // lives in the session through this synchronous call.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
@@ -125,12 +144,24 @@ pub unsafe extern "C" fn capture_result_copy_png(
         // SAFETY: caller provides live handles and the out slot.
         let (out, s, t) = unsafe { (initialize(out)?, input(session)?, input(token)?) };
         s.action(t, generation, |a| {
+            // A second copy must never re-arm a token while the UI is
+            // publishing. Only this owner can leave Preparing for Ready.
             let bytes = a.png.as_ref().ok_or(STALE)?.bytes();
+            match *t.mode.lock().map_err(|_| PANIC)? {
+                Mode::Preparing => {}
+                Mode::Cancelled => return Err(CANCELLED),
+                _ => return Err(STALE),
+            }
             // SAFETY: caller provides the disjoint destination described above.
             unsafe { copy(bytes, dst, capacity, out) }?;
             let mut mode = t.mode.lock().map_err(|_| PANIC)?;
-            if *mode == Mode::Cancelled {
-                return Err(CANCELLED);
+            if *mode != Mode::Preparing {
+                *out = 0;
+                return Err(if *mode == Mode::Cancelled {
+                    CANCELLED
+                } else {
+                    STALE
+                });
             }
             *mode = Mode::ClipboardReady;
             Ok(())
@@ -210,8 +241,24 @@ pub unsafe extern "C" fn capture_save_png_new(
             }
             // No token mutex across I/O. The T02 CAS decides publication.
             let result = save_new(&mut a.core, png, dest).map_err(artifact_error);
-            *t.mode.lock().map_err(|_| PANIC)? = Mode::Done;
+            let mut mode = t.mode.lock().map_err(|_| PANIC)?;
+            if *mode == Mode::Cancelled {
+                // Cancellation won the core CAS before file publication.
+                return Err(CANCELLED);
+            }
+            *mode = Mode::Done;
             result
         })
     })
+}
+
+#[cfg(test)]
+#[test]
+fn range_checks_need_no_aliased_ffi_call() {
+    let slots = [0_u64; 3];
+    let bytes = slots.as_ptr().cast::<u8>();
+    assert_eq!(disjoint(bytes, 8, &slots[1]), Ok(()));
+    assert_eq!(disjoint(bytes, 9, &slots[1]), Err(INVALID));
+    assert_eq!(disjoint(bytes, 24, &slots[2]), Err(INVALID));
+    assert_eq!(disjoint(bytes, 0, &slots[0]), Ok(()));
 }

@@ -4,8 +4,8 @@
 
 | Target | Intended path | Build evidence for host | Device evidence | Next gate |
 | --- | --- | --- | --- | --- |
-| macOS Intel | ScreenCaptureKit, AppKit and Rust FFI | Local x86_64 build and three native harnesses | Intel 5K synthetic window, external paste and new files | T06 broader device checks |
-| macOS Apple Silicon | Same interface, separate architecture | Native CI only, see PR jobs | Unverified | T06 device evidence |
+| macOS Intel | ScreenCaptureKit, AppKit and Rust FFI | Local x86_64 build and three native harnesses | [T06 Intel 5K](development/macos-first-capture.md#t06-intel-regression) cold and warm paste, saves and 100 operations | Standard resolutions and desktop checks |
+| macOS Apple Silicon | Same interface, separate architecture | Native CI only, see PR jobs | Unverified | Separate Apple Silicon device evidence |
 | Windows 11 x64 | DXGI, Win32 and per-monitor DPI awareness v2 | None | Unverified | T02w |
 | Linux | Desktop portal with explicit selection | None | Unverified | T14 if needed |
 
@@ -19,7 +19,7 @@ The [T01 baseline](development/baseline.md) verifies only tools and provenance. 
 
 | Configuration | Known tool evidence | Cross-build | Native host and harness | Live capture | External paste and saved PNG | Next device check |
 | --- | --- | --- | --- | --- | --- | --- |
-| macOS 15.8.5 Intel x86_64, 8 GiB | Xcode 26.3, SDK 26.2, Swift 6.2.4, Rust 1.100.1 | N/A | Rust, C, Swift passed | 5120 × 2880 at 2×, one synthetic window, assumed sRGB | 60/60 menu pastes, 1 shortcut paste, 2/2 files | T06 extended validation |
+| macOS 15.8.5 Intel x86_64, 8 GiB | Xcode 26.3, SDK 26.2, Swift 6.2.4, Rust 1.100.1 | N/A | Rust, C, Swift passed | 5120 × 2880 at 2×, one synthetic window, assumed sRGB | T06 120/120 cold and warm menu pastes, 60/60 dedicated saves | Validate standard resolutions and manual picker |
 | Windows 11 x64 | No local device evidence | N/A | N/A | Unverified | Unverified | T02w per-monitor DPI, PNG and CF_DIBV5, partial transfer |
 | macOS Apple Silicon arm64 | GitHub macos-15, [earlier T02m run](https://github.com/dongyaotalk/sightparcel/actions/runs/52649644305/job/162931614009) | N/A | Native Rust, C, Swift on CI, no device claim | Unverified | Unverified | T06 separate device record before support |
 | Linux portal | Deferred | N/A | N/A | Unverified | Unverified | T14 if approved |

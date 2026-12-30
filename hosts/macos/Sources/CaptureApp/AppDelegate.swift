@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var busy = false
     private var quitting = false
     private var waitingForFrame = false
+    private var starting = false
     #if DEVICE_TRIALS
     private var probe: DeviceProbe?
     #endif
@@ -60,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func trigger(hotkey: Bool = false) {
-        guard !busy, !quitting, generation < .max, epoch < .max else { return }
+        guard !busy, !starting, !quitting, generation < .max, epoch < .max else { return }
         #if DEVICE_TRIALS
         guard let probe, probe.acceptsTrigger(hotkey: hotkey) else { return }
         #endif
@@ -72,16 +73,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         status.title = "Waiting for capture…"
         NSApp.activate(ignoringOtherApps: true)
-        guard Permissions.requestIfNeeded() else {
-            if busy { finish(ScreenError.permission) }
-            return
-        }
-        guard busy, generation == id else { return }
+        // A modal permission request can run a nested event loop. An Esc,
+        // topology change or quit must also invalidate this pending attempt.
+        starting = true
+        let granted = Permissions.requestIfNeeded { self.busy && !self.quitting && self.generation == id }
+        starting = false
+        guard busy, !quitting, generation == id else { return }
+        guard granted else { finish(ScreenError.permission); return }
         do {
             let source = try Display.current()
             display = source
             let currentEpoch = epoch
+            starting = true
             enqueue({ try $0.begin(id, epoch: currentEpoch) }) { result in
+                self.starting = false
                 if !self.busy || id != self.generation {
                     if case .success(let late) = result { self.retire(late) }
                     return
@@ -115,14 +120,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func validate(_ token: Ticket) throws {
-        guard busy, token === ticket, generation == token.generation, !quitting else { throw CaptureFailure(5) }
+        guard busy, token === ticket, generation == token.generation,
+              epoch == token.epoch, !quitting else { throw CaptureFailure(5) }
         try token.check()
         guard Permissions.allowed else { throw ScreenError.permission }
         guard try Display.current() == display else { throw ScreenError.display }
     }
 
     private func show(_ result: Result<Frozen,Error>, _ source: Display, _ token: Ticket) {
-        guard ticket === token else {
+        guard ticket === token, waitingForFrame else {
             #if DEVICE_TRIALS
             probe?.discarded()
             #endif
@@ -159,9 +165,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // queue can still hold the completed job when the UI observes it.
         var handoff: Frozen? = frozen
         enqueue({ bridge in
-            guard let source = handoff else { throw ScreenError.frame }
-            defer { handoff = nil }
-            let bytes = try source.compact(rect, ticket: token)
+            let bytes = try autoreleasepool {
+                guard let source = handoff else { throw ScreenError.frame }
+                defer { handoff = nil }
+                return try source.compact(rect, ticket: token)
+            }
             #if DEVICE_TRIALS
             if DeviceProbe.active { try Grid.verify(bytes) }
             #endif
@@ -240,6 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func cancel() {
         guard busy else { return }
+        Permissions.cancelPrompt()
         if let ticket, !ticket.cancel() { status.title = "Finishing…"; return }
         finish(nil, message: "Cancelled")
     }

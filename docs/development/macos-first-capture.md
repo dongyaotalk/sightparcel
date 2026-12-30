@@ -95,3 +95,78 @@ RSS sampled roughly every 250 ms reached 1,044,172 KiB, with 990,016 KiB in the 
 The owner accepted the functional scope and the observed latency and memory limitations for this first-device step only. The overlay p95 includes one-shot acquisition, scheduling, drawing a full 5K panel and waiting for the visibility checks. The difference between the trigger-to-panel and trigger-to-frame medians is about 200 ms for both groups. A single hotkey sample cannot isolate its cause. Treat presentation latency and high RSS as open performance work.
 
 The 1080p and 4K candidate timings remain unmeasured. No 5K timing threshold exists. Cold launch, 10-minute idle, 100-cycle retention, sustained interaction frame rates, the standard desktop filter, actual save-panel operation, revocation during publication, other color modes, other displays and Apple Silicon GUI behavior remain unverified. B0 is N/A because the system screen tool would not enforce the same window-only boundary. S0 is N/A because no reference binary was run. Neither reference project supplies device measurements for this host.
+
+## T06 Intel regression
+
+The device source was [242df6f](https://github.com/dongyaotalk/sightparcel/commit/242df6f923181ab05896f93df9f92a2bf1e8ace9). The instrumented executable SHA-256 was `2057180c4027333cff35d40210f53e711ffe9ec7f457a28c25ec7c9b763e4ca8`. The independent receiver SHA-256 was `e10fc94a0923aab45d578dacc71a5927856200fa3e787c5c9534ee7d5900ad46`. Only the local device test application used an ad hoc signature. The ordinary Intel Lite bundle totaled 2,017,816 bytes and 764,758 bytes in a private level 9 DEFLATE ZIP. No build was distributed.
+
+### Conditions and correctness
+
+Device I1, OS, toolchain, one unrotated 5K Retina panel, stimulus and crop match the T02m configuration above. The native build used Xcode 26.3, SDK 26.2, Swift 6.2.4, Rust 1.100.1 and one build job. The process requested SDR BGRA sRGB. The returned 8-bit DeviceRGB frames used a 20,480-byte stride and premultiplied first alpha. The explicit assumed sRGB limitation applies throughout. The tagged Display P3 native fixture converted an opaque midtone from (189, 92, 77) to (203, 85, 71) in sRGB. This fixture exercises conversion on the Intel machine. It does not establish accuracy on a tagged P3 monitor.
+
+The test build includes only its own synthetic window in the display filter. A separate AppKit process decodes and pastes a 1920 × 64 selection or decodes the saved file with ImageIO. File bytes must also equal the corresponding direct Rust fixture output. The changing marker flips at 200 ms intervals. A frame can arrive after the stimulus changes. The test checks valid grid pixels and transfer integrity, with no claim of freezing at the instant of the key event.
+
+The seven planned fault cases matched their expected outcomes. One late acquisition callback was discarded. One additional shutdown during acquisition drained without publication or a clipboard change. The private named pasteboard injection returned SP_CLEARED after an actual clear, with a simulated failed write and no second finish. Two native worker sessions each woke 12 times on their own OS threads. A separate worker drained while blocked with a live ticket. A padded provider released exactly once with its independent selection still usable.
+
+### Resource curve
+
+The [100-cycle protocol](benchmark.md#intel-hardening-protocol) completed 50 copies with external paste, 25 selection cancellations and 25 new saves. There were no crashes, deadlocks, incorrect pixels or unexpected publications. The app released both full-frame references before preparing each independent output. No additional full-sized application buffer was created for the selection. Core Graphics and compositor internals are unmeasured.
+
+| Completed operations | Resident MiB | Physical footprint MiB | Charged bytes |
+| ---: | ---: | ---: | ---: |
+| 0 | 93.92 | 63.39 | 0 |
+| 20 | 77.41 | 26.64 | 11,047 |
+| 40 | 96.60 | 27.05 | 11,047 |
+| 60 | 91.54 | 27.35 | 11,047 |
+| 80 | 91.68 | 27.44 | 11,047 |
+| 96 | 91.81 | 27.54 | 11,047 |
+| 100 | 91.83 | 19.14 | 11,047 |
+
+The final sample followed three seconds of settling. From cycle 20 to 100 the physical footprint fell 7.50 MiB. RSS grew 14.42 MiB, above 10 MiB on that measure. At equivalent four-operation boundaries from 44 to 100, RSS stayed between 91.32 and 91.83 MiB. This shows a plateau during the test. It does not identify every mapped page or prove a bound for longer sessions. The final 11,047 charged bytes matched the last clipboard PNG. Report that limitation separately from physical memory and provider lifetime.
+
+Among boundary samples the peak physical footprint was 136.70 MiB. External RSS sampling at a median interval of 313 ms also covered active captures and peaked at 274.64 MiB. It can miss shorter peaks. A separate eight-second selection hold retained 491,520 charged bytes and both full-frame references cleared. Its vmmap observation showed 66.6 MiB physical footprint and a 128.1 MiB peak. Three vmmap probes during the separate save series may have affected those times. The repeated warm clipboard series had no such probes.
+
+### Timing and reliability
+
+Each of the six groups below succeeded 30/30, with zero failed triggers. The cold groups used a new process per trial, with the menu action dispatched after the synthetic stimulus was ready. All times are milliseconds, in minimum / p50 / p95 / maximum order. The first table uses launch to menu readiness for startup and trigger as the origin elsewhere. The second starts at selection confirmation. The two additional warm saves in the original repeat also passed, with verified reads at 45.27 ms static and 37.38 ms changing. They are excluded from the dedicated file groups.
+
+#### Acquisition and display
+
+| Group | Startup | Trigger to frame | Trigger to visible | Trigger to interactive |
+| --- | ---: | ---: | ---: | ---: |
+| Warm static copy | — | 84.31 / 87.73 / 133.79 / 353.72 | 178.74 / 189.78 / 223.66 / 499.69 | 178.82 / 189.88 / 223.75 / 499.83 |
+| Warm dynamic copy | — | 84.31 / 87.42 / 106.88 / 115.70 | 181.85 / 189.81 / 240.68 / 274.50 | 181.92 / 189.91 / 240.82 / 274.60 |
+| Warm static save | — | 75.81 / 87.01 / 131.26 / 472.02 | 177.04 / 189.71 / 262.05 / 612.56 | 177.12 / 189.79 / 262.21 / 612.66 |
+| Warm dynamic save | — | 83.57 / 87.62 / 104.60 / 145.67 | 184.63 / 189.78 / 232.61 / 290.73 | 184.79 / 189.87 / 232.71 / 290.82 |
+| Cold static copy | 315.64 / 374.48 / 489.10 / 573.89 | 253.50 / 291.74 / 391.94 / 413.20 | 380.81 / 416.91 / 572.65 / 611.70 | 380.97 / 417.01 / 572.74 / 611.89 |
+| Cold dynamic copy | 306.09 / 372.61 / 485.40 / 526.04 | 281.60 / 342.49 / 496.46 / 589.69 | 398.27 / 464.74 / 680.50 / 831.11 | 398.47 / 464.86 / 680.61 / 831.38 |
+
+#### Selection and delivery
+
+| Group | PNG ready | Commit | External read | Paste |
+| --- | ---: | ---: | ---: | ---: |
+| Warm static copy | 26.90 / 30.55 / 40.85 / 45.45 | 27.40 / 31.02 / 41.80 / 46.13 | 30.51 / 34.48 / 50.59 / 53.94 | 32.74 / 36.39 / 53.73 / 65.97 |
+| Warm dynamic copy | 28.29 / 30.15 / 38.69 / 51.63 | 28.84 / 30.72 / 39.30 / 52.27 | 32.29 / 33.84 / 42.81 / 56.96 | 34.20 / 35.75 / 44.94 / 60.81 |
+| Warm static save | 27.48 / 29.73 / 43.62 / 132.30 | 31.90 / 34.15 / 48.73 / 136.56 | 34.36 / 36.55 / 53.30 / 141.73 | — |
+| Warm dynamic save | 27.05 / 30.21 / 40.47 / 50.24 | 31.59 / 34.56 / 45.43 / 60.81 | 34.23 / 37.03 / 48.11 / 66.53 | — |
+| Cold static copy | 30.62 / 38.84 / 68.35 / 119.22 | 31.30 / 39.70 / 71.16 / 120.53 | 37.30 / 49.36 / 90.91 / 133.03 | 44.61 / 60.36 / 108.50 / 148.80 |
+| Cold dynamic copy | 33.77 / 38.74 / 117.30 / 125.64 | 34.52 / 39.40 / 119.40 / 127.09 | 41.19 / 47.97 / 135.50 / 137.40 | 48.73 / 58.94 / 152.06 / 155.62 |
+
+Each of the 182 trials had one recorded draw of the frozen image. The two scene types in the warm copy series had visible-panel p95 values of 223.66 and 240.68 ms, down from the first run's 369.47 and 420.87 ms. Across that 62-trigger process the median from frame to visible was 103.09 ms, of which 96.08 ms elapsed after ordering the window. The display-link proxy includes presentation and scheduling. The test cannot isolate a single cause for the gain.
+
+All static outputs carried marker 0. In the changing scenes 30 warm copies carried marker 1, the 30 dedicated saves carried marker 1 on 29 trials and 0 on one, and 28 cold copies carried marker 0 and two carried 1. Each marker matched a state between the trigger and frame receipt, including the state already on screen at the trigger. The first capture in a new process often spanned several changes. Do not interpret a successful paste as a guarantee of frame timing.
+
+### Permission and build evidence
+
+The previously revoked T02m binary and two rebuilt ad hoc test packages started with preflight false. The two T06 code signatures had distinct designated requirements. Before consent, the final build reported a second negative permission check and unchanged pasteboard count. The operator replaced the entry and enabled Screen Recording. The same build then preflighted true on a fresh launch. These measurements establish the observed states. They cannot establish that a rebuild always loses a grant.
+
+The local build produced the static library and rlib, checked the generated bundle identity and versions, linked the declared native libraries and checked the thin Intel binaries. All eight Rust FFI tests and the C and Swift harnesses passed. Fourteen negative command lines were rejected, including missing and duplicate targets, unknown or unimplemented features and attempts to run foreign tests. ARM is restricted to native CI. No ARM GUI or consent claim follows from its build jobs.
+
+The operator retained the T02m revocation evidence above and asked to skip repeating that step. The T06 app was granted access at its last preflight. These results do not establish a fresh revoke-and-relaunch cycle for this binary.
+
+### Additional observations and verdict
+
+- One operator shortcut produced a single Carbon event. The frame arrived at 191.94 ms, the overlay was visible at 338.96 ms and input was ready at 339.07 ms. From confirmation, verified readback took 51.09 ms and paste took 57.73 ms. No shortcut percentile follows from one sample.
+- The idle process performed no capture. At 60 seconds the physical footprint was 6.45 MiB and charged buffers were zero. CPU time advanced by 0.01 seconds at 0.01-second resolution, about 0.017% of one core. The app drained normally after about 165 seconds of external samples. The observation ended early, so the ten-minute target remains unverified.
+- A separate, local, in-memory diagnostic repeatedly allocated a white 5K BGRA provider, extracted the same size selection, prepared PNG, cancelled before publication and ended the session. All 300 providers released exactly once and the ledger returned to zero after each iteration. RSS grew from 87.97 MiB at 20 to 103.84 at 40, then 104.12 at 300. The large allocation region count grew from 20 to 32 and remained 32 at 100, 200 and 300. Physical footprint was 6.07 MiB at 300. This reproduces an early rise without AppKit presentation, ScreenCaptureKit acquisition or pasteboard writes. It cannot attribute every resident byte in the live run.
+- **Functional pass for this 5K synthetic window.** Cold menu readiness, the 60-second idle sample and the compressed Lite size met their candidate targets. The owner accepted the observed RSS limitation for this step. Leave memory optimization open. There is no 5K latency target. The 1080p and 4K thresholds, sustained drag frame rate, general desktop filter, manual file picker, other displays, other color modes and Apple Silicon interaction are unverified. The same S0 and B0 exclusions apply as for T02m.

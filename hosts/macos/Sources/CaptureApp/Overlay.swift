@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 enum Destination {
     case copy, save
@@ -21,27 +22,39 @@ final class Overlay: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         hasShadow = false
         animationBehavior = .none
-        canvas.frozen = frozen
+        colorSpace = .sRGB
+        canvas.install(frozen, scale: CGFloat(display.size.width) / display.frame.width)
         canvas.confirm = confirm
         canvas.cancel = cancel
         contentView = canvas
+        #if DEVICE_TRIALS
+        DeviceProbe.mark("panel")
+        #endif
         makeKeyAndOrderFront(nil)
         makeFirstResponder(canvas)
-        canvas.display()
+        canvas.displayIfNeeded()
         displayIfNeeded()
+        #if DEVICE_TRIALS
+        DeviceProbe.mark("ordered")
+        #endif
     }
 
     func detach() {
-        canvas.frozen = nil
-        canvas.confirm = nil
-        canvas.cancel = nil
         orderOut(nil)
+        canvas.reset()
+        contentView = nil
         close()
     }
 }
 
 final class SelectionView: NSView {
-    var frozen: Frozen?
+    private var frozen: Frozen?
+    #if DEVICE_TRIALS
+    private(set) var hasDrawn = false
+    #endif
+    private let shade = CAShapeLayer()
+    private let border = CAShapeLayer()
+    private let hint = CATextLayer()
     var confirm: ((CGRect, Destination) -> Void)?
     var cancel: (() -> Void)?
     private var start: CGPoint?
@@ -56,18 +69,60 @@ final class SelectionView: NSView {
 
     private var pixels: CGRect? { frozen?.size.selection(drag, in: bounds.size) }
 
+    // The expensive backing draw is independent of drag feedback. Keep
+    // only paths and a small label in the moving layers, never a second image.
+    func install(_ frame: Frozen, scale: CGFloat) {
+        frozen = frame
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        shade.fillRule = .evenOdd
+        shade.fillColor = CGColor(gray: 0, alpha: 0.36)
+        border.fillColor = nil
+        border.strokeColor = CGColor(gray: 1, alpha: 1)
+        border.lineWidth = 1
+        hint.backgroundColor = CGColor(gray: 0, alpha: 0.82)
+        hint.cornerRadius = 8
+        hint.alignmentMode = .center
+        for part in [shade, border, hint] {
+            part.contentsScale = scale
+            layer?.addSublayer(part)
+        }
+        updateFeedback()
+        needsDisplay = true
+    }
+
+    func reset() {
+        frozen = nil
+        confirm = nil
+        cancel = nil
+        toolbar?.removeFromSuperview()
+        toolbar = nil
+        for part in [shade, border, hint] { part.removeFromSuperlayer() }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext, let frozen else { return }
         ctx.interpolationQuality = .none
+        ctx.setBlendMode(.copy)
         ctx.draw(frozen.image, in: bounds)
-        ctx.setFillColor(CGColor(gray: 0, alpha: 0.36))
-        ctx.addRect(bounds)
-        ctx.addRect(drag)
-        ctx.drawPath(using: .eoFill)
-        if !drag.isEmpty {
-            ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
-            ctx.stroke(drag, width: 1)
-        }
+        #if DEVICE_TRIALS
+        hasDrawn = true
+        DeviceProbe.mark("drawn")
+        #endif
+    }
+
+    private func updateFeedback() {
+        guard let frozen else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let path = CGMutablePath()
+        path.addRect(bounds)
+        if !drag.isEmpty { path.addRect(drag) }
+        shade.frame = bounds
+        shade.path = path
+        border.frame = bounds
+        border.path = drag.isEmpty ? nil : CGPath(rect: drag, transform: nil)
         let instructions = pixels.map { "\(Int($0.width)) × \(Int($0.height)) px" }
             ?? "Drag to select   ·   Return to copy   ·   ⌘S to save   ·   Esc to cancel"
         let text = frozen.assumedSRGB
@@ -76,13 +131,11 @@ final class SelectionView: NSView {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: NSColor.white
         ]
-        let width = text.size(withAttributes: attributes).width
-        let x = min(max(12, drag.isEmpty ? bounds.midX - width / 2 : drag.minX), bounds.width - width - 12)
+        let width = min(bounds.width, ceil(text.size(withAttributes: attributes).width) + 20)
+        let x = drag.isEmpty ? bounds.midX - width / 2 : min(drag.minX, bounds.maxX - width)
         let y = drag.isEmpty ? bounds.midY : min(bounds.height - 40, drag.maxY + 8)
-        NSColor.black.withAlphaComponent(0.82).setFill()
-        NSBezierPath(roundedRect: CGRect(x: x-8, y: y, width: width+16, height: 30),
-                     xRadius: 8, yRadius: 8).fill()
-        text.draw(at: CGPoint(x: x, y: y+7), withAttributes: attributes)
+        hint.string = NSAttributedString(string: text, attributes: attributes)
+        hint.frame = CGRect(x: floor(x), y: floor(y), width: width, height: 24)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -90,15 +143,16 @@ final class SelectionView: NSView {
         toolbar = nil
         start = convert(event.locationInWindow, from: nil)
         drag = .zero
-        needsDisplay = true
+        updateFeedback()
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let start else { return }
         let end = convert(event.locationInWindow, from: nil)
-        drag = CGRect(x: start.x, y: start.y, width: end.x-start.x,
-                      height: end.y-start.y).standardized.intersection(bounds)
-        needsDisplay = true
+        let clipped = CGRect(x: start.x, y: start.y, width: end.x-start.x,
+                             height: end.y-start.y).standardized.intersection(bounds)
+        drag = clipped.isNull ? .zero : clipped
+        updateFeedback()
     }
 
     override func mouseUp(with event: NSEvent) {
