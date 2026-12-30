@@ -1,0 +1,16 @@
+[package]
+name = "sightparcel-cli"
+description = "Explicit local file import, export and verified share CLI for SightParcel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sightparcel-core = { path = "../capture-core" }
+sightparcel-artifact = { path = "../capture-artifact" }
+
+[dev-dependencies]
+png = { version = "=0.18.1", default-features = false }

@@ -1,0 +1,474 @@
+#![forbid(unsafe_code)]
+
+use sightparcel_artifact::{
+    commit_directory, prepare_directory, read_resource_pixels, validate_directory, Annotation,
+    AnnotationGeometry, ArtifactKind, ArtifactSpec, ConversionConfidence, DerivedResourceSpec,
+    ResourceRole, SubPixelRect, UuidV4,
+};
+use sightparcel_cli::{EXIT_ERROR, EXIT_OK, EXIT_UNSUPPORTED, EXIT_USAGE};
+use sightparcel_core::{Budget, Cancellation, Pixels, Rect, Session};
+use std::{
+    ffi::OsString,
+    fs,
+    hash::{BuildHasher, RandomState},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let suffix = RandomState::new().hash_one((std::process::id(), label));
+        let path = std::env::temp_dir().join(format!("sightparcel-cli-{label}-{suffix:016x}"));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_cli(args: &[&str]) -> (u8, String, String) {
+    let mut all = vec![OsString::from("sightparcel-cli")];
+    all.extend(args.iter().map(OsString::from));
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = sightparcel_cli::run(all, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn build_png(
+    width: u32,
+    height: u32,
+    color_type: png::ColorType,
+    bit_depth: png::BitDepth,
+    srgb: bool,
+    pixels: &[u8],
+    extra_chunks: &[(&[u8; 4], &[u8])],
+) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut encoded, width, height);
+        enc.set_color(color_type);
+        enc.set_depth(bit_depth);
+        if srgb {
+            enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        }
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(pixels).unwrap();
+    }
+    if extra_chunks.is_empty() {
+        return encoded;
+    }
+    // Insert extra chunks immediately after IHDR (byte 8 + 4 + 4 + 13 + 4 = 33).
+    let mut out = Vec::with_capacity(encoded.len() + 64);
+    out.extend_from_slice(&encoded[..33]);
+    for &(kind, data) in extra_chunks {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = Vec::with_capacity(4 + data.len());
+        body.extend_from_slice(kind);
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        let crc = crc32(&body);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    out.extend_from_slice(&encoded[33..]);
+    out
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[test]
+fn subprocess_help_usage_and_url_rejection() {
+    let bin = env!("CARGO_BIN_EXE_sightparcel-cli");
+
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(i32::from(EXIT_OK)));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("sightparcel-cli share"));
+
+    let empty = Command::new(bin).output().unwrap();
+    assert_eq!(empty.status.code(), Some(i32::from(EXIT_USAGE)));
+
+    let unknown = Command::new(bin).arg("capture").output().unwrap();
+    assert_eq!(unknown.status.code(), Some(i32::from(EXIT_USAGE)));
+
+    let url = Command::new(bin)
+        .args(["import", "https://example.com/a.png", "out.capart"])
+        .output()
+        .unwrap();
+    assert_eq!(url.status.code(), Some(i32::from(EXIT_USAGE)));
+}
+
+#[test]
+fn import_strips_metadata_clears_zero_alpha_handles_rgb_and_rejects_hdr_or_icc() {
+    let tmp = TempDir::new("import");
+    let budget = Budget::default();
+
+    // 1. 4x4 RGBA PNG with sRGB, injected tEXt metadata, and non-zero RGB under alpha==0.
+    let mut rgba = vec![0u8; 4 * 4 * 4];
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px.copy_from_slice(&[(i * 10 + 1) as u8, 50, 100, if i == 0 { 0 } else { 255 }]);
+    }
+    rgba[0] = 222;
+    rgba[1] = 111;
+    rgba[2] = 77;
+    rgba[3] = 0;
+    let src_png = tmp.path().join("private_source_capture.png");
+    let png_bytes = build_png(
+        4,
+        4,
+        png::ColorType::Rgba,
+        png::BitDepth::Eight,
+        true,
+        &rgba,
+        &[(b"tEXt", b"Author\0SecretUserName")],
+    );
+    fs::write(&src_png, &png_bytes).unwrap();
+
+    let edit_capart = tmp.path().join("imported_editable.capart");
+    let (code, stdout, stderr) = run_cli(&[
+        "import",
+        src_png.to_str().unwrap(),
+        edit_capart.to_str().unwrap(),
+        "--crop",
+        "1,1,2,2",
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("\"kind\":\"editable\""));
+
+    let manifest = validate_directory(&edit_capart, &budget, &Cancellation::default()).unwrap();
+    assert_eq!(
+        manifest.source.as_ref().unwrap().conversion_confidence,
+        ConversionConfidence::Verified
+    );
+    assert_eq!(manifest.crop, Rect::new(1, 1, 2, 2).unwrap());
+
+    // Stored PNG must have zero tEXt metadata and cleared RGB at alpha == 0.
+    let stored_src_bytes = fs::read(edit_capart.join(&manifest.resources[0].path)).unwrap();
+    assert!(!stored_src_bytes
+        .windows(b"SecretUserName".len())
+        .any(|w| w == b"SecretUserName"));
+    let (_, decoded_src) =
+        read_resource_pixels(&edit_capart, "src", &budget, &Cancellation::default()).unwrap();
+    assert_eq!(decoded_src.sample(0, 0).unwrap(), [0, 0, 0, 0]);
+
+    // 2. Untagged 8-bit 3-channel RGB PNG -> AssumedSrgb with alpha 255.
+    let rgb_png = tmp.path().join("rgb_untagged.png");
+    let rgb_bytes = build_png(
+        2,
+        2,
+        png::ColorType::Rgb,
+        png::BitDepth::Eight,
+        false,
+        &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+        &[],
+    );
+    fs::write(&rgb_png, &rgb_bytes).unwrap();
+    let rgb_capart = tmp.path().join("rgb_editable.capart");
+    let (code, _, stderr) = run_cli(&[
+        "import",
+        rgb_png.to_str().unwrap(),
+        rgb_capart.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    let rgb_manifest = validate_directory(&rgb_capart, &budget, &Cancellation::default()).unwrap();
+    assert_eq!(
+        rgb_manifest.source.as_ref().unwrap().conversion_confidence,
+        ConversionConfidence::AssumedSrgb
+    );
+    let (_, rgb_px) =
+        read_resource_pixels(&rgb_capart, "src", &budget, &Cancellation::default()).unwrap();
+    assert_eq!(rgb_px.sample(0, 0).unwrap(), [10, 20, 30, 255]);
+
+    // 3. Flattened share import keeps only cropped pixels and no source.
+    let flat_capart = tmp.path().join("imported_flat.capart");
+    let (code, stdout, stderr) = run_cli(&[
+        "import",
+        src_png.to_str().unwrap(),
+        flat_capart.to_str().unwrap(),
+        "--crop",
+        "1,1,2,2",
+        "--flattened-share",
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("\"kind\":\"flattened_share\""));
+    let flat_m = validate_directory(&flat_capart, &budget, &Cancellation::default()).unwrap();
+    assert_eq!(flat_m.kind, ArtifactKind::FlattenedShare);
+    assert!(flat_m.source.is_none());
+
+    // 4. Reject iCCP, cICP (HDR), non-sRGB gAMA, and 16-bit PNG with EXIT_UNSUPPORTED (3).
+    for (name, bytes) in [
+        (
+            "iccp.png",
+            build_png(
+                1,
+                1,
+                png::ColorType::Rgba,
+                png::BitDepth::Eight,
+                false,
+                &[1, 2, 3, 255],
+                &[(b"iCCP", b"P3\0\0\x78\x9c\x03\x00\x00\x00\x00\x01")],
+            ),
+        ),
+        (
+            "cicp.png",
+            build_png(
+                1,
+                1,
+                png::ColorType::Rgba,
+                png::BitDepth::Eight,
+                false,
+                &[1, 2, 3, 255],
+                &[(b"cICP", &[9, 16, 0, 1])],
+            ),
+        ),
+        (
+            "gama.png",
+            build_png(
+                1,
+                1,
+                png::ColorType::Rgba,
+                png::BitDepth::Eight,
+                false,
+                &[1, 2, 3, 255],
+                &[(b"gAMA", &100_000u32.to_be_bytes())],
+            ),
+        ),
+        (
+            "depth16.png",
+            build_png(
+                1,
+                1,
+                png::ColorType::Rgba,
+                png::BitDepth::Sixteen,
+                true,
+                &[0, 1, 0, 2, 0, 3, 255, 255],
+                &[],
+            ),
+        ),
+    ] {
+        let p = tmp.path().join(name);
+        let out = tmp.path().join(format!("{name}.capart"));
+        fs::write(&p, &bytes).unwrap();
+        let (code, _, _) = run_cli(&["import", p.to_str().unwrap(), out.to_str().unwrap()]);
+        assert_eq!(code, EXIT_UNSUPPORTED, "case {name}");
+        assert!(!out.exists(), "must leave no output for {name}");
+    }
+}
+
+#[test]
+fn validate_export_and_verified_share_prevent_leakage_and_overwrite() {
+    let tmp = TempDir::new("share");
+    let budget = Budget::default();
+
+    // Create an editable .capart at negative desktop origin (-160, -48) with hidden annotation.
+    let mut session = Session::default();
+    let cap = session.acquire().unwrap();
+    let src_bounds = Rect::new(-160, -48, 4, 4).unwrap();
+    let mut rgba = vec![0u8; 4 * 4 * 4];
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px.copy_from_slice(&[(i * 12) as u8, 40, 80, 255]);
+    }
+    let src_px = Pixels::from_rgba(&budget, src_bounds, 16, &rgba, cap.cancellation()).unwrap();
+    let crop = Rect::new(-159, -47, 2, 2).unwrap();
+    let cropped = src_px.crop(crop, cap.cancellation()).unwrap();
+    session.acquired(&cap).unwrap();
+    let op = session.prepare(&cap).unwrap();
+    let hidden_ann = Annotation {
+        id: "secret-hidden-note".into(),
+        order: 0,
+        visible: false,
+        stroke_width_16: 16,
+        color: [255, 0, 0, 255],
+        geometry: AnnotationGeometry::Rect(SubPixelRect {
+            x_16: -160 * 16,
+            y_16: -48 * 16,
+            width_16: 32,
+            height_16: 32,
+        }),
+    };
+    let prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::Editable {
+            artifact_id: UuidV4::from_random_bytes([0x10; 16]),
+            revision_id: UuidV4::from_random_bytes([0x20; 16]),
+            revision: 1,
+            required_features: vec![],
+            source_id: "src".into(),
+            source_pixels: &src_px,
+            conversion_confidence: ConversionConfidence::AssumedSrgb,
+            crop,
+            annotations: vec![hidden_ann],
+            derived: vec![DerivedResourceSpec {
+                id: "rendered".into(),
+                role: ResourceRole::Rendered,
+                pixels: &cropped,
+                inputs: vec!["src".into()],
+                recipe: "crop".into(),
+            }],
+        },
+    )
+    .unwrap();
+    let input_manifest = prepared.manifest().clone();
+    let input_dir = tmp.path().join("private_desktop_capture.capart");
+    commit_directory(&mut session, &prepared, &input_dir).unwrap();
+
+    // 1. validate succeeds with EXIT_OK.
+    let (code, stdout, stderr) = run_cli(&["validate", input_dir.to_str().unwrap()]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("\"status\":\"ok\""));
+
+    // 2. export-png exports rendered by default and src via --resource, refusing overwrite.
+    let exp_png = tmp.path().join("exported.png");
+    let (code, _, stderr) = run_cli(&[
+        "export-png",
+        input_dir.to_str().unwrap(),
+        exp_png.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    let (code_dup, _, _) = run_cli(&[
+        "export-png",
+        input_dir.to_str().unwrap(),
+        exp_png.to_str().unwrap(),
+    ]);
+    assert_eq!(code_dup, EXIT_ERROR);
+
+    let exp_src = tmp.path().join("exported_src.png");
+    let (code, _, stderr) = run_cli(&[
+        "export-png",
+        input_dir.to_str().unwrap(),
+        exp_src.to_str().unwrap(),
+        "--resource",
+        "src",
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+
+    // 3. share to PNG and share to .capart strip source, negative origin, hidden annotation & paths.
+    let shared_png = tmp.path().join("shared.png");
+    let (code, stdout, stderr) = run_cli(&[
+        "share",
+        input_dir.to_str().unwrap(),
+        shared_png.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("\"format\":\"png\""));
+
+    let shared_capart = tmp.path().join("shared.capart");
+    let (code, stdout, stderr) = run_cli(&[
+        "share",
+        input_dir.to_str().unwrap(),
+        shared_capart.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("\"kind\":\"flattened_share\""));
+
+    let shared_m = validate_directory(&shared_capart, &budget, &Cancellation::default()).unwrap();
+    assert_ne!(shared_m.artifact_id, input_manifest.artifact_id);
+    assert_eq!(shared_m.crop, Rect::new(0, 0, 2, 2).unwrap());
+    assert!(shared_m.source.is_none());
+    assert!(shared_m.annotations.is_empty());
+    let shared_manifest_raw = fs::read_to_string(shared_capart.join("manifest.json")).unwrap();
+    assert!(!shared_manifest_raw.contains("secret-hidden-note"));
+    assert!(!shared_manifest_raw.contains(&input_manifest.resources[0].sha256));
+    assert!(!shared_manifest_raw.contains("private_desktop_capture"));
+
+    // 4. Visible annotation without recipe == "flatten" is refused with EXIT_UNSUPPORTED (3).
+    let mut visible_m = input_manifest.clone();
+    visible_m.annotations[0].visible = true;
+    fs::write(
+        input_dir.join("manifest.json"),
+        visible_m.to_json_bytes().unwrap(),
+    )
+    .unwrap();
+    let refused_png = tmp.path().join("refused_share.png");
+    let (code, _, _) = run_cli(&[
+        "share",
+        input_dir.to_str().unwrap(),
+        refused_png.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_UNSUPPORTED);
+    assert!(!refused_png.exists());
+
+    // 5. Unknown required_features -> EXIT_UNSUPPORTED (3) when valid, EXIT_ERROR (1) when corrupted.
+    let mut future_m = shared_m.clone();
+    future_m.required_features = vec!["future-feature-v2".into()];
+    fs::write(
+        shared_capart.join("manifest.json"),
+        future_m.to_json_bytes().unwrap(),
+    )
+    .unwrap();
+    let (code, _, _) = run_cli(&["validate", shared_capart.to_str().unwrap()]);
+    assert_eq!(code, EXIT_UNSUPPORTED);
+
+    fs::remove_file(shared_capart.join("COMMITTED")).unwrap();
+    let (code, _, _) = run_cli(&["validate", shared_capart.to_str().unwrap()]);
+    assert_eq!(code, EXIT_ERROR);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_refuses_symlinks_on_import_validate_and_export() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("symlinks");
+    let real_png = tmp.path().join("real.png");
+    fs::write(
+        &real_png,
+        build_png(
+            1,
+            1,
+            png::ColorType::Rgba,
+            png::BitDepth::Eight,
+            true,
+            &[10, 20, 30, 255],
+            &[],
+        ),
+    )
+    .unwrap();
+    let link_png = tmp.path().join("link.png");
+    symlink(&real_png, &link_png).unwrap();
+    let out_capart = tmp.path().join("from_link.capart");
+    let (code, _, _) = run_cli(&[
+        "import",
+        link_png.to_str().unwrap(),
+        out_capart.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(!out_capart.exists());
+
+    // Import real PNG, then symlink the resulting .capart and verify validate refuses it.
+    let real_capart = tmp.path().join("real.capart");
+    let (code, _, stderr) = run_cli(&[
+        "import",
+        real_png.to_str().unwrap(),
+        real_capart.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    let link_capart = tmp.path().join("link.capart");
+    symlink(&real_capart, &link_capart).unwrap();
+    let (code, _, _) = run_cli(&["validate", link_capart.to_str().unwrap()]);
+    assert_eq!(code, EXIT_ERROR);
+}

@@ -482,7 +482,11 @@ fn inspect_directory(
     Ok((manifest, loaded_pixels))
 }
 
-fn read_bounded(file: File, limit: usize, cancel: &Cancellation) -> Result<Vec<u8>, Error> {
+pub(crate) fn read_bounded(
+    file: File,
+    limit: usize,
+    cancel: &Cancellation,
+) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     let max_plus_one = u64::try_from(limit)
         .ok()
@@ -824,7 +828,7 @@ fn validate_single_component(part: &str) -> Result<(), Error> {
 }
 
 #[cfg(unix)]
-fn open_os_nofollow(path: &Path) -> Result<File, Error> {
+pub(crate) fn open_os_nofollow(path: &Path) -> Result<File, Error> {
     use std::os::unix::fs::OpenOptionsExt;
 
     #[cfg(target_vendor = "apple")]
@@ -863,7 +867,7 @@ fn is_unix_loop_error(err: &io::Error) -> bool {
 }
 
 #[cfg(windows)]
-fn open_os_nofollow(path: &Path) -> Result<File, Error> {
+pub(crate) fn open_os_nofollow(path: &Path) -> Result<File, Error> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let file = OpenOptions::new()
@@ -877,19 +881,19 @@ fn open_os_nofollow(path: &Path) -> Result<File, Error> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_os_nofollow(_path: &Path) -> Result<File, Error> {
+pub(crate) fn open_os_nofollow(_path: &Path) -> Result<File, Error> {
     Err(Error::UnsupportedFilesystem)
 }
 
 #[cfg(windows)]
-fn is_link(meta: &Metadata) -> bool {
+pub(crate) fn is_link(meta: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[cfg(not(windows))]
-fn is_link(meta: &Metadata) -> bool {
+pub(crate) fn is_link(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 

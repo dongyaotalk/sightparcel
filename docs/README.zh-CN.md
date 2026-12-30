@@ -6,7 +6,7 @@
 
 **开发中 · 0.1.0-dev**
 
-目前仓库只有 Rust 工作区骨架、设计文档和自动化检查。还没有可运行的桌面应用或下载包。各平台的验证状态见[支持矩阵](platform-support.md)。
+目前仓库已包含无头 Rust 核心与目录库（`sightparcel-core`、`sightparcel-artifact`）、显式文件命令行工具（`sightparcel-cli`）、`CaptureArtifact 0.1` Schema 校验以及单显示器 macOS 原生宿主（`sightparcel-ffi` + AppKit）。尚未提供签名发布版或公开安装包。各平台的验证状态见[支持矩阵](platform-support.md)。
 
 ## 计划中的使用方式
 
@@ -28,7 +28,7 @@ bash scripts/check.sh
 pwsh -File scripts/check.ps1
 ```
 
-初始 Rust 包尚无功能测试。Python 测试覆盖合并规则与任务范围。单独的依赖审计命令见[检查说明](../scripts/README.md)。
+Rust 测试覆盖核心像素/会话契约、普通 PNG 输出、`CaptureArtifact 0.1` 目录与 `sightparcel-cli`。Python 测试覆盖合并规则、任务范围、合成样例与 JSON Schema 校验。单独的依赖审计及 `--bootstrap-schema` 说明见[检查说明](../scripts/README.md)。
 
 ## 项目入口
 

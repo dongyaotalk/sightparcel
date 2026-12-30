@@ -89,3 +89,7 @@ The schema verification hook in `scripts/requirements-schema.txt` pins one pure-
 - `fastjsonschema 2.22.3` (`fastjsonschema-2.22.3-py3-none-any.whl`, SHA-256 `f670b443830b75aca3f00b75949efa20f4b2a80302ec7a21505c28dd54cffd43`, `BSD-3-Clause`, zero runtime dependencies). Used only inside `.venv-schema` by `scripts/check_schema.py` and `scripts/tests/test_schema.py`.
 
 Local `cargo deny --locked --all-features check` (`cargo-deny 0.22.2`) passed with `advisories ok, bans ok, licenses ok, sources ok` using RustSec `3231c6234257742c4c9db43aa07cf9eaad7f9279` dated `2026-12-30T13:50:10+01:00`. No license exceptions or duplicate versions were added beyond the existing `miniz_oxide` pair from T02. Preserve the MIT copyright and permission texts from each new locked RustCrypto/libc archive when distributing default-feature builds.
+
+## T04 CLI package
+
+`sightparcel-cli` (`crates/capture-cli`) is an original MIT headless workspace member depending only on local `sightparcel-core` and `sightparcel-artifact` (plus already-locked `png = "=0.18.1"` as a dev-dependency for test fixtures). No third-party crates, license exceptions or notice changes were added. Re-verified with `cargo deny --locked --all-features check` (`cargo-deny 0.22.2`, RustSec `3231c6234257742c4c9db43aa07cf9eaad7f9279`, `2026-12-30T13:50:10+01:00`).

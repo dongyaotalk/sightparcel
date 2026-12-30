@@ -37,6 +37,17 @@ Run `bash scripts/check.sh --bootstrap-schema` (after reviewing wheel hashes in 
 
 Unix symlink tests run on macOS/Linux; Windows reparse-point enforcement uses `FILE_FLAG_OPEN_REPARSE_POINT` and is verified on `fs_windows` CI. Unsupported platforms return `Error::UnsupportedFilesystem`.
 
+## T04 CLI checks
+
+Run `cargo test --locked -p sightparcel-cli` and `bash scripts/check.sh` (plus `fs_windows / verify` on CI).
+
+| Evidence | Required observation |
+| --- | --- |
+| Explicit surface | `--help` exits `0`; empty invocation, unknown subcommands/flags and URI paths (`http://`, `https://`, `file://`) exit `2` with no capture or file mutation |
+| External import | 8-bit sRGB RGBA and untagged RGB PNGs import cleanly with metadata chunks stripped and zero-alpha RGB cleared; `iCCP`, `cICP` (HDR), non-sRGB `gAMA` and 16-bit PNGs exit `3` with no output left behind |
+| Export and no-clobber | `export-png` writes rendered or `--resource` PNG via hard-link commit, verifies readback and exits `1` without touching an existing destination |
+| Verified share | `share` to `.png` or `.capart` strips source regions, hidden annotations, negative desktop offsets and paths, re-reads and verifies output pixels and bytes, and refuses unflattened visible annotations with exit `3` |
+
 ## T02m evidence boundary
 
 Follow the [Intel run sheet](macos-first-capture.md). Verify local native Rust, C and Swift calls and both Mac CI job architectures independently. Run the permission-free harnesses only on matching hardware. Build-only slices, registration success, injected input and live Carbon events are distinct observations. Check that one external process reads the published bytes and executes a paste, and that an independent file read matches the expected selected region.
