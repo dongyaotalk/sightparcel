@@ -19,9 +19,20 @@ The formal Draft-07 schema is [capture-artifact-0.1.json](schema/capture-artifac
 - `format`: `"capture-artifact"`, `format_version`: `"0.1"`.
 - `artifact_id` and `revision_id`: distinct lowercase canonical UUIDv4 strings; `revision`: integer `>= 1`.
 - `kind`: `"editable"` or `"flattened_share"`.
-- `required_features`: unique lowercase feature slugs (`<= 32`). Baseline 0.1 supports none; unknown required features return `UnsupportedFeature` **only after** all structural, cryptographic, PNG, derivation and geometry checks succeed.
+- `required_features`: unique lowercase feature slugs (`<= 32`). Use `annotations-1` exactly when the annotation array is nonempty. Unknown required features return `UnsupportedFeature` **only after** all structural, cryptographic, PNG, derivation and geometry checks succeed.
 - `source`: required object in `editable` mode (`resource_id`, `bounds`, `color_space: "srgb_straight_rgba8"`, `conversion_confidence: "verified" | "assumed_srgb" | "converted"`); MUST be `null` in `flattened_share` mode.
 - `crop`: pixel rectangle (`x`, `y`, `width`, `height`) contained in `source.bounds` for `editable`, or `(0, 0, width, height)` matching the sole rendered resource for `flattened_share`.
-- `annotations`: ordered array (`order == 0..N-1`) with unique IDs, visibility flag, straight RGBA8 `color` (RGB cleared at zero alpha), `stroke_width_16` and `1/16`-pixel geometry (`rect`, `highlight`, `redact` or `arrow`) contained in `source.bounds`; MUST be empty in `flattened_share`.
+- `annotations`: ordered array (`order == 0..N-1`) with unique IDs, visibility flag, straight RGBA8 `color` (RGB cleared at zero alpha), `stroke_width_p16` and 1/16-pixel geometry inside `source.bounds`. A flattened share has an empty list.
 - `resources`: `1..=128` entries (`image/png`, `path == "resources/<sha256>.png"`, `1..=160 MiB` per item, `<= 512 MiB` total encoded bytes, `<= 32,768` per side, `<= 32 MiPixels`). Each PNG must carry only `IHDR` (8-bit non-interlaced RGBA), perceptual `sRGB`, `IDAT` (`<= 64 KiB` each) and `IEND`, with zero RGB at zero alpha.
 - `derivation`: `null` for `source` and `flattened_share` rendered resources; required `{ inputs, recipe, revision }` object for `derived` and `editable` rendered resources, with `revision == manifest.revision`, existing unique `inputs` and an acyclic derivation graph.
+
+## Editable layers
+
+The development wire form now requires explicit style fields and the feature declaration. Existing unannotated files remain readable. Earlier experimental annotations using `stroke_width_16` require conversion. Retain the original files.
+
+- The canvas origin is the signed source origin. Geometry is expressed in sixteenths relative to the same coordinate system. After subtracting the source origin in sixteenths, endpoints may range from zero through 16 times the width or height. Cropping leaves the marks fixed. Rectangle dimensions must be positive.
+- Each entry has `color`, `stroke_width_p16`, `cap` (round or butt), `join` (round or bevel) and `fill` (RGBA8 for a filled rectangle and null otherwise). Widths 1–15 are structurally valid but unsupported for painting or publishing. Widths 16–4096 are supported. Zero and larger values are invalid.
+- `rect` stores `x_16`, `y_16`, `width_16`, `height_16`. A `line` or `arrow` stores distinct `start_x_16`, `start_y_16`, `end_x_16`, `end_y_16`. A `pen` stores 2–8192 integer pairs in `points_p16` with no consecutive duplicates. Limit the list to 4096 annotations and 65536 points, counting four per rectangle and two per line or arrow. Reserved highlight and redact geometry remains unsupported.
+- Paint visible layers in list order, filling before stroking, then crop. The [pixel contract](../decisions/0008-editable-annotations.md) defines coverage, arrow size and work limits. The [independent example](consumer-guide.md) distinguishes stored source pixels from rendered output.
+
+A revision retains the original source bytes and history ID, increments the counter and assigns a fresh UUIDv4 revision ID. A branch starts at one with two new UUIDv4 values. Two descendants may share a counter. Compare their revision IDs and contents. Always write to a fresh directory. Shares drop the edit history, source reference, annotations and derived metadata. A share may legitimately have the same PNG digest as its input when the visible pixels and encoding match.

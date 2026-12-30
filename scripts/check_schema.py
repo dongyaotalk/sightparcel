@@ -18,7 +18,7 @@ MAX_RESOURCES = 128
 MAX_RESOURCE_BYTES = 160 * 1024 * 1024
 MAX_TOTAL_RESOURCE_BYTES = 512 * 1024 * 1024
 SUBPIXEL_SCALE = 16
-SUPPORTED_FEATURES = frozenset()
+SUPPORTED_FEATURES = frozenset({"annotations-1"})
 
 
 class InvalidManifestError(ValueError):
@@ -218,6 +218,7 @@ def validate_manifest_semantics(manifest):
         max_x = (src["bounds"]["x"] + src["bounds"]["width"]) * SUBPIXEL_SCALE
         max_y = (src["bounds"]["y"] + src["bounds"]["height"]) * SUBPIXEL_SCALE
         seen_ann = set()
+        points = 0
         for idx, ann in enumerate(manifest["annotations"]):
             if ann["id"] in seen_ann:
                 raise InvalidManifestError("duplicate annotation id")
@@ -228,13 +229,20 @@ def validate_manifest_semantics(manifest):
             if c[3] == 0 and (c[0] or c[1] or c[2]):
                 raise InvalidManifestError("transparent annotation color must clear RGB")
             g = ann["geometry"]
-            if g["kind"] == "arrow":
-                if (g["start_x_16"], g["start_y_16"]) == (g["end_x_16"], g["end_y_16"]):
-                    raise InvalidManifestError("arrow endpoints must be distinct")
-                for px, py in ((g["start_x_16"], g["start_y_16"]), (g["end_x_16"], g["end_y_16"])):
+            fill = ann["fill"]
+            if fill is not None and (g["kind"] != "rect" or (fill[3] == 0 and any(fill[:3]))):
+                raise InvalidManifestError("invalid fill")
+            if g["kind"] in ("line", "arrow", "pen"):
+                vertices = (g["points_p16"] if g["kind"] == "pen" else
+                            [[g["start_x_16"], g["start_y_16"]], [g["end_x_16"], g["end_y_16"]]])
+                points += len(vertices)
+                for n, (px, py) in enumerate(vertices):
+                    if n and vertices[n-1] == vertices[n]:
+                        raise InvalidManifestError("empty stroke segment")
                     if not (min_x <= px <= max_x and min_y <= py <= max_y):
-                        raise InvalidManifestError("arrow outside source bounds")
+                        raise InvalidManifestError("stroke outside source bounds")
             else:
+                points += 4
                 x0, y0 = g["x_16"], g["y_16"]
                 x1, y1 = x0 + g["width_16"], y0 + g["height_16"]
                 if x0 < min_x or y0 < min_y or x1 > max_x or y1 > max_y:
@@ -250,7 +258,15 @@ def validate_manifest_semantics(manifest):
         if manifest["crop"] != {"x": 0, "y": 0, "width": rendered["width"], "height": rendered["height"]}:
             raise InvalidManifestError("flattened_share crop must have zero origin and rendered size")
 
+    if kind == "editable" and points > 65536:
+        raise InvalidManifestError("too many vertices")
+    if ("annotations-1" in manifest["required_features"]) != bool(manifest["annotations"]):
+        raise InvalidManifestError("annotations-1 must match annotation list")
+
     # Feature support check runs ONLY after structure, limits, graph, geometry, and leakage checks.
+    for ann in manifest["annotations"]:
+        if ann["stroke_width_p16"] < 16 or ann["geometry"]["kind"] in ("highlight", "redact"):
+            raise UnsupportedFeatureError("unsupported stroke or geometry")
     for feature in manifest["required_features"]:
         if feature not in SUPPORTED_FEATURES:
             raise UnsupportedFeatureError(f"unsupported required feature: {feature}")
@@ -277,7 +293,7 @@ def sample_editable_manifest():
         "revision_id": "22222222-2222-4222-9222-222222222222",
         "revision": 1,
         "kind": "editable",
-        "required_features": [],
+        "required_features": ["annotations-1"],
         "source": {
             "resource_id": "src",
             "bounds": {"x": -10, "y": -4, "width": 64, "height": 32},
@@ -290,7 +306,10 @@ def sample_editable_manifest():
                 "id": "ann-0",
                 "order": 0,
                 "visible": True,
-                "stroke_width_16": 32,
+                "cap": "round",
+                "join": "round",
+                "fill": None,
+                "stroke_width_p16": 32,
                 "color": [255, 0, 0, 255],
                 "geometry": {
                     "kind": "rect",
@@ -304,7 +323,10 @@ def sample_editable_manifest():
                 "id": "ann-1",
                 "order": 1,
                 "visible": False,
-                "stroke_width_16": 16,
+                "cap": "round",
+                "join": "round",
+                "fill": None,
+                "stroke_width_p16": 16,
                 "color": [0, 0, 0, 0],
                 "geometry": {
                     "kind": "arrow",

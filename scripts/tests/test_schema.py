@@ -148,6 +148,33 @@ class SchemaTests(unittest.TestCase):
         leak_ann["annotations"] = cs.sample_editable_manifest()["annotations"]
         self.assertRaises(cs.InvalidManifestError, self.validate, leak_ann)
 
+    def test_annotation_feature_width_support_and_pen(self):
+        doc = cs.sample_editable_manifest()
+        item = doc["annotations"][0]
+        for width in (0, 4097):
+            item["stroke_width_p16"] = width
+            self.assertRaises(cs.InvalidManifestError, self.validate, doc)
+        for width in range(1, 16):
+            item["stroke_width_p16"] = width
+            self.assertRaises(cs.UnsupportedFeatureError, self.validate, doc)
+        for width in (16, 4096):
+            item["stroke_width_p16"] = width
+            self.validate(doc)
+        item["geometry"] = {"kind": "pen", "points_p16": [[-160, -64], [0, 0], [8, 8]]}
+        self.validate(doc)
+        item["fill"] = [0, 0, 0, 255]
+        self.assertRaises(cs.InvalidManifestError, self.validate, doc)
+        item["fill"] = None
+        for points in ([[1, 1]], [[-161, 0], [1, 0]], [[1, 1], [1, 1]], [[1, 2]]*8193):
+            item["geometry"]["points_p16"] = points
+            self.assertRaises(cs.InvalidManifestError, self.validate, doc)
+        item["geometry"] = dict(doc["annotations"][1]["geometry"], kind="line")
+        self.validate(doc)
+        doc["required_features"] = []
+        self.assertRaises(cs.InvalidManifestError, self.validate, doc)
+        self.validate(json.loads((Path(__file__).resolve().parents[2] /
+                                  "docs/protocol/examples/minimal.json").read_bytes()))
+
     def test_invalid_data_reported_before_unsupported_feature(self):
         valid_future = cs.sample_flattened_share_manifest()
         valid_future["required_features"] = ["future-layer-v2"]

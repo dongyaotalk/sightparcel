@@ -58,6 +58,7 @@
     },
     "annotations": {
       "type": "array",
+      "maxItems": 4096,
       "items": {
         "$ref": "#/definitions/annotation"
       }
@@ -171,13 +172,13 @@
         }
       }
     },
-    "arrow_geometry": {
+    "segment_geometry": {
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "start_x_16", "start_y_16", "end_x_16", "end_y_16"],
       "properties": {
         "kind": {
-          "const": "arrow"
+          "enum": ["arrow", "line"]
         },
         "start_x_16": {
           "type": "integer",
@@ -201,10 +202,29 @@
         }
       }
     },
+    "pen_geometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "points_p16"],
+      "properties": {
+        "kind": { "const": "pen" },
+        "points_p16": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 8192,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 }
+          }
+        }
+      }
+    },
     "annotation": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "order", "visible", "stroke_width_16", "color", "geometry"],
+      "required": ["id", "order", "visible", "stroke_width_p16", "color", "fill", "cap", "join", "geometry"],
       "properties": {
         "id": {
           "$ref": "#/definitions/identifier"
@@ -217,10 +237,14 @@
         "visible": {
           "type": "boolean"
         },
-        "stroke_width_16": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 4294967295
+        "stroke_width_p16": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "cap": { "enum": ["round", "butt"] },
+        "join": { "enum": ["round", "bevel"] },
+        "fill": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/definitions/annotation/properties/color" }
+          ]
         },
         "color": {
           "type": "array",
@@ -235,7 +259,8 @@
         "geometry": {
           "oneOf": [
             { "$ref": "#/definitions/box_geometry" },
-            { "$ref": "#/definitions/arrow_geometry" }
+            { "$ref": "#/definitions/segment_geometry" },
+            { "$ref": "#/definitions/pen_geometry" }
           ]
         }
       }

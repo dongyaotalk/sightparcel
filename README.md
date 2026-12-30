@@ -2,7 +2,7 @@
 
 **Capture what you see. Keep it reusable.** · [简体中文](docs/README.zh-CN.md)
 
-SightParcel is a lightweight, local-first desktop capture tool in development. The first goal is to select a region on one display and paste the exact pixels into another application. Saving a PNG should be just as direct. An editable copy, annotations and floating pins come later.
+SightParcel is a lightweight, local-first desktop capture tool in development. The first goal is to select a region on one display and paste the exact pixels into another application. Saving a PNG should be just as direct. The Rust editor can edit annotations in memory. File commands can render them from an editable copy. Drawing controls and floating pins are planned.
 
 **Development · 0.1.0-dev**
 
@@ -14,7 +14,11 @@ This repository implements the headless Rust libraries (`sightparcel-core`, `sig
 2. Copy the selection or save a new PNG. Everyday capture works locally, without an account.
 3. Choose an editable copy only when you want to preserve the selection and edit history. Review flattened pixels before sharing.
 
-Windows and macOS will own permissions, windows and the clipboard. The [Rust core](crates/capture-core/src/lib.rs) will handle bounded pixel operations and edit state. The design separates these from the optional [CaptureArtifact format](docs/architecture.md#captureartifact-01).
+Native hosts own permissions, windows and the clipboard. The [Rust core](crates/capture-core/src/lib.rs) handles pixel operations and bounded edit history. The design separates these from the optional [CaptureArtifact format](docs/architecture.md#captureartifact-01).
+
+## Render a local file
+
+Use `cargo run --locked -p sightparcel-cli -- export-image input.capart visible.png` to paint rectangles, lines, arrows and pen strokes into a fresh cropped PNG. Use `share input.capart visible.capart` to publish a verified flattened copy. An editable directory can retain hidden layers and uncropped pixels. See the [reader example](docs/protocol/consumer-guide.md).
 
 ## Check a checkout
 

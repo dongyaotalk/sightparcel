@@ -11,6 +11,8 @@ pub enum Error {
     BudgetExceeded,
     AllocationFailed,
     InvalidPhase,
+    InvalidAnnotation,
+    UnsupportedAnnotation,
     Stale,
     Cancelled,
 }
