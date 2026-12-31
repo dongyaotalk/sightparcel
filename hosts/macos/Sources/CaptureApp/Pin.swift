@@ -102,7 +102,7 @@ final class PinPanel: NSPanel {
     private weak var manager: PinManager?
     private(set) var snapshot: PinSnapshot
     private(set) var sharedImage: SharedPinImage?
-    let backingScale: CGFloat
+    private(set) var backingScale: CGFloat
     private var zoomRemainder: CGFloat = 0
     private var opacityRemainder: CGFloat = 0
     private var resizingCorner: (Int, Int, CGPoint, CGFloat)?
@@ -133,7 +133,18 @@ final class PinPanel: NSPanel {
         viewContent.snapshot = snapshot
         contentView = viewContent
         alphaValue = CGFloat(snapshot.opacity) / 255.0
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(backingPropertiesChanged),
+            name: NSWindow.didChangeBackingPropertiesNotification, object: self
+        )
         orderFront(nil)
+    }
+
+    @objc private func backingPropertiesChanged() {
+        let nextScale = max(1, screen?.backingScaleFactor ?? backingScaleFactor)
+        guard nextScale != backingScale else { return }
+        backingScale = nextScale
+        setFrame(Self.frameFor(snapshot, scale: backingScale), display: snapshot.visible)
     }
 
     static func frameFor(_ snap: PinSnapshot, scale: CGFloat) -> CGRect {
@@ -168,6 +179,9 @@ final class PinPanel: NSPanel {
     }
 
     func detach() {
+        NotificationCenter.default.removeObserver(
+            self, name: NSWindow.didChangeBackingPropertiesNotification, object: self
+        )
         autoreleasepool {
             orderOut(nil)
             viewContent.reset()

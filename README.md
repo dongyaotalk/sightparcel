@@ -8,7 +8,7 @@ SightParcel is a lightweight, local-first desktop capture tool in development. T
 
 This repository implements the headless Rust libraries (`sightparcel-core`, `sightparcel-artifact`), the explicit file CLI (`sightparcel-cli`), the `CaptureArtifact 0.1` schema checks and the single-display macOS host (`sightparcel-ffi` + AppKit). There is no packaged installer, signed release or public download yet. See the [platform matrix](docs/platform-support.md) for what has been verified.
 
-The [display core](docs/decisions/0010-mixed-display-contract.md) can combine synthetic frames at different scales and sample verified sRGB pixels. The file tools understand composite sources. Native cross-display selection and interactive color picking are still pending.
+The [display core](docs/decisions/0010-mixed-display-contract.md) combines synthetic frames at different scales and samples verified sRGB pixels, and the file tools understand composite sources. On macOS, [Decision 0010b](docs/decisions/0010b-macos-display.md) connects ABI 1.3 display mapping and explicit canonical **C** / **⇧C** (`#RRGGBB` / `rgb(r, g, b)`) text clipboard copying on verified or converted SDR frames while refusing exact color claims on untagged `assumed_srgb` captures and narrowing live capture to the active unrotated display until physical multi-monitor timing is verified. Windows interactive color picking and multi-display capture remain planned.
 
 ## The intended workflow
 

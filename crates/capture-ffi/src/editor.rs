@@ -63,13 +63,30 @@ pub(crate) struct Document {
     pub(crate) confidence: ConversionConfidence,
 }
 
-fn fresh() -> Call<UuidV4> {
+pub(crate) fn fresh() -> Call<UuidV4> {
     // The internal ABI targets macOS. Never use file names or source IDs as seeds.
     let mut bytes = [0; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .map_err(|_| IO)?;
     Ok(UuidV4::from_random_bytes(bytes))
+}
+
+pub(crate) fn confidence_for(
+    color: Option<sightparcel_core::display::Color>,
+    assumed_srgb: u32,
+) -> Call<ConversionConfidence> {
+    use sightparcel_core::display::Color;
+    match (color, assumed_srgb) {
+        (Some(Color::VerifiedSrgb), 0) => Ok(ConversionConfidence::Verified),
+        (Some(Color::ConvertedToSrgb), 0) => Ok(ConversionConfidence::Converted),
+        (Some(Color::AssumedSrgb), 1) => Ok(ConversionConfidence::AssumedSrgb),
+        (Some(Color::Unknown), _) => Err(COLOR),
+        (Some(_), _) => Err(INVALID),
+        (None, 0) => Ok(ConversionConfidence::Converted),
+        (None, 1) => Ok(ConversionConfidence::AssumedSrgb),
+        (None, _) => Err(INVALID),
+    }
 }
 
 fn kind(a: &Annotation) -> u32 {
@@ -270,15 +287,11 @@ pub unsafe extern "C" fn capture_editor_start(
         // SAFETY: caller holds both handles until return.
         let (s, t) = unsafe { (input(s)?, input(t)?) };
         s.editing(t, generation, |a, doc| {
-            if doc.is_some() || a.png.is_some() {
+            if doc.is_some() || a.png.is_some() || !a.staged_frames.is_empty() {
                 return Err(BUSY);
             }
-            let confidence = match assumed_srgb {
-                0 => ConversionConfidence::Converted,
-                1 => ConversionConfidence::AssumedSrgb,
-                _ => return Err(INVALID),
-            };
-            let source = a.pixels.take().ok_or(STALE)?;
+            let confidence = confidence_for(a.color, assumed_srgb)?;
+            let source = a.take_pixels().ok_or(STALE)?;
             let crop = source.bounds();
             let editor = Editor::open(source, vec![]).map_err(core_error)?;
             t.pending()?;
@@ -307,7 +320,7 @@ pub unsafe extern "C" fn capture_editor_load(
         // SAFETY: handles and path are borrowed only for this call.
         let (s, t, path) = unsafe { (input(s)?, input(t)?, selected_path(path, len, "capart")?) };
         s.editing(t, generation, |a, doc| {
-            if doc.is_some() || a.pixels.is_some() {
+            if doc.is_some() || a.has_selection() || !a.staged_frames.is_empty() {
                 return Err(BUSY);
             }
             let cancel = t.op.cancellation();
@@ -357,7 +370,7 @@ pub unsafe extern "C" fn capture_editor_apply(
         // SAFETY: caller guarantees aligned, complete inputs.
         let (s, t, d) = unsafe { (input(s)?, input(t)?, input(desc)?) };
         if d.abi_major != 1
-            || !(1..=2).contains(&d.abi_minor)
+            || !(1..=3).contains(&d.abi_minor)
             || d.struct_size as usize != size_of::<CaptureEdit>()
         {
             return Err(VERSION);
@@ -381,7 +394,7 @@ pub unsafe extern "C" fn capture_editor_apply(
             unsafe { std::slice::from_raw_parts(points, d.count as usize) }
         };
         s.editing(t, d.generation, |a, doc| {
-            if a.pixels.is_some() {
+            if a.has_selection() || !a.staged_frames.is_empty() {
                 return Err(STALE);
             }
             doc.as_mut().ok_or(STALE)?.apply(t, d, pts)
@@ -406,7 +419,7 @@ pub unsafe extern "C" fn capture_editor_render(
         // SAFETY: full, independent output slot and live owner handles.
         let (out, s, t) = unsafe { (initialize(out)?, input(s)?, input(t)?) };
         s.editing(t, generation, |a, doc| {
-            if a.pixels.is_some() {
+            if a.has_selection() || !a.staged_frames.is_empty() {
                 return Err(STALE);
             }
             let doc = doc.as_ref().ok_or(STALE)?;

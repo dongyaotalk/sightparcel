@@ -116,3 +116,7 @@ For editor behavior, the upstream snapshot above at `7f509142` provided examples
 T08b adds no Cargo crates, Swift packages, system SDK redistributions, binary dependencies or license exceptions. The locked workspace dependency graph and notice obligations remain identical to T07b (`cargo deny --locked --all-features check` verified).
 
 Under the standing read-only rule above, `src/platform/macos/macos_io.m`, `src/platform/macos/macos_pin_test.m` and `src/capture/pin.zig` in `MrTangLuyao/sniplite` (`7f509142`) plus `src/cpp/capture/pin.hpp` and `src/cpp/capture/pin.cpp` in `hpcex/sniplite_mod` (`64bf47cf`) were inspected solely for observable floating-pin interaction behavior (wheel zoom, opacity stepping, double-click options and explicit clipboard pinning). All C ABI 1.2 bindings (`crates/capture-ffi`), AppKit `PinPanel`/`PinManager` implementation, and C/Swift/device harnesses are original SightParcel MIT work with zero source or asset reuse.
+
+## T09b macOS display mapping and color clipboard
+
+T09b adds no Cargo crates, Swift packages, system SDK redistributions, binary dependencies or license exceptions. The locked workspace dependency graph and notice obligations remain identical to T07b/T08b (`cargo deny --locked --all-features check` verified). All C ABI 1.3 display/timing/color bindings (`crates/capture-ffi`), AppKit topology normalization, isolated text clipboard publication (`Clipboard.publishText`), and C/Swift/device harnesses are original SightParcel MIT work with zero reference code or asset reuse.

@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkey: Hotkey?
     private var monitor: Any?
     private var ticket: Ticket?
+    private var topology: DisplayTopology?
     private var display: Display?
     private var frame: Frozen?
     private var overlay: Overlay?
@@ -122,6 +123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         probe?.openPinEditor = { [weak self] pinId in
             self?.reeditPin(pinId, closePin: false)
         }
+        probe?.worker = worker
+        probe?.nextTicket = { [weak self] in self?.nextGeneration() }
+        probe?.bumpEpoch = { [weak self] in self?.topologyChanged() }
         probe?.start(menu: menu, cancel: { [weak self] in self?.cancel() })
         #endif
     }
@@ -199,7 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard busy, !quitting, generation == id else { return }
         guard granted else { finish(ScreenError.permission); return }
         do {
-            let source = try Display.current()
+            let currentTopology = try DisplayTopology.current()
+            let source = try currentTopology.activeSingleDisplay(at: NSEvent.mouseLocation)
+            topology = currentTopology
             display = source
             let currentEpoch = epoch
             starting = true
@@ -234,7 +240,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               epoch == token.epoch, !quitting else { throw CaptureFailure(5) }
         try token.check()
         guard Permissions.allowed else { throw ScreenError.permission }
-        guard try Display.current() == display else { throw ScreenError.display }
+        let currentTopology = try DisplayTopology.current()
+        guard currentTopology == topology,
+              let display,
+              currentTopology.displays.contains(display.spec) else { throw ScreenError.display }
     }
 
     private func show(_ result: Result<Frozen,Error>, _ source: Display, _ token: Ticket) {
@@ -274,8 +283,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Empty the one-shot handoff before scheduling the UI callback. The
         // queue can still hold the completed job when the UI observes it.
         let assumed = frozen.assumedSRGB
+        let color = frozen.color
+        let startUs = frozen.startUs
+        let endUs = frozen.endUs
+        let updateKind = frozen.updateKind
+        let stampKind = frozen.stampKind
+        let stampUs = frozen.stampUs
         var handoff: Frozen? = frozen
-        worker.enqueue({ bridge in
+        worker.enqueue({ bridge -> String? in
             let bytes = try autoreleasepool {
                 guard let source = handoff else { throw ScreenError.frame }
                 defer { handoff = nil }
@@ -283,14 +298,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             #if DEVICE_TRIALS
             if DeviceProbe.active {
-                try Grid.verify(bytes, height: (destination == .edit || destination == .pin) ? 1080 : Grid.height)
+                if destination == .copyHex || destination == .copyRgb
+                    || (Int(rect.width) == 1 && Int(rect.height) == 1) {
+                    guard bytes.count == 4 else { throw ScreenError.frame }
+                } else {
+                    try Grid.verify(bytes, height: (destination == .edit || destination == .pin) ? 1080 : Grid.height)
+                }
             }
             #endif
-            try bridge.ingest(token, rgba: bytes, width: Int(rect.width), height: Int(rect.height))
+            let w = Int(rect.width)
+            let h = Int(rect.height)
+            try bridge.stageDisplayFrame(
+                token, index: 0, rgba: bytes, width: w, height: h, color: color,
+                startUs: startUs, endUs: endUs, update: updateKind,
+                stampKind: stampKind, stampUs: stampUs
+            )
+            let local = try LogicalRect(x: 0, y: 0, width: w, height: h)
+            let desc = CaptureDisplay(
+                logical_x: 0, logical_y: 0, logical_w: UInt32(w), logical_h: UInt32(h),
+                scale_num: 1, scale_den: 1, rotation: UInt32(SP_ROTATE_0), reserved: 0
+            )
+            _ = try bridge.composeDisplays(
+                token, displays: [desc], selection: local,
+                filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+            )
+            if destination == .copyHex || destination == .copyRgb {
+                let fmt: ColorSampleFormat = destination == .copyHex ? .hex : .rgb
+                return try bridge.sampleColor(token, x: 0, y: 0, format: fmt, armClipboard: true)
+            }
+            return nil
         }) { result in
             guard self.ticket === token else { return }
             do {
-                try result.get()
+                let sampledText = try result.get()
                 try self.validate(token)
                 #if DEVICE_TRIALS
                 if let probe = self.probe {
@@ -308,13 +348,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 #endif
+                if let sampledText {
+                    try Clipboard.publishText(sampledText, ticket: token)
+                    self.finish(nil, message: "Copied \(sampledText)")
+                    return
+                }
                 if destination == .edit {
                     self.ticket = nil
+                    self.topology = nil
                     self.display = nil
                     self.presentEditor().start(token, assumed: assumed)
                 } else if destination == .pin {
                     let currentDisplay = self.display
                     self.ticket = nil
+                    self.topology = nil
                     self.display = nil
                     self.busy = false
                     let scale = currentDisplay.map { CGFloat($0.size.width) / max(1, $0.frame.width) }
@@ -374,8 +421,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.probe?.editorClosed(error)
             #endif
         })
-        window.onPinned = { [weak self] snap, image, replaced in
-            let scale = NSScreen.main?.backingScaleFactor ?? 2
+        window.onPinned = { [weak self, weak window] snap, image, replaced in
+            let scale = window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
             self?.pinManager.installFromEditor(snapshot: snap, image: image,
                                                backingScale: scale, replaced: replaced)
         }
@@ -461,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         ticket = nil
         frame = nil
+        topology = nil
         display = nil
         overlay?.detach()
         overlay = nil

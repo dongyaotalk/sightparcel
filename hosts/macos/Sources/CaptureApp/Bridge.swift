@@ -16,6 +16,9 @@ struct CaptureFailure: LocalizedError {
         case SP_IO: return "Check access and choose a local folder that supports new files."
         case SP_BUSY: return "Finish the current capture first."
         case SP_PANIC: return "The capture worker stopped. Quit and reopen SightParcel."
+        case SP_COLOR: return "Exact HEX/RGB sampling requires an opaque, verified sRGB or converted SDR pixel."
+        case SP_RESAMPLE: return "Mixed-scale displays require explicit nearest-neighbor resampling."
+        case SP_TIMING: return "Cross-display timestamps could not prove a synchronized snapshot. Select within one display."
         default: return "The capture could not be processed (code \(code))."
         }
     }

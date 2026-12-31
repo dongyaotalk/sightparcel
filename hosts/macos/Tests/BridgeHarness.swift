@@ -144,11 +144,15 @@ final class DeviceProbe: NSObject {
 
     private var editorProbe: EditorProbe?
     private var pinProbe: PinProbe?
+    private var displayProbe: DisplayProbe?
     private var editorStage = 0
     private var publishedChange: Int?
     var openEditor: ((URL) -> Void)?
     var pinManager: PinManager?
     var openPinEditor: ((UInt64) -> Void)?
+    var worker: CaptureWorker?
+    var nextTicket: (() -> (UInt64, UInt64)?)?
+    var bumpEpoch: (() -> Void)?
 
     func editing(_ editor: EditorWindow) {
         if let pinProbe {
@@ -257,6 +261,39 @@ final class DeviceProbe: NSObject {
             probe.startFixture()
             return
         }
+        if mode == "display-fixture" {
+            guard let worker, let nextTicket, let bumpEpoch else {
+                record("display_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            let probe = DisplayProbe(
+                directory: directory, worker: worker, nextTicket: nextTicket, bumpEpoch: bumpEpoch,
+                sampleMemory: { [weak self] in self?.sample() },
+                sendReceiver: { [weak self] cmd in
+                    self?.inbox.fileHandleForWriting.write(Data(cmd.utf8))
+                },
+                finish: { [weak self] ok in
+                    record("display_fixture \(ok)")
+                    self?.quit()
+                })
+            displayProbe = probe
+            do {
+                let harness = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+                    .appendingPathComponent("BridgeHarness")
+                receiver.executableURL = harness
+                receiver.arguments = ["--receive-grid"]
+                receiver.standardInput = inbox
+                receiver.standardOutput = reply
+                try receiver.run()
+                reply.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                    let data = handle.availableData
+                    if data.isEmpty { handle.readabilityHandler = nil; return }
+                    let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    DispatchQueue.main.async { self?.answer(message) }
+                }
+            } catch { record("display_receiver_failed"); quit() }
+            return
+        }
         if mode == "preflight" { quit(); return }
         if mode == "denial" {
             // Exercise the same permission guard without a prompt or any
@@ -292,6 +329,7 @@ final class DeviceProbe: NSObject {
         }
         switch mode {
         case "editor", "pin", "hotkey", "smoke", "memory", "quit-frame": sequence = [mode]
+        case "display": sequence = ["display-refuse-color", "display-1px", "display-grid"]
         case "cold-static": sequence = ["static"]
         case "cold-dynamic": sequence = ["dynamic"]
         case "files": sequence = (0..<30).flatMap { _ in ["static-save","dynamic-save"] }
@@ -404,7 +442,8 @@ final class DeviceProbe: NSObject {
     func received(_ frame: Frozen) {
         frozen = frame
         fullImage = frame.image
-        record("frame \(micros()) stride \(frame.image.bytesPerRow) budget \(capture_budget_used())")
+        let span = frame.endUs >= frame.startUs ? frame.endUs - frame.startUs : 0
+        record("frame \(micros()) stride \(frame.image.bytesPerRow) start_us \(frame.startUs) end_us \(frame.endUs) span_us \(span) stamp \(frame.stampKind.rawValue) budget \(capture_budget_used())")
     }
 
     func presented(_ panel: Overlay) {
@@ -433,7 +472,13 @@ final class DeviceProbe: NSObject {
         record("interactive \(micros())")
         if current == "escape-select" { escape(); return }
         let top = CGPoint(x: stimulus.rect.minX, y: stimulus.rect.maxY)
-        let end = CGPoint(x: stimulus.rect.maxX, y: top.y - CGFloat((mode == "editor" || mode == "pin") ? 1080 : Grid.height)/stimulus.scale)
+        let end: CGPoint
+        if current == "display-refuse-color" || current == "display-1px" {
+            let step = 1 / stimulus.scale
+            end = CGPoint(x: top.x + step, y: top.y - step)
+        } else {
+            end = CGPoint(x: stimulus.rect.maxX, y: top.y - CGFloat((mode == "editor" || mode == "pin") ? 1080 : Grid.height)/stimulus.scale)
+        }
         for (type,point) in [(NSEvent.EventType.leftMouseDown,top),(.leftMouseDragged,end),(.leftMouseUp,end)] {
             let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
@@ -445,11 +490,22 @@ final class DeviceProbe: NSObject {
             }
         }
         let save = saveURL != nil
-        let keyCode: UInt16 = mode == "editor" ? 14 : (mode == "pin" ? 35 : (save ? 1 : 36))
+        let keyCode: UInt16
+        let chars: String
+        if current == "display-refuse-color" {
+            keyCode = 8; chars = "c"
+        } else if mode == "editor" {
+            keyCode = 14; chars = "e"
+        } else if mode == "pin" {
+            keyCode = 35; chars = "p"
+        } else if save {
+            keyCode = 1; chars = "s"
+        } else {
+            keyCode = 36; chars = "\r"
+        }
         let key = NSEvent.keyEvent(with: .keyDown, location: end, modifierFlags: save ? [.command] : [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
-            context: nil, characters: save ? "s" : (mode == "pin" ? "p" : "\r"),
-            charactersIgnoringModifiers: save ? "s" : (mode == "pin" ? "p" : "\r"),
+            context: nil, characters: chars, charactersIgnoringModifiers: chars,
             isARepeat: false, keyCode: keyCode)!
         if save { _ = view.performKeyEquivalent(with: key) } else { view.keyDown(with: key) }
     }
@@ -477,7 +533,10 @@ final class DeviceProbe: NSObject {
         if let error {
             let code = (error as? CaptureFailure)?.code ?? -1
             record("error \(code) \(error.localizedDescription) unchanged \(board.changeCount == change)")
-            if current == "exists" && code == SP_EXISTS && board.changeCount == change,
+            if current == "display-refuse-color" && code == SP_COLOR && board.changeCount == change {
+                sample()
+                advance()
+            } else if current == "exists" && code == SP_EXISTS && board.changeCount == change,
                let url = saveURL, (try? Data(contentsOf: url)) == Data("sentinel".utf8) { advance() }
             else if current == "write-error" && code == SP_IO && board.changeCount == change { advance() }
             else { quit() }
@@ -495,11 +554,22 @@ final class DeviceProbe: NSObject {
             return
         }
         record("commit \(time) late_cancel \(token?.cancel() == true)")
-        let command = saveURL.map { "file \($0.path)" } ?? "copy \(board.changeCount)"
+        let command: String
+        if current == "display-1px" {
+            command = "pixel1 \(board.changeCount)"
+        } else {
+            command = saveURL.map { "file \($0.path)" } ?? "copy \(board.changeCount)"
+        }
         inbox.fileHandleForWriting.write(Data((command + "\n").utf8))
     }
 
     private func answer(_ message: String) {
+        if mode == "display-fixture" {
+            if message == "receiver ready" { displayProbe?.onReceiverReady(); return }
+            record(message)
+            displayProbe?.onReceiverMessage(message)
+            return
+        }
         if message == "receiver ready" { next(); return }
         record(message)
         if mode == "editor" {
@@ -511,6 +581,20 @@ final class DeviceProbe: NSObject {
             if message == "edited_paste_ok" { pinProbe?.onPasteVerified() }
             else { record("pin_paste_failed"); quit() }
             return
+        }
+        if mode == "display" {
+            if current == "display-1px" {
+                if message == "pixel1_paste_ok" { sample(); advance() } else { quit() }
+                return
+            }
+            if current == "display-grid" {
+                if message.hasPrefix("read "), message.contains(" marker 0"), message.contains(" paste ") {
+                    sample()
+                    record("display_live true")
+                }
+                quit()
+                return
+            }
         }
         guard message.hasPrefix("read "), saveURL != nil || message.contains(" paste "),
               current.hasPrefix("dynamic") || message.contains(" marker 0") else { quit(); return }
@@ -543,6 +627,9 @@ private func receive() {
     let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 480, height: 80))
     view.isEditable = true
     view.allowsCutCopyPaste = true
+    let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 240, height: 40))
+    textView.isEditable = true
+    textView.isRichText = false
     let board = NSPasteboard.general
     record("receiver ready")
     while let command = readLine() {
@@ -550,6 +637,36 @@ private func receive() {
             do {
                 let fields = command.split(separator: " ", maxSplits: 1)
                 guard fields.count == 2 else { throw ScreenError.frame }
+                if fields[0] == "text" {
+                    let input = fields[1].split(separator: " ", maxSplits: 1)
+                    guard input.count == 2, let count = Int(input[0]), count == board.changeCount,
+                          board.data(forType: .png) == nil,
+                          let str = board.string(forType: .string), str == String(input[1]),
+                          count == board.changeCount else { throw ScreenError.frame }
+                    textView.string = ""
+                    textView.selectedRange = NSRange(location: 0, length: 0)
+                    guard app.sendAction(#selector(NSText.paste(_:)), to: textView, from: nil),
+                          textView.string == String(input[1]), board.changeCount == count
+                        else { throw ScreenError.frame }
+                    record("text_paste_ok")
+                    return
+                }
+                if fields[0] == "pixel1" {
+                    guard let count = Int(fields[1]), count == board.changeCount,
+                          board.string(forType: .string) == nil,
+                          let data = board.data(forType: .png), count == board.changeCount,
+                          let src = CGImageSourceCreateWithData(data as CFData, nil),
+                          let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                          decoded.width == 1, decoded.height == 1 else { throw ScreenError.frame }
+                    view.image = nil
+                    guard app.sendAction(#selector(NSText.paste(_:)), to: view, from: nil),
+                          let pasted = view.image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                          pasted.width == 1, pasted.height == 1, board.changeCount == count
+                        else { throw ScreenError.frame }
+                    view.image = nil
+                    record("pixel1_paste_ok")
+                    return
+                }
                 if fields[0] == "edited" {
                     let input = fields[1].split(separator: " ", maxSplits: 1)
                     guard input.count == 2, let count = Int(input[0]), count == board.changeCount,
@@ -569,7 +686,8 @@ private func receive() {
                     return
                 }
                 guard let count = Int(fields[1]), fields[0] == "copy",
-                      count == board.changeCount, let data = board.data(forType: .png),
+                      count == board.changeCount, board.string(forType: .string) == nil,
+                      let data = board.data(forType: .png),
                       count == board.changeCount else { throw ScreenError.frame }
                 let marker = try Grid.decode(data)
                 let read = micros()
@@ -593,13 +711,14 @@ private func receive() {
 enum BridgeHarness {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--receive-grid" { receive(); return }
-        precondition(capture_api_version() == 65538)
+        precondition(capture_api_version() == 65539)
         precondition(MemoryLayout<CaptureInput>.size == 48 && MemoryLayout<CaptureInput>.alignment == 8)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
         try coordinateTests()
         try editorTests()
         try pinTests()
+        try displayTests()
         try drainInFlight()
         for _ in 0..<2 { try runWorker() }
         precondition(capture_budget_used() == 0)

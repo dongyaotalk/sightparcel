@@ -125,21 +125,17 @@ pub unsafe extern "C" fn capture_pin_from_ingest(
         // SAFETY: caller provides live handles and an exclusive output slot.
         let (out, s, t) = unsafe { (initialize(out)?, input(session)?, input(token)?) };
         check_info_size(info_size)?;
-        let confidence = match assumed_srgb {
-            0 => ConversionConfidence::Converted,
-            1 => ConversionConfidence::AssumedSrgb,
-            _ => return Err(INVALID),
-        };
         s.owner_state(|st| {
             let a = st.active.as_mut().ok_or(STALE)?;
             if generation != st.generation || !std::ptr::eq(t, Arc::as_ptr(&a.token)) {
                 return Err(STALE);
             }
             t.pending()?;
-            if a.png.is_some() {
+            if a.png.is_some() || !a.staged_frames.is_empty() {
                 return Err(BUSY);
             }
-            let pixels = a.pixels.take().ok_or(STALE)?;
+            let confidence = editor::confidence_for(a.color, assumed_srgb)?;
+            let pixels = a.take_pixels().ok_or(STALE)?;
             let bounds = pixels.bounds();
             let prepared = st
                 .pins
@@ -374,7 +370,9 @@ pub unsafe extern "C" fn capture_pin_view(
         // SAFETY: caller keeps session, op and out live and disjoint.
         let (out, s, d) = unsafe { (initialize(out)?, input(session)?, input(op)?) };
         check_info_size(info_size)?;
-        if (d.abi_major, d.abi_minor, d.struct_size) != (1, 2, size_of::<CapturePinViewOp>() as u32)
+        if d.abi_major != 1
+            || !(2..=3).contains(&d.abi_minor)
+            || d.struct_size != size_of::<CapturePinViewOp>() as u32
         {
             return Err(VERSION);
         }
@@ -469,7 +467,7 @@ pub unsafe extern "C" fn capture_pin_reedit(
                 return Err(STALE);
             }
             t.pending()?;
-            if st.document.is_some() || a.pixels.is_some() {
+            if st.document.is_some() || a.has_selection() || !a.staged_frames.is_empty() {
                 return Err(BUSY);
             }
             let id = find_pin_id(&st.pins, pin_id)?;
