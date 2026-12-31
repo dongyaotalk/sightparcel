@@ -5,6 +5,7 @@
     <key>CFBundleIdentifier</key><string>io.github.dongyaotalk.sightparcel</string>
     <key>CFBundleName</key><string>SightParcel</string>
     <key>CFBundleExecutable</key><string>SightParcel</string>
+    <key>CFBundleIconFile</key><string>SightParcel.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
