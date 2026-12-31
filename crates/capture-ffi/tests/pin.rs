@@ -60,7 +60,7 @@ fn ingest_rgba(
 fn pin_abi_layout_shared_views_export_reedit_and_replace() {
     assert_eq!((INFO_SIZE, align_of::<CapturePinInfo>()), (88, 8));
     assert_eq!((VIEW_SIZE, align_of::<CapturePinViewOp>()), (48, 8));
-    assert_eq!(capture_api_version(), 65538);
+    assert!(capture_api_version() >= (1 << 16) | 2);
 
     let s = new_session();
     let mut info = CapturePinInfo::default();

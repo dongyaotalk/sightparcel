@@ -28,6 +28,67 @@ _Static_assert(offsetof(CapturePinInfo, origin_x) == 24 && offsetof(CapturePinIn
 _Static_assert(offsetof(CapturePinInfo, zoom_bp) == 72 && offsetof(CapturePinInfo, assumed_srgb) == 84, "pin info tail");
 _Static_assert(sizeof(CapturePinViewOp) == 48 && _Alignof(CapturePinViewOp) == 8, "pin view op");
 _Static_assert(offsetof(CapturePinViewOp, i0) == 24 && offsetof(CapturePinViewOp, pin_id) == 40, "pin view op fields");
+_Static_assert(sizeof(CaptureDisplay) == 40 && _Alignof(CaptureDisplay) == 8, "display");
+_Static_assert(offsetof(CaptureDisplay, logical_w) == 16 && offsetof(CaptureDisplay, rotation) == 32, "display fields");
+_Static_assert(sizeof(CaptureFrameMeta) == 88 && _Alignof(CaptureFrameMeta) == 8, "frame meta");
+_Static_assert(offsetof(CaptureFrameMeta, generation) == 40 && offsetof(CaptureFrameMeta, stamp_us) == 80, "frame meta fields");
+_Static_assert(sizeof(CaptureComposeOp) == 64 && _Alignof(CaptureComposeOp) == 8, "compose op");
+_Static_assert(offsetof(CaptureComposeOp, select_x) == 24 && offsetof(CaptureComposeOp, tolerance_us) == 56, "compose op fields");
+_Static_assert(sizeof(CaptureComposeInfo) == 40 && _Alignof(CaptureComposeInfo) == 8, "compose info");
+_Static_assert(offsetof(CaptureComposeInfo, width) == 16 && offsetof(CaptureComposeInfo, evidence) == 36, "compose info fields");
+
+static void displays(CaptureSession *s) {
+    CaptureToken *t = NULL;
+    assert(capture_cancel_token_new(s, 8, 5, &t) == SP_OK);
+    CaptureDisplay ds[2] = {
+        {-2, 0, 2, 1, 1, 1, SP_ROTATE_0, 0},
+        {0, 0, 1, 1, 2, 1, SP_ROTATE_0, 0}
+    };
+    uint8_t left[2 * 4] = {18, 171, 239, 255, 0, 255, 127, 255};
+    uint8_t right[4 * 4] = {
+        203, 85, 71, 255, 10, 20, 30, 255,
+        40, 50, 60, 255, 70, 80, 90, 255
+    };
+    CaptureFrameMeta m0 = {1, 3, sizeof m0, 0, 2, 1, SP_COLOR_VERIFIED_SRGB, SP_UPDATE_STATIC, SP_STAMP_NONE, 0, 8, 8, sizeof left, 10, 20, 0};
+    CaptureFrameMeta m1 = {1, 3, sizeof m1, 1, 2, 2, SP_COLOR_CONVERTED_SRGB, SP_UPDATE_STATIC, SP_STAMP_NONE, 0, 8, 8, sizeof right, 12, 24, 0};
+    assert(capture_display_stage_frame(s, t, &m0, left) == SP_OK);
+    assert(capture_display_stage_frame(s, t, &m1, right) == SP_OK);
+    CaptureComposeOp op = {1, 3, sizeof op, 2, SP_RESAMPLE_NONE, SP_TIMING_STATIC_ONLY, -2, 0, 3, 1, 8, 0};
+    CaptureComposeInfo info = {0};
+    assert(capture_display_compose(s, t, &op, ds, sizeof info, &info) == SP_RESAMPLE);
+    assert(capture_budget_used() == 0);
+    assert(capture_session_end(s, t, 8) == SP_OK);
+    assert(capture_cancel_token_release(t) == SP_OK);
+
+    assert(capture_cancel_token_new(s, 9, 5, &t) == SP_OK);
+    m0.generation = 9; m1.generation = 9; op.generation = 9; op.filter = SP_RESAMPLE_NEAREST;
+    assert(capture_display_stage_frame(s, t, &m0, left) == SP_OK);
+    assert(capture_display_stage_frame(s, t, &m1, right) == SP_OK);
+    assert(capture_display_compose(s, t, &op, ds, sizeof info, &info) == SP_OK);
+    assert(info.width == 6 && info.height == 2 && info.segment_count == 2 && info.resampled == 1);
+    assert(info.color == SP_COLOR_CONVERTED_SRGB && info.evidence == SP_EVIDENCE_UNCHANGED);
+    uint8_t text[32] = {0};
+    uint64_t n = 0;
+    assert(capture_sample_color(s, t, 9, 0, 0, SP_SAMPLE_HEX, 0, text, 4, &n) == SP_CAPACITY && n == 7);
+    assert(capture_sample_color(s, t, 9, 0, 0, SP_SAMPLE_HEX, 0, text, sizeof text, &n) == SP_OK && n == 7);
+    assert(!memcmp(text, "#12ABEF", 7));
+    assert(capture_sample_color(s, t, 9, 4, 0, SP_SAMPLE_RGB, 1, text, sizeof text, &n) == SP_OK && n == 16);
+    assert(!memcmp(text, "rgb(203, 85, 71)", 16));
+    assert(capture_clipboard_begin_commit(t, 9) == SP_OK);
+    assert(capture_clipboard_finish(t, 9, 1) == SP_OK);
+    assert(capture_session_end(s, t, 9) == SP_OK);
+    assert(capture_cancel_token_release(t) == SP_OK);
+
+    assert(capture_cancel_token_new(s, 10, 5, &t) == SP_OK);
+    m0.generation = 10; m0.color = SP_COLOR_ASSUMED_SRGB;
+    assert(capture_display_stage_frame(s, t, &m0, left) == SP_OK);
+    CaptureComposeOp op_one = {1, 3, sizeof op_one, 1, SP_RESAMPLE_NONE, SP_TIMING_STATIC_ONLY, -2, 0, 2, 1, 10, 0};
+    assert(capture_display_compose(s, t, &op_one, ds, sizeof info, &info) == SP_OK);
+    assert(info.color == SP_COLOR_ASSUMED_SRGB && info.evidence == SP_EVIDENCE_SINGLE);
+    assert(capture_sample_color(s, t, 10, 0, 0, SP_SAMPLE_HEX, 1, text, sizeof text, &n) == SP_COLOR && n == 0);
+    assert(capture_session_end(s, t, 10) == SP_OK);
+    assert(capture_cancel_token_release(t) == SP_OK);
+}
 
 static void pins(CaptureSession *s) {
     CaptureToken *t = NULL;
@@ -120,9 +181,9 @@ static void editor(CaptureSession *s) {
 }
 
 int main(void) {
-    assert(capture_api_version() == 65538);
+    assert(capture_api_version() == 65539);
     CaptureSession *s = NULL;
-    assert(capture_session_new(1, 3, 48, &s) == SP_VERSION && !s);
+    assert(capture_session_new(1, 4, 48, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 47, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 48, &s) == SP_OK && s);
     CaptureToken *t = NULL;
@@ -180,6 +241,7 @@ int main(void) {
     assert(capture_cancel_token_new(s, 3, 4, &t) == SP_STALE && !t);
     editor(s);
     pins(s);
+    displays(s);
     assert(capture_session_close(s) == SP_OK);
     assert(capture_session_free(s) == SP_OK);
     assert(capture_budget_used() == 0);

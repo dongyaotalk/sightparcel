@@ -1,6 +1,9 @@
 use crate::*;
 use sightparcel_artifact::{ConversionConfidence, EncodedPng};
-use sightparcel_core::{Operation, PinBoard, PinSourceId, Pixels, Session};
+use sightparcel_core::{
+    display::{Color, Frame, Selection},
+    Cancellation, Capture, Operation, PinBoard, PinSourceId, Pixels, Session,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, ThreadId};
@@ -36,10 +39,33 @@ impl Default for State {
 
 pub(crate) struct Action {
     pub core: Session,
+    pub display_core: Session,
+    pub display_cap: Capture,
     pub token: Arc<CaptureToken>,
     pub pixels: Option<Pixels>,
+    pub staged_frames: Vec<Frame>,
+    pub composed: Option<Selection>,
+    pub color: Option<Color>,
     pub png: Option<EncodedPng>,
     pub preview: Option<u64>,
+}
+
+impl Action {
+    pub(crate) fn current_pixels(&self) -> Option<&Pixels> {
+        self.pixels
+            .as_ref()
+            .or_else(|| self.composed.as_ref().map(Selection::pixels))
+    }
+
+    pub(crate) fn take_pixels(&mut self) -> Option<Pixels> {
+        self.pixels
+            .take()
+            .or_else(|| self.composed.take().map(Selection::into_pixels))
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        self.pixels.is_some() || self.composed.is_some()
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -54,6 +80,7 @@ pub(crate) enum Mode {
 
 pub struct CaptureToken {
     pub(crate) op: Operation,
+    pub(crate) display_cancel: Cancellation,
     generation: u64,
     // Never hold this lock over encoding, I/O, UI calls or a session lock.
     pub(crate) mode: Mutex<Mode>,
@@ -75,6 +102,7 @@ impl CaptureToken {
             return Err(BUSY);
         }
         if *mode != Mode::Done {
+            self.display_cancel.cancel();
             self.op.cancellation().cancel();
             *mode = Mode::Cancelled;
         }
@@ -182,8 +210,12 @@ pub unsafe extern "C" fn capture_cancel_token_new(
             let cap = core.acquire().map_err(core_error)?;
             core.acquired(&cap).map_err(core_error)?;
             let op = core.prepare(&cap).map_err(core_error)?;
+            let mut display_core = Session::default();
+            let display_cap = display_core.acquire().map_err(core_error)?;
+            let display_cancel = display_cap.cancellation().clone();
             let token = Arc::new(CaptureToken {
                 op,
+                display_cancel,
                 generation,
                 mode: Mutex::new(Mode::Preparing),
             });
@@ -191,8 +223,13 @@ pub unsafe extern "C" fn capture_cancel_token_new(
             s.epoch = epoch;
             s.active = Some(Action {
                 core,
+                display_core,
+                display_cap,
                 token: token.clone(),
                 pixels: None,
+                staged_frames: Vec::new(),
+                composed: None,
+                color: None,
                 png: None,
                 preview: None,
             });
@@ -306,6 +343,7 @@ pub unsafe extern "C" fn capture_cancel_token_request(token: *const CaptureToken
         if matches!(*mode, Mode::Publishing | Mode::Done) || !t.op.cancellation().cancel() {
             return Err(STALE);
         }
+        t.display_cancel.cancel();
         *mode = Mode::Cancelled;
         Ok(())
     })

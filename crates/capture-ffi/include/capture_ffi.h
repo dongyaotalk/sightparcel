@@ -6,13 +6,13 @@ extern "C" {
 #endif
 
 #define CAPTURE_MAJOR 1u
-#define CAPTURE_MINOR 2u
+#define CAPTURE_MINOR 3u
 typedef int32_t FfiStatus;
 enum {
     SP_OK = 0, SP_INVALID = 1, SP_VERSION = 2, SP_THREAD = 3, SP_CLOSED = 4,
     SP_STALE = 5, SP_CANCELLED = 6, SP_LIMIT = 7, SP_CAPACITY = 8,
     SP_EXISTS = 9, SP_IO = 10, SP_CODEC = 11, SP_PANIC = 12, SP_BUSY = 13,
-    SP_CLEARED = 14
+    SP_CLEARED = 14, SP_COLOR = 15, SP_RESAMPLE = 16, SP_TIMING = 17
 };
 typedef struct CaptureSession CaptureSession;
 typedef struct CaptureToken CaptureToken;
@@ -142,6 +142,60 @@ FfiStatus capture_pin_reedit(CaptureSession *, const CaptureToken *, uint64_t ge
                              uint64_t pin_id, uint32_t close_pin);
 FfiStatus capture_pin_close(CaptureSession *, uint64_t pin_id);
 FfiStatus capture_pin_close_all(CaptureSession *);
+
+/* 1.3 display mapping, frame timing policy and canonical sRGB color sampling.
+   Every staged display frame is consumed and released by compose, clear, end
+   or close. Exact HEX/RGB sampling requires opaque, verified or converted sRGB. */
+enum {
+    SP_COLOR_VERIFIED_SRGB = 0, SP_COLOR_CONVERTED_SRGB = 1,
+    SP_COLOR_ASSUMED_SRGB = 2, SP_COLOR_UNKNOWN = 3,
+    SP_ROTATE_0 = 0, SP_ROTATE_90 = 90, SP_ROTATE_180 = 180, SP_ROTATE_270 = 270,
+    SP_RESAMPLE_NONE = 0, SP_RESAMPLE_NEAREST = 1,
+    SP_UPDATE_STATIC = 0, SP_UPDATE_POINTER_EXCLUDED = 1,
+    SP_UPDATE_POINTER_INCLUDED = 2, SP_UPDATE_DESKTOP = 3, SP_UPDATE_UNKNOWN = 4,
+    SP_STAMP_NONE = 0, SP_STAMP_DESKTOP_PRESENT = 1, SP_STAMP_POINTER_MOVE = 2,
+    SP_TIMING_STATIC_ONLY = 0, SP_TIMING_PRESENT_SKEW = 1, SP_TIMING_ACQUISITION_SPAN = 2,
+    SP_SAMPLE_HEX = 0, SP_SAMPLE_RGB = 1,
+    SP_EVIDENCE_SINGLE = 0, SP_EVIDENCE_UNCHANGED = 1,
+    SP_EVIDENCE_PRESENT_SKEW = 2, SP_EVIDENCE_ACQUISITION_SPAN = 3
+};
+typedef struct {
+    int64_t logical_x, logical_y;
+    uint32_t logical_w, logical_h;
+    uint32_t scale_num, scale_den;
+    uint32_t rotation, reserved;
+} CaptureDisplay;
+typedef struct {
+    uint32_t abi_major, abi_minor, struct_size;
+    uint32_t display_index, width, height;
+    uint32_t color, update, stamp_kind, reserved;
+    uint64_t generation, stride, len;
+    uint64_t start_us, end_us, stamp_us;
+} CaptureFrameMeta;
+typedef struct {
+    uint32_t abi_major, abi_minor, struct_size;
+    uint32_t display_count, filter, timing_policy;
+    int64_t select_x, select_y;
+    uint32_t select_w, select_h;
+    uint64_t generation, tolerance_us;
+} CaptureComposeOp;
+typedef struct {
+    uint64_t rgba_len, timing_value_us;
+    uint32_t width, height, segment_count, resampled;
+    uint32_t color, evidence;
+} CaptureComposeInfo;
+FfiStatus capture_display_stage_frame(CaptureSession *, const CaptureToken *,
+                                      const CaptureFrameMeta *, const uint8_t *rgba);
+FfiStatus capture_display_clear_frames(CaptureSession *, const CaptureToken *,
+                                       uint64_t generation);
+FfiStatus capture_display_compose(CaptureSession *, const CaptureToken *,
+                                  const CaptureComposeOp *, const CaptureDisplay *displays,
+                                  uint32_t info_size, CaptureComposeInfo *out);
+FfiStatus capture_save_composite_new(CaptureSession *, const CaptureToken *,
+                                     uint64_t generation, const uint8_t *path, uint64_t len);
+FfiStatus capture_sample_color(CaptureSession *, const CaptureToken *, uint64_t generation,
+                               int64_t x, int64_t y, uint32_t format, uint32_t arm_clipboard,
+                               uint8_t *dst, uint64_t capacity, uint64_t *out);
 
 FfiStatus capture_session_end(CaptureSession *, const CaptureToken *, uint64_t generation);
 FfiStatus capture_session_close(CaptureSession *);

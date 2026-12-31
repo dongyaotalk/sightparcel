@@ -15,7 +15,7 @@ pub(crate) fn artifact_error(error: ArtifactError) -> FfiStatus {
 
 // Compare addresses only. This can reject an overlap or wrap, but cannot
 // establish that a caller actually owns the declared number of bytes.
-fn disjoint<T>(bytes: *const u8, count: usize, slot: *const T) -> Call {
+pub(crate) fn disjoint<T>(bytes: *const u8, count: usize, slot: *const T) -> Call {
     let end = bytes.addr().checked_add(count).ok_or(LIMIT)?;
     let slot_end = slot.addr().checked_add(size_of::<T>()).ok_or(LIMIT)?;
     if count != 0 && bytes.addr() < slot_end && slot.addr() < end {
@@ -54,7 +54,7 @@ pub unsafe extern "C" fn capture_session_ingest_rgba(
             return Err(INVALID);
         }
         s.action(t, d.generation, |a| {
-            if a.pixels.is_some() {
+            if a.has_selection() || !a.staged_frames.is_empty() {
                 return Err(STALE);
             }
             // SAFETY: checked byte range and pointer. Caller owns the readable allocation.
@@ -83,10 +83,12 @@ pub unsafe extern "C" fn capture_prepare_png(
             if a.png.is_some() {
                 return Err(STALE);
             }
-            a.png = Some(
-                encode_png(&mut a.core, &t.op, a.pixels.as_ref().ok_or(STALE)?)
-                    .map_err(artifact_error)?,
-            );
+            let pixels = a
+                .pixels
+                .as_ref()
+                .or_else(|| a.composed.as_ref().map(|s| s.pixels()))
+                .ok_or(STALE)?;
+            a.png = Some(encode_png(&mut a.core, &t.op, pixels).map_err(artifact_error)?);
             Ok(())
         })
     })
@@ -185,7 +187,7 @@ pub unsafe extern "C" fn capture_result_copy_rgba(
         // SAFETY: caller provides live handles and the out slot.
         let (out, s, t) = unsafe { (initialize(out)?, input(session)?, input(token)?) };
         s.action(t, generation, |a| {
-            let bytes = a.pixels.as_ref().ok_or(STALE)?.bytes();
+            let bytes = a.current_pixels().ok_or(STALE)?.bytes();
             // SAFETY: caller provides the disjoint destination described above.
             unsafe { copy(bytes, dst, capacity, out) }
         })

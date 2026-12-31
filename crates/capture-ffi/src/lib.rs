@@ -1,7 +1,9 @@
 //! Internal ABI. Safety contracts are shared with include/capture_ffi.h.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod display;
 mod editor;
+pub use display::*;
 pub use editor::*;
 mod output;
 mod pin;
@@ -31,6 +33,9 @@ pub const CODEC: FfiStatus = 11;
 pub const PANIC: FfiStatus = 12;
 pub const BUSY: FfiStatus = 13;
 pub const CLEARED: FfiStatus = 14;
+pub const COLOR: FfiStatus = 15;
+pub const RESAMPLE: FfiStatus = 16;
+pub const TIMING: FfiStatus = 17;
 
 type Call<T = ()> = Result<T, FfiStatus>;
 static BUDGET: LazyLock<Budget> = LazyLock::new(Budget::default);
@@ -51,11 +56,11 @@ pub struct CaptureInput {
 
 #[no_mangle]
 pub extern "C" fn capture_api_version() -> u32 {
-    (1 << 16) | 2
+    (1 << 16) | 3
 }
 
 fn version(major: u32, minor: u32, size: u32) -> Call {
-    if major != 1 || minor > 2 || size as usize != size_of::<CaptureInput>() {
+    if major != 1 || minor > 3 || size as usize != size_of::<CaptureInput>() {
         Err(VERSION)
     } else {
         Ok(())

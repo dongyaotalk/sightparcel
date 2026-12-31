@@ -2,7 +2,7 @@ import AppKit
 import QuartzCore
 
 enum Destination {
-    case copy, save, edit, pin
+    case copy, save, edit, pin, copyHex, copyRgb
 }
 
 final class Overlay: NSPanel {
@@ -19,11 +19,13 @@ final class Overlay: NSPanel {
         isFloatingPanel = true
         level = .screenSaver
         hidesOnDeactivate = false
+        acceptsMouseMovedEvents = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         hasShadow = false
         animationBehavior = .none
         colorSpace = .sRGB
-        canvas.install(frozen, scale: CGFloat(display.size.width) / display.frame.width)
+        canvas.install(frozen, scale: CGFloat(display.size.width) / display.frame.width,
+                       multiDisplayNote: display.totalDisplays > 1)
         canvas.confirm = confirm
         canvas.cancel = cancel
         contentView = canvas
@@ -49,6 +51,7 @@ final class Overlay: NSPanel {
 
 final class SelectionView: NSView {
     private var frozen: Frozen?
+    private var multiDisplayNote = false
     #if DEVICE_TRIALS
     private(set) var hasDrawn = false
     #endif
@@ -58,6 +61,7 @@ final class SelectionView: NSView {
     var confirm: ((CGRect, Destination) -> Void)?
     var cancel: (() -> Void)?
     private var start: CGPoint?
+    private var hoverPoint: CGPoint?
     private var drag = CGRect.zero
     private var toolbar: NSStackView?
     override var acceptsFirstResponder: Bool { true }
@@ -69,10 +73,23 @@ final class SelectionView: NSView {
 
     private var pixels: CGRect? { frozen?.size.selection(drag, in: bounds.size) }
 
+    // Target 1x1 backing pixel for explicit color sampling: top-left of selection
+    // when dragged, otherwise the pixel under the current pointer position.
+    var samplePixelRect: CGRect? {
+        if let pixels {
+            return CGRect(x: pixels.minX, y: pixels.minY, width: 1, height: 1)
+        }
+        guard let frozen else { return nil }
+        let pt = hoverPoint ?? convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
+        guard let (px, py) = frozen.size.pixel(at: pt, in: bounds.size) else { return nil }
+        return CGRect(x: CGFloat(px), y: CGFloat(py), width: 1, height: 1)
+    }
+
     // The expensive backing draw is independent of drag feedback. Keep
     // only paths and a small label in the moving layers, never a second image.
-    func install(_ frame: Frozen, scale: CGFloat) {
+    func install(_ frame: Frozen, scale: CGFloat, multiDisplayNote: Bool = false) {
         frozen = frame
+        self.multiDisplayNote = multiDisplayNote
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         shade.fillRule = .evenOdd
@@ -95,6 +112,7 @@ final class SelectionView: NSView {
         frozen = nil
         confirm = nil
         cancel = nil
+        hoverPoint = nil
         toolbar?.removeFromSuperview()
         toolbar = nil
         for part in [shade, border, hint] { part.removeFromSuperlayer() }
@@ -123,10 +141,18 @@ final class SelectionView: NSView {
         shade.path = path
         border.frame = bounds
         border.path = drag.isEmpty ? nil : CGPath(rect: drag, transform: nil)
+        let coordText: String
+        if let pt = hoverPoint, let (px, py) = frozen.size.pixel(at: pt, in: bounds.size) {
+            coordText = "(\(px), \(py))   ·   "
+        } else {
+            coordText = ""
+        }
+        let colorHelp = frozen.assumedSRGB ? "" : "C / ⇧C HEX / RGB   ·   "
+        let scopePrefix = multiDisplayNote ? "Single-display capture   ·   " : ""
         let instructions = pixels.map { "\(Int($0.width)) × \(Int($0.height)) px" }
-            ?? "Drag to select   ·   E to edit   ·   P to pin   ·   Return to copy   ·   ⌘S to save   ·   Esc to cancel"
+            ?? "\(scopePrefix)\(coordText)Drag to select   ·   \(colorHelp)E edit   ·   P pin   ·   Return copy   ·   ⌘S save   ·   Esc cancel"
         let text = frozen.assumedSRGB
-            ? "Assuming sRGB, colors may differ   ·   按 sRGB 处理，颜色可能有偏差   ·   " + instructions
+            ? "Assuming sRGB, exact HEX/RGB unavailable   ·   按 sRGB 假定，不提供精确取色   ·   " + instructions
             : instructions
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: NSColor.white
@@ -138,10 +164,17 @@ final class SelectionView: NSView {
         hint.frame = CGRect(x: floor(x), y: floor(y), width: width, height: 24)
     }
 
+    override func mouseMoved(with event: NSEvent) {
+        hoverPoint = convert(event.locationInWindow, from: nil)
+        if drag.isEmpty { updateFeedback() }
+    }
+
     override func mouseDown(with event: NSEvent) {
         toolbar?.removeFromSuperview()
         toolbar = nil
-        start = convert(event.locationInWindow, from: nil)
+        let loc = convert(event.locationInWindow, from: nil)
+        hoverPoint = loc
+        start = loc
         drag = .zero
         updateFeedback()
     }
@@ -149,6 +182,7 @@ final class SelectionView: NSView {
     override func mouseDragged(with event: NSEvent) {
         guard let start else { return }
         let end = convert(event.locationInWindow, from: nil)
+        hoverPoint = end
         let clipped = CGRect(x: start.x, y: start.y, width: end.x-start.x,
                              height: end.y-start.y).standardized.intersection(bounds)
         drag = clipped.isNull ? .zero : clipped
@@ -159,13 +193,18 @@ final class SelectionView: NSView {
         mouseDragged(with: event)
         start = nil
         guard pixels != nil else { return }
-        let bar = NSStackView(views: [
+        var buttons = [
             NSButton(title: "Cancel", target: self, action: #selector(dismiss)),
             NSButton(title: "Edit", target: self, action: #selector(editSelection)),
-            NSButton(title: "Pin", target: self, action: #selector(pinSelection)),
-            NSButton(title: "Save PNG…", target: self, action: #selector(saveSelection)),
-            NSButton(title: "Copy", target: self, action: #selector(copySelection))
-        ])
+            NSButton(title: "Pin", target: self, action: #selector(pinSelection))
+        ]
+        if frozen?.assumedSRGB == false {
+            buttons.append(NSButton(title: "Copy HEX", target: self, action: #selector(copyHexColor)))
+            buttons.append(NSButton(title: "Copy RGB", target: self, action: #selector(copyRgbColor)))
+        }
+        buttons.append(NSButton(title: "Save PNG…", target: self, action: #selector(saveSelection)))
+        buttons.append(NSButton(title: "Copy", target: self, action: #selector(copySelection)))
+        let bar = NSStackView(views: buttons)
         bar.orientation = .horizontal
         bar.wantsLayer = true
         bar.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
@@ -183,12 +222,17 @@ final class SelectionView: NSView {
     @objc private func dismiss() { cancel?() }
     @objc private func saveSelection() { if let pixels { confirm?(pixels, .save) } }
     @objc private func copySelection() { if let pixels { confirm?(pixels, .copy) } }
+    @objc private func copyHexColor() { if let samplePixelRect { confirm?(samplePixelRect, .copyHex) } }
+    @objc private func copyRgbColor() { if let samplePixelRect { confirm?(samplePixelRect, .copyRgb) } }
 
     override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
         switch event.keyCode {
         case 53: dismiss()
-        case 14 where !event.modifierFlags.contains(.command): editSelection()
-        case 35 where !event.modifierFlags.contains(.command): pinSelection()
+        case 8 where !flags.contains(.command):
+            if flags.contains(.shift) { copyRgbColor() } else { copyHexColor() }
+        case 14 where !flags.contains(.command): editSelection()
+        case 35 where !flags.contains(.command): pinSelection()
         case 36, 76: copySelection()
         default: super.keyDown(with: event)
         }
