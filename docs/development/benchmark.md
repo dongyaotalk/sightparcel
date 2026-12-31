@@ -138,3 +138,19 @@ A supplemental local run added process samples to the same pin tests. It used `g
 | One visible idle 128 × 96 pin after settling | 10.002 s | 2.235 ms | 333.14 → 332.94 | 98,304 bytes |
 
 RSS at cycles 40, 60, 80 and 100 stayed within 332.45–332.94 MiB. Physical footprint increased by 1.20 MiB over all 100 cycles. The raw `TASK_POWER_INFO_V2` GPU counter stayed at zero, so GPU cost remains unmeasured. These short samples do not establish long-term idle behavior or frame-time percentiles.
+
+## T09b display and color observations
+
+At source `e4db5f29493c44a47f31f6279ff0bbad04612e4b` on Intel macOS 15.8.5 (x86_64, 8 GiB, Xcode 26.3, SDK 26.2, Swift 6.2.4, Rust 1.100.1), the ordinary single-slice release executable `SightParcel.app/Contents/MacOS/SightParcel` measured `3,034,376` bytes (`2.89 MiB`), and a local DEFLATE level-9 archive of `SightParcel.app` (including app and menu bar icon assets) measured `2,735,622` bytes (`2.61 MiB`).
+
+In `BridgeHarness`, the 100-cycle `64 × 48` pin loop ran alongside `CoordinateTests` and `DisplayTests` and ended at `capture_budget_used() == 0` (`rss0 = 448,811,008` → `rss100 = 350,867,456` bytes; `fp0 = 210,427,904` → `fp100 = 211,693,568` bytes, `+1.21 MiB` footprint delta).
+
+| Trial and boundary | Monotonic SCK interval (µs) | RSS (MiB) | Physical footprint (MiB) | Charged ledger (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| `display-fixture` launch baseline | N/A | 22.99 | 7.03 | 0 |
+| `display-fixture` after HEX, P3 RGB, PNG paste & `assumed_srgb` refusal | N/A | 34.02 | 9.59 | 11,008 |
+| `display` live Trial 0 (`assumed_srgb` `C` refused, `SP_COLOR`, clipboard unchanged) | 369,085 | 152.86 | 121.85 | 4 |
+| `display` live Trial 1 (`1 × 1` Retina pixel crop, full `5120 × 2880` released, `pixel1_paste_ok`) | 139,561 | 164.93 | 135.96 | 102 |
+| `display` live Trial 2 (`1920 × 64` grid via ABI 1.3, external paste `39.5 ms`) | 71,300 | 168.82 | 130.71 | 11,008 |
+
+In each live trial, the monotonic `SCScreenshotManager` interval reports acquisition span only (`stamp = 0`, no presentation timestamp); the full `70,778,880`-byte `5120 × 2880` capture reservation dropped before clipboard publication (`budget = 4` bytes for `1 × 1`, `491,622` bytes for `1920 × 64` plus the prior `102`-byte pasteboard PNG), leaving only the active pasteboard PNG (`11,008` bytes) before process exit and draining cleanly (`drained true`). These single-process observations cover one physical scaled 4K display and do not establish multi-monitor timing tolerances or 60 Hz interaction percentiles.

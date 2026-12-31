@@ -24,7 +24,7 @@ T02 implements [bounded pixels and cancellation](decisions/0003-core-pixel-contr
 | T08b | macos-pin | T08a and T07b, Mac device | [AppKit floating pins, Spaces limits and frame release](decisions/0009b-macos-pin.md) |
 | T08c | windows-pin | T08a and T07c, Windows device | Pin window order and frame release |
 | T09a | core-display-color | T08a | [Headless display geometry, timing and sRGB sampling](decisions/0010-mixed-display-contract.md) with editable composite sources |
-| T09b | macos-display-color | T09a and T08b, Mac displays | Verify seams, sampling and limitations |
+| T09b | macos-display-color | T09a and T08b, Mac displays | [macOS display mapping, color clipboard and single-display fallback](decisions/0010b-macos-display.md) |
 | T09c | windows-display-color | T09a and T08c, Windows displays | Verify seams, sampling and limitations |
 | R01 | developer-preview | T09b and T09c by default | Usability, independent readback, P3 and per-target decision. Single-platform source preview needs separate approval |
 | T10 | bounded-scroll-stitch | R01 and T09b or T09c for the chosen host | Bounded vertical scrolling on one platform |
