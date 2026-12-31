@@ -3,7 +3,7 @@ use sightparcel_artifact::{encode_png, save_new, Error as ArtifactError};
 use sightparcel_core::{Pixels, Rect};
 use std::path::Path;
 
-fn artifact_error(error: ArtifactError) -> FfiStatus {
+pub(crate) fn artifact_error(error: ArtifactError) -> FfiStatus {
     match error {
         ArtifactError::Core(e) => core_error(e),
         ArtifactError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => EXISTS,
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn capture_result_size(
     })
 }
 
-unsafe fn copy(bytes: &[u8], dst: *mut u8, capacity: u64, out: &mut u64) -> Call {
+pub(crate) unsafe fn copy(bytes: &[u8], dst: *mut u8, capacity: u64, out: &mut u64) -> Call {
     let capacity = length(capacity)?;
     if capacity < bytes.len() {
         *out = bytes.len() as u64;
@@ -204,52 +204,86 @@ pub unsafe extern "C" fn capture_save_png_new(
     len: u64,
 ) -> FfiStatus {
     guard(|| {
-        if path.is_null() || !(1..=32768).contains(&len) {
-            return Err(INVALID);
-        }
-        // SAFETY: caller supplies both handles and exactly len readable bytes.
-        let (s, t, bytes) = unsafe {
+        // SAFETY: caller supplies live handles and len readable path bytes.
+        let (s, t, dest) = unsafe {
             (
                 input(session)?,
                 input(token)?,
-                std::slice::from_raw_parts(path, len as usize),
+                selected_path(path, len, "png")?,
             )
         };
-        let text = std::str::from_utf8(bytes).map_err(|_| INVALID)?;
-        let dest = Path::new(text);
-        if !dest.is_absolute()
-            || text.contains('\0')
-            || text.ends_with('/')
-            || text.split('/').any(|c| c == ".." || c == ".")
-            || !dest
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-        {
-            return Err(INVALID);
-        }
         s.action(t, generation, |a| {
             let png = a.png.as_ref().ok_or(STALE)?;
-            {
-                let mut mode = t.mode.lock().map_err(|_| PANIC)?;
-                if *mode == Mode::Cancelled {
-                    return Err(CANCELLED);
-                }
-                if *mode != Mode::Preparing {
-                    return Err(STALE);
-                }
-                *mode = Mode::File;
-            }
-            // No token mutex across I/O. The T02 CAS decides publication.
-            let result = save_new(&mut a.core, png, dest).map_err(artifact_error);
-            let mut mode = t.mode.lock().map_err(|_| PANIC)?;
-            if *mode == Mode::Cancelled {
-                // Cancellation won the core CAS before file publication.
-                return Err(CANCELLED);
-            }
-            *mode = Mode::Done;
-            result
+            check_output_parent(dest)?;
+            t.file(|| save_new(&mut a.core, png, dest).map_err(artifact_error))
         })
     })
+}
+
+// A new filename inside a committed directory would invalidate the
+// existing artifact just as surely as replacing one of its resources.
+// Check the resolved ancestry too, including aliases above a local parent.
+// As with the writer, callers must keep the chosen ancestors stable.
+pub(crate) fn check_output_parent(dest: &Path) -> Call {
+    let parent = dest.parent().ok_or(INVALID)?;
+    let resolved = parent.canonicalize().map_err(|_| IO)?;
+    if parent.ancestors().chain(resolved.ancestors()).any(|dir| {
+        dir.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("capart"))
+    }) {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+impl CaptureToken {
+    pub(crate) fn file(&self, publish: impl FnOnce() -> Call) -> Call {
+        {
+            let mut mode = self.mode.lock().map_err(|_| PANIC)?;
+            if *mode == Mode::Cancelled {
+                return Err(CANCELLED);
+            }
+            if *mode != Mode::Preparing {
+                return Err(STALE);
+            }
+            *mode = Mode::File;
+        }
+        // No token mutex across I/O. The T02 CAS decides publication.
+        let result = publish();
+        let mut mode = self.mode.lock().map_err(|_| PANIC)?;
+        if *mode == Mode::Cancelled {
+            // Cancellation won the core CAS before file publication.
+            return Err(CANCELLED);
+        }
+        *mode = Mode::Done;
+        result
+    }
+}
+
+// SAFETY: caller keeps len bytes readable for the duration of the borrow.
+pub(crate) unsafe fn selected_path<'a>(
+    path: *const u8,
+    len: u64,
+    extension: &str,
+) -> Call<&'a Path> {
+    if path.is_null() || !(1..=32768).contains(&len) {
+        return Err(INVALID);
+    }
+    // SAFETY: non-null and bounded, allocation guaranteed by caller.
+    let bytes = unsafe { std::slice::from_raw_parts(path, len as usize) };
+    let text = std::str::from_utf8(bytes).map_err(|_| INVALID)?;
+    let dest = Path::new(text);
+    if !dest.is_absolute()
+        || text.contains('\0')
+        || text.ends_with('/')
+        || text.split('/').any(|c| matches!(c, ".." | "."))
+        || !dest
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+    {
+        return Err(INVALID);
+    }
+    Ok(dest)
 }
 
 #[cfg(test)]

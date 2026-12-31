@@ -15,4 +15,4 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 sightparcel-core = { path = "../capture-core" }
-sightparcel-artifact = { path = "../capture-artifact", default-features = false }
+sightparcel-artifact = { path = "../capture-artifact", default-features = false, features = ["directory"] }

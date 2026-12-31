@@ -14,6 +14,7 @@ struct State {
     generation: u64,
     epoch: u64,
     active: Option<Action>,
+    document: Option<editor::Document>,
     closed: bool,
 }
 
@@ -22,6 +23,7 @@ pub(crate) struct Action {
     pub token: Arc<CaptureToken>,
     pub pixels: Option<Pixels>,
     pub png: Option<EncodedPng>,
+    pub preview: Option<u64>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -85,13 +87,32 @@ impl CaptureSession {
         generation: u64,
         f: impl FnOnce(&mut Action) -> Call,
     ) -> Call {
+        self.editing(t, generation, |a, _| f(a))
+    }
+
+    pub(crate) fn editing(
+        &self,
+        t: &CaptureToken,
+        generation: u64,
+        f: impl FnOnce(&mut Action, &mut Option<editor::Document>) -> Call,
+    ) -> Call {
         self.on_owner(|s| {
             let a = s.active.as_mut().ok_or(STALE)?;
             if generation != s.generation || !std::ptr::eq(t, Arc::as_ptr(&a.token)) {
                 return Err(STALE);
             }
             t.pending()?;
-            f(a)
+            f(a, &mut s.document)
+        })
+    }
+
+    pub(crate) fn discard_document(&self) -> Call {
+        self.on_owner(|s| {
+            if s.active.is_some() {
+                return Err(BUSY);
+            }
+            s.document = None;
+            Ok(())
         })
     }
 }
@@ -153,6 +174,7 @@ pub unsafe extern "C" fn capture_cancel_token_new(
                 token: token.clone(),
                 pixels: None,
                 png: None,
+                preview: None,
             });
             *out = Arc::into_raw(token);
             Ok(())
@@ -194,6 +216,7 @@ pub unsafe extern "C" fn capture_session_close(session: *mut CaptureSession) -> 
                 a.token.retire()?;
             }
             s.active = None;
+            s.document = None;
             s.closed = true;
             Ok(())
         })

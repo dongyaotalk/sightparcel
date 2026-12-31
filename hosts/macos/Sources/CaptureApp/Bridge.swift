@@ -9,9 +9,11 @@ struct CaptureFailure: LocalizedError {
         case SP_CANCELLED: return "Capture cancelled."
         case SP_STALE: return "This selection is no longer current."
         case SP_CLEARED: return "Copy failed after the clipboard was cleared."
-        case SP_LIMIT: return "This capture exceeds the available memory budget."
+        case SP_LIMIT: return "Memory or drawing limit reached. Try a smaller area or a shorter stroke."
         case SP_EXISTS: return "The file already exists. Choose a new name."
-        case SP_IO: return "Could not publish a new file. Use a writable local folder that supports hard links."
+        case SP_INVALID: return "Check the drawing or path. Save outside existing .capart folders."
+        case SP_CODEC: return "This image or editable copy is damaged or unsupported."
+        case SP_IO: return "Check access and choose a local folder that supports new files."
         case SP_BUSY: return "Finish the current capture first."
         case SP_PANIC: return "The capture worker stopped. Quit and reopen SightParcel."
         default: return "The capture could not be processed (code \(code))."
@@ -128,7 +130,7 @@ final class Bridge {
     }
 
     func save(_ ticket: Ticket, to url: URL) throws {
-        guard url.isFileURL else { throw CaptureFailure(1) }
+        guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else { throw CaptureFailure(1) }
         let bytes = Array(url.path.utf8)
         try bytes.withUnsafeBufferPointer {
             try checked(capture_save_png_new(session, ticket.raw, ticket.generation,

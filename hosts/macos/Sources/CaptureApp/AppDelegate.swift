@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var display: Display?
     private var frame: Frozen?
     private var overlay: Overlay?
+    private var editor: EditorWindow?
     private var picker: NSSavePanel?
     private var generation: UInt64 = 0
     private var epoch: UInt64 = 0
@@ -30,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         let capture = menu.addItem(withTitle: "Capture Selection", action: #selector(fromMenu), keyEquivalent: "")
         capture.target = self
+        menu.addItem(withTitle: "Open Editable Copy…", action: #selector(openCopy), keyEquivalent: "o").target = self
         menu.addItem(withTitle: "Cancel Capture", action: #selector(cancel), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit SightParcel", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -38,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if hotkey == nil { status.title = "Shortcut unavailable · use the menu" }
         else { capture.title += "     ⌃⌥S" }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, busy, event.keyCode == 53 else { return event }
+            guard let self, busy, editor == nil, event.keyCode == 53 else { return event }
             cancel()
             return nil
         }
@@ -46,13 +48,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         #if DEVICE_TRIALS
         probe = DeviceProbe(hotkey: hotkey != nil)
+        probe?.openEditor = { [weak self] url in
+            guard let self, !self.busy, !self.quitting else { return }
+            self.busy = true
+            self.presentEditor().open(url)
+        }
         probe?.start(menu: menu, cancel: { [weak self] in self?.cancel() })
         #endif
     }
 
     @objc private func topologyChanged() {
         if epoch < .max { epoch += 1 }
-        cancel()
+        if editor == nil { cancel() }
     }
 
     @objc private func fromMenu() {
@@ -85,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             display = source
             let currentEpoch = epoch
             starting = true
-            enqueue({ try $0.begin(id, epoch: currentEpoch) }) { result in
+            worker.enqueue({ try $0.begin(id, epoch: currentEpoch) }) { result in
                 self.starting = false
                 if !self.busy || id != self.generation {
                     if case .success(let late) = result { self.retire(late) }
@@ -109,14 +116,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } catch { self.finish(error) }
             }
         } catch { finish(error) }
-    }
-
-    private func enqueue<T>(_ job: @escaping (Bridge) throws -> T,
-                            _ callback: @escaping (Result<T,Error>) -> Void) {
-        guard worker.submit({ bridge in
-            let result = Result { try job(bridge.get()) }
-            DispatchQueue.main.async { callback(result) }
-        }) else { callback(.failure(CaptureFailure(13))); return }
     }
 
     private func validate(_ token: Ticket) throws {
@@ -163,15 +162,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         status.title = "Preparing selection…"
         // Empty the one-shot handoff before scheduling the UI callback. The
         // queue can still hold the completed job when the UI observes it.
+        let assumed = frozen.assumedSRGB
         var handoff: Frozen? = frozen
-        enqueue({ bridge in
+        worker.enqueue({ bridge in
             let bytes = try autoreleasepool {
                 guard let source = handoff else { throw ScreenError.frame }
                 defer { handoff = nil }
                 return try source.compact(rect, ticket: token)
             }
             #if DEVICE_TRIALS
-            if DeviceProbe.active { try Grid.verify(bytes) }
+            if DeviceProbe.active { try Grid.verify(bytes, height: destination == .edit ? 1080 : Grid.height) }
             #endif
             try bridge.ingest(token, rgba: bytes, width: Int(rect.width), height: Int(rect.height))
         }) { result in
@@ -195,10 +195,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 #endif
-                if destination == .save { self.choosePath(token) }
+                if destination == .edit {
+                    self.ticket = nil
+                    self.display = nil
+                    self.presentEditor().start(token, assumed: assumed)
+                } else if destination == .save { self.choosePath(token) }
                 else { self.prepare(token, path: nil) }
             } catch { self.finish(error) }
         }
+    }
+
+    @objc private func openCopy() {
+        if let editor { editor.makeKeyAndOrderFront(nil); return }
+        guard !busy, !starting, !quitting else { return }
+        busy = true
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.resolvesAliases = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Select a local, editable .capart folder."
+        picker = panel
+        panel.begin { [weak self, weak panel] response in
+            guard let self, let panel, self.picker === panel else { return }
+            self.picker = nil
+            guard response == .OK, let url = panel.url else { self.finish(nil); return }
+            self.presentEditor().open(url)
+        }
+    }
+
+    private func presentEditor() -> EditorWindow {
+        status.title = "Editing selection"
+        let window = EditorWindow(worker: worker, next: { [weak self] in
+            guard let self, !self.quitting, self.generation < .max else { return nil }
+            self.generation += 1
+            return (self.generation, self.epoch)
+        }, finished: { [weak self] error in
+            guard let self else { return }
+            self.editor = nil
+            self.busy = false
+            self.status.title = error?.localizedDescription ?? "Ready"
+            #if DEVICE_TRIALS
+            self.probe?.editorClosed(error)
+            #endif
+        })
+        editor = window
+        #if DEVICE_TRIALS
+        probe?.editing(window)
+        #endif
+        return window
     }
 
     private func choosePath(_ token: Ticket) {
@@ -218,7 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func prepare(_ token: Ticket, path: URL?) {
-        enqueue({ bridge -> Data? in
+        worker.enqueue({ bridge -> Data? in
             try bridge.prepare(token)
             return path == nil ? try bridge.png(token) : nil
         }) { result in
@@ -233,7 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 #endif
                 if let path {
-                    self.enqueue({ try $0.save(token, to: path) }) { saved in
+                    self.worker.enqueue({ try $0.save(token, to: path) }) { saved in
                         guard self.ticket === token else { return }
                         do { try saved.get(); self.finish(nil, message: "Saved PNG") }
                         catch { self.finish(error) }
@@ -248,6 +295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func cancel() {
         guard busy else { return }
+        if let editor {
+            if quitting { editor.shutDown() } else { editor.escape() }
+            return
+        }
         Permissions.cancelPrompt()
         if let ticket, !ticket.cancel() { status.title = "Finishing…"; return }
         finish(nil, message: "Cancelled")
@@ -275,8 +326,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         display = nil
         overlay?.detach()
         overlay = nil
-        picker?.cancel(nil)
+        let activePanel = picker
         picker = nil
+        activePanel?.cancel(nil)
         status.title = error?.localizedDescription ?? message
         item.button?.toolTip = "SightParcel · \(status.title)"
         #if DEVICE_TRIALS
@@ -292,6 +344,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if quitting { return .terminateLater }
+        #if DEVICE_TRIALS
+        let interactive = probe == nil
+        #else
+        let interactive = true
+        #endif
+        if interactive, let editor, !editor.windowShouldClose(editor) { return .terminateCancel }
         quitting = true
         cancel()
         hotkey = nil

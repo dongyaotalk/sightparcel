@@ -15,7 +15,7 @@ enum Grid {
     static let width = 1920
     static let height = 64
 
-    static func verify(_ bytes: Data) throws {
+    static func verify(_ bytes: Data, height: Int = Grid.height) throws {
         guard bytes.count == width * height * 4 else { throw ScreenError.frame }
         try bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let marker = raw[width*4]
@@ -142,6 +142,43 @@ final class DeviceProbe: NSObject {
         armed && !running && index < sequence.count && (mode == "hotkey") == hotkey
     }
 
+    private var editorProbe: EditorProbe?
+    private var editorStage = 0
+    private var publishedChange: Int?
+    var openEditor: ((URL) -> Void)?
+
+    func editing(_ editor: EditorWindow) {
+        guard mode == "editor" || mode == "editor-fixture" else { return }
+        Self.sourceWindow = nil
+        window?.orderOut(nil)
+        sample()
+        editorProbe = EditorProbe(directory, stage: editorStage, copy: mode == "editor") { [weak self] result in
+            guard let self else { return }
+            record("editor_stage \(self.editorStage) \(result)")
+            if result { self.publishedChange = editor.publishedChange }
+            else { self.quit() }
+        }
+        editorProbe?.run(editor)
+    }
+
+    func editorClosed(_ error: Error?) {
+        guard editorProbe != nil else { return }
+        guard error == nil, editorProbe?.passed == true else { record("editor_failed"); quit(); return }
+        editorProbe = nil
+        editorStage += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [self] in
+            sample()
+            if editorStage == 1 {
+                openEditor?(directory.appendingPathComponent("original.capart"))
+            } else if mode == "editor" {
+                let url = directory.appendingPathComponent("edited.png")
+                guard let publishedChange else { record("copy_failed"); quit(); return }
+                let message = "edited \(publishedChange) \(url.path)\n"
+                inbox.fileHandleForWriting.write(Data(message.utf8))
+            } else { record("fixture_complete"); quit() }
+        }
+    }
+
     var memoryCheck: Bool { mode == "memory" }
     var cancelBeforeCommit: Bool { current == "cancel-copy" || current == "cancel-save" }
     var saveURL: URL? {
@@ -163,6 +200,11 @@ final class DeviceProbe: NSObject {
     func start(menu: NSMenu, cancel: @escaping () -> Void) {
         self.menu = menu
         stop = cancel
+        if mode == "editor-fixture" {
+            NSApp.activate(ignoringOtherApps: true)
+            openEditor?(directory.appendingPathComponent("grid.capart"))
+            return
+        }
         if mode == "preflight" { quit(); return }
         if mode == "denial" {
             // Exercise the same permission guard without a prompt or any
@@ -197,7 +239,7 @@ final class DeviceProbe: NSObject {
             return
         }
         switch mode {
-        case "hotkey", "smoke", "memory", "quit-frame": sequence = [mode]
+        case "editor", "hotkey", "smoke", "memory", "quit-frame": sequence = [mode]
         case "cold-static": sequence = ["static"]
         case "cold-dynamic": sequence = ["dynamic"]
         case "files": sequence = (0..<30).flatMap { _ in ["static-save","dynamic-save"] }
@@ -339,7 +381,7 @@ final class DeviceProbe: NSObject {
         record("interactive \(micros())")
         if current == "escape-select" { escape(); return }
         let top = CGPoint(x: stimulus.rect.minX, y: stimulus.rect.maxY)
-        let end = CGPoint(x: stimulus.rect.maxX, y: top.y - CGFloat(Grid.height)/stimulus.scale)
+        let end = CGPoint(x: stimulus.rect.maxX, y: top.y - CGFloat(mode == "editor" ? 1080 : Grid.height)/stimulus.scale)
         for (type,point) in [(NSEvent.EventType.leftMouseDown,top),(.leftMouseDragged,end),(.leftMouseUp,end)] {
             let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
@@ -354,7 +396,7 @@ final class DeviceProbe: NSObject {
         let key = NSEvent.keyEvent(with: .keyDown, location: end, modifierFlags: save ? [.command] : [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
             context: nil, characters: save ? "s" : "\r", charactersIgnoringModifiers: save ? "s" : "\r",
-            isARepeat: false, keyCode: save ? 1 : 36)!
+            isARepeat: false, keyCode: mode == "editor" ? 14 : (save ? 1 : 36))!
         if save { _ = view.performKeyEquivalent(with: key) } else { view.keyDown(with: key) }
     }
 
@@ -406,6 +448,11 @@ final class DeviceProbe: NSObject {
     private func answer(_ message: String) {
         if message == "receiver ready" { next(); return }
         record(message)
+        if mode == "editor" {
+            if message == "edited_paste_ok" { sample(); record("editor_complete") }
+            quit()
+            return
+        }
         guard message.hasPrefix("read "), saveURL != nil || message.contains(" paste "),
               current.hasPrefix("dynamic") || message.contains(" marker 0") else { quit(); return }
         advance()
@@ -444,6 +491,18 @@ private func receive() {
             do {
                 let fields = command.split(separator: " ", maxSplits: 1)
                 guard fields.count == 2 else { throw ScreenError.frame }
+                if fields[0] == "edited" {
+                    let input = fields[1].split(separator: " ", maxSplits: 1)
+                    guard input.count == 2, let count = Int(input[0]), count == board.changeCount,
+                          let data = board.data(forType: .png), count == board.changeCount,
+                          data == (try Data(contentsOf: URL(fileURLWithPath: String(input[1])))),
+                          count == board.changeCount, app.sendAction(#selector(NSText.paste(_:)), to: view, from: nil),
+                          let image = view.image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                          image.width == 1920, image.height == 1080, board.changeCount == count
+                        else { throw ScreenError.frame }
+                    record("edited_paste_ok")
+                    return
+                }
                 if fields[0] == "file" {
                     let file = URL(fileURLWithPath: String(fields[1]))
                     let marker = try Grid.decode(Data(contentsOf: file))
@@ -475,11 +534,12 @@ private func receive() {
 enum BridgeHarness {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--receive-grid" { receive(); return }
-        precondition(capture_api_version() == 65536)
+        precondition(capture_api_version() == 65537)
         precondition(MemoryLayout<CaptureInput>.size == 48 && MemoryLayout<CaptureInput>.alignment == 8)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
         try coordinateTests()
+        try editorTests()
         try drainInFlight()
         for _ in 0..<2 { try runWorker() }
         precondition(capture_budget_used() == 0)

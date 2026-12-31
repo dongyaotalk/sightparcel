@@ -54,3 +54,13 @@ final class CaptureWorker {
         onClose = nil
     }
 }
+
+extension CaptureWorker {
+    func enqueue<T>(_ job: @escaping (Bridge) throws -> T,
+                            _ callback: @escaping (Result<T,Error>) -> Void) {
+        guard submit({ bridge in
+            let result = Result { try job(bridge.get()) }
+            DispatchQueue.main.async { callback(result) }
+        }) else { callback(.failure(CaptureFailure(13))); return }
+    }
+}
