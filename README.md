@@ -2,7 +2,7 @@
 
 **Capture what you see. Keep it reusable.** · [简体中文](docs/README.zh-CN.md)
 
-SightParcel is a lightweight, local-first desktop capture tool in development. The first goal is to select a region on one display and paste the exact pixels into another application. Saving a PNG should be just as direct. The Rust editor can edit annotations in memory. File commands can render them from an editable copy. Drawing controls and floating pins are planned.
+SightParcel is a lightweight, local-first desktop capture tool in development. The first goal is to select a region on one display and paste the exact pixels into another application. Saving a PNG should be just as direct. On macOS, press **E** after selecting a region to draw rectangles, lines, arrows and pen strokes. The [native editor](hosts/macos/README.md#annotate) and file commands share the Rust renderer. Floating pins are planned.
 
 **Development · 0.1.0-dev**
 
@@ -12,7 +12,7 @@ This repository implements the headless Rust libraries (`sightparcel-core`, `sig
 
 1. Trigger capture explicitly, then select a region or cancel.
 2. Copy the selection or save a new PNG. Everyday capture works locally, without an account.
-3. Choose an editable copy only when you want to preserve the selection and edit history. Review flattened pixels before sharing.
+3. Choose an editable copy only when you want to preserve the selection and annotation layers. Review flattened pixels before sharing.
 
 Native hosts own permissions, windows and the clipboard. The [Rust core](crates/capture-core/src/lib.rs) handles pixel operations and bounded edit history. The design separates these from the optional [CaptureArtifact format](docs/architecture.md#captureartifact-01).
 
