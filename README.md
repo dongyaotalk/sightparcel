@@ -2,45 +2,55 @@
 
 **Capture what you see. Keep it reusable.** · [简体中文](docs/README.zh-CN.md)
 
-SightParcel is a lightweight, local-first desktop capture tool in development. The first goal is to select a region on one display and paste the exact pixels into another application. Saving a PNG should be just as direct. On macOS, press **E** after selecting a region to draw rectangles, lines, arrows and pen strokes in the [native editor](hosts/macos/README.md#annotate), or press **P** (and **⌘P** in the editor, or **Pin from Clipboard** from the menu) to open [AppKit floating pins](hosts/macos/README.md#floating-pins) backed by the shared Rust renderer and pin board. Windows floating pins remain planned.
+SightParcel is a lightweight, local-first desktop capture tool in development, combining a safe Rust pixel/artifact core with native desktop hosts. Everyday capture copies or saves exact PNG pixels locally with no account, cloud sync, or background screen polling.
 
-**Development · 0.1.0-dev**
+**Development · 0.1.0-dev · [R01 Source Preview Report](docs/release/preview-report.md)**
 
-This repository implements the headless Rust libraries (`sightparcel-core`, `sightparcel-artifact`), the explicit file CLI (`sightparcel-cli`), the `CaptureArtifact 0.1` schema checks and the single-display macOS host (`sightparcel-ffi` + AppKit). There is no packaged installer, signed release or public download yet. See the [platform matrix](docs/platform-support.md) for what has been verified.
+> **Preview scope:** The [R01 developer preview](docs/release/preview-report.md) is approved as a **macOS Intel (`x86_64`) single-platform source preview only** (`GO` for headless Rust/CLI and macOS Intel source checkouts; `NO-GO` for full multi-platform release, signed/packaged binaries, physical Apple Silicon GUI, Windows, and Linux). There is no installer, signed download, or public release yet. See the [platform matrix](docs/platform-support.md) and [Decision 0011](docs/decisions/0011-preview-gates.md).
 
-The [display core](docs/decisions/0010-mixed-display-contract.md) combines synthetic frames at different scales and samples verified sRGB pixels, and the file tools understand composite sources. On macOS, [Decision 0010b](docs/decisions/0010b-macos-display.md) connects ABI 1.3 display mapping and explicit canonical **C** / **⇧C** (`#RRGGBB` / `rgb(r, g, b)`) text clipboard copying on verified or converted SDR frames while refusing exact color claims on untagged `assumed_srgb` captures and narrowing live capture to the active unrotated display until physical multi-monitor timing is verified. Windows interactive color picking and multi-display capture remain planned.
+## Synthetic macOS preview
 
-On macOS, the selection window can display the original sRGB frame directly at native scale. The [Intel comparison](docs/development/benchmark.md#macos-selection-preview) measures selection readiness and paste separately. Saved and copied images keep their original pixel dimensions.
+Rendered strictly from SightParcel's real macOS AppKit views and Rust PNG encoder over an original synthetic geometry sheet (zero live desktop pixels; see [screenshot provenance](docs/screenshots/README.md)):
 
-## The intended workflow
+![SightParcel macOS region selection overlay on a synthetic geometry study sheet](docs/screenshots/macos-capture.png)
 
-1. Trigger capture explicitly, then select a region or cancel.
-2. Copy the selection or save a new PNG. Everyday capture works locally, without an account.
-3. Choose an editable copy only when you want to preserve the selection and annotation layers. Review flattened pixels before sharing.
+![SightParcel macOS annotation editor and floating pin board on a synthetic geometry study sheet](docs/screenshots/macos-pin.png)
 
-Native hosts own permissions, windows and the clipboard. The [Rust core](crates/capture-core/src/lib.rs) handles pixel operations and bounded edit history. The design separates these from the optional [CaptureArtifact format](docs/architecture.md#captureartifact-01).
+## Capability status
 
-## Render a local file
+| Area | Status in `0.1.0-dev` | Details |
+| --- | --- | --- |
+| Headless Rust core, PNG writer, `CaptureArtifact 0.1` & CLI | Verified (source) | Safe Rust (`#![forbid(unsafe_code)]`), bounded memory ledger, JSON Schema, [stdlib Python reader](docs/protocol/consumer-guide.md) |
+| macOS Intel (`x86_64`) host | Verified single-display synthetic preview (source) | Active-display capture, direct native-scale sRGB preview, copy/save PNG, **E** native editor (`1–4`, undo/redo, reopen, `Review Share…`), **P** / **⌘P** floating pins (12-pin / 192 MiB sub-budget, shared views, clipboard pin), explicit **C** / **⇧C** canonical HEX/RGB text clipboard (refused on `assumed_srgb`) |
+| macOS Apple Silicon (`arm64`) | Build & headless harnesses on CI only (`NO-GO` GUI) | Native `mac_arm64` CI build/tests; physical GUI unverified |
+| Windows 11 x64 / Linux | Unimplemented (`NO-GO`) | `T02w`–`T09c` (Windows) and `T14` (Linux) remain planned; `fs_windows` tests headless artifact/CLI only |
+| Optional extensions & binaries | Excluded (`NO-GO`) | No scrolling capture, ZIP container, offline OCR, recording, HDR preservation, or signed installers |
 
-Use `cargo run --locked -p sightparcel-cli -- export-image input.capart visible.png` to paint rectangles, lines, arrows and pen strokes into a fresh cropped PNG. Use `share input.capart visible.capart` to publish a verified flattened copy. An editable directory can retain hidden layers and uncropped pixels. See the [reader example](docs/protocol/consumer-guide.md).
+## Build, permissions and privacy
 
-## Check a checkout
+- **Build & test from source**: Install Git, Python 3.11+ and rustup with the [pinned toolchain](rust-toolchain.toml). Run `bash scripts/check.sh` (or `pwsh -File scripts/check.ps1` on Windows) from the repository root, and `bash scripts/build_macos.sh --target x86_64-apple-darwin --run-tests` on Intel macOS (see [macOS host guide](hosts/macos/README.md) and [check commands](scripts/README.md)).
+- **Permissions**: On macOS, SightParcel checks Screen Recording access only after an explicit user trigger (`⌃⌥S` or status menu) and never requests Accessibility, Input Monitoring, login items, or network access. Idle CPU and background polling stay at zero.
+- **Limitations**: Live macOS capture currently narrows to the active unrotated display under the pointer; macOS 15 untagged `assumed_srgb` captures disclose the assumption and refuse exact **C** / **⇧C** color claims (`SP_COLOR`). See [benchmark observations](docs/development/benchmark.md) and [user-flow record](docs/development/user-flow.md).
 
-Install Git, Python 3.11+ and rustup with the [pinned toolchain](rust-toolchain.toml). From the repository root, run either command for your system.
+## PNG vs. CaptureArtifact 0.1
+
+1. Trigger capture explicitly, drag a region, then press **Return** to copy PNG or **⌘S** to save a new PNG without overwriting existing files. Press **Esc** before commit to cancel cleanly.
+2. Press **E** to annotate (rectangle, line, arrow, pen), or **P** to pin the selection above normal windows (full-frame memory is released before editing or pinning).
+3. Save an editable `.capart` copy (**⌘S** in the editor) only when you want to retain the immutable source selection and editable layers for later reopening; use **Review Share…** or `sightparcel-cli share` to verify flattened pixels before sharing. `CaptureArtifact 0.1` is an unfrozen development format ([protocol](docs/protocol/capture-artifact.md), [interoperability](docs/development/interoperability.md)).
 
 ```sh
-bash scripts/check.sh
+cargo run --locked -p sightparcel-cli -- export-image input.capart visible.png
+cargo run --locked -p sightparcel-cli -- share input.capart visible.capart
 ```
 
-```powershell
-pwsh -File scripts/check.ps1
-```
+## Reference acknowledgment and license
 
-The Rust workspace tests cover the core pixel/session contract, ordinary PNG output, `CaptureArtifact 0.1` directories and `sightparcel-cli`. The Python suite exercises the merge policy, task contract, fixture generator and JSON Schema validator. [Check commands](scripts/README.md) include the separate dependency audit and `--bootstrap-schema`.
+SightParcel is an original [MIT-licensed](LICENSE) project ([notices](NOTICE.md)). External reference repositories (`MrTangLuyao/sniplite`, `hpcex/sniplite_mod`, `MMFoundation/OhMyShot`, `sw33tLie/macshot`) are kept strictly outside this repository as read-only behavioral and measurement references with zero copied or transplanted source code or assets; see [THIRD_PARTY.md](THIRD_PARTY.md) for the complete reference and Cargo dependency ledger.
 
 ## Project guide
 
-- [Product](docs/product.md) · [Architecture](docs/architecture.md) · [Decision record](docs/decisions/0001-project-boundaries.md)
-- [Roadmap](docs/roadmap.md) · [Device acceptance](docs/development/acceptance.md) · [CI policy](docs/development/ci-policy.md)
-- [Contributing](CONTRIBUTING.md) · [Issue and PR workflow](WORKFLOW.md) · [Security](SECURITY.md)
-- [Changelog](CHANGELOG.md) · [MIT license](LICENSE) · [Notices](NOTICE.md) · [Reference sources](THIRD_PARTY.md)
+- [R01 Preview Report](docs/release/preview-report.md) · [Platform Matrix](docs/platform-support.md) · [Decision 0011](docs/decisions/0011-preview-gates.md)
+- [Product](docs/product.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md)
+- [Device Acceptance](docs/development/acceptance.md) · [Benchmarks](docs/development/benchmark.md) · [User Flow](docs/development/user-flow.md) · [Interoperability](docs/development/interoperability.md) · [CI Policy](docs/development/ci-policy.md)
+- [macOS Host Guide](hosts/macos/README.md) · [Contributing](CONTRIBUTING.md) · [Workflow](WORKFLOW.md) · [Security](SECURITY.md)
+- [Changelog](CHANGELOG.md) · [MIT License](LICENSE) · [Notices](NOTICE.md) · [Reference Sources](THIRD_PARTY.md)

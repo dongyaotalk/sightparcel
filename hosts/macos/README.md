@@ -1,6 +1,6 @@
 # SightParcel for macOS
 
-This is a development build for one unrotated SDR display. See [device evidence](../../docs/development/macos-first-capture.md) before assuming support. No login item, background capture, system key monitor or network service is installed.
+This is a development build for one unrotated SDR display. See [device evidence](../../docs/development/macos-first-capture.md) and the [R01 single-platform source preview report](../../docs/release/preview-report.md) before assuming support. No login item, background capture, system key monitor or network service is installed.
 
 ## Build and test
 

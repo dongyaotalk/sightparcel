@@ -1,6 +1,6 @@
 # CaptureArtifact 0.1 protocol (development)
 
-`CaptureArtifact 0.1` is SightParcel's development directory format for local editable captures and verified flattened shares. It is not frozen for external long-term compatibility.
+`CaptureArtifact 0.1` is SightParcel's development directory format for local editable captures and verified flattened shares. It is **not frozen** for external long-term compatibility (`R01` leaves `artifact_format_frozen: false`; any `0.1 → 1.0` schema freeze and migration plan requires separate `R03` authorization; see [Decision 0011](../decisions/0011-preview-gates.md) and [interoperability](../development/interoperability.md)).
 
 ## Directory layout
 

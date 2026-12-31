@@ -197,3 +197,12 @@ This comparison covers menu injection on one scaled Intel Mac with the disclosed
 ### Retention on the direct path
 
 The [100-operation regression](acceptance.md#macos-selection-preview-regression) sampled the same process at each operation boundary. RSS was 88.43 MiB at cycle 20 and 91.52 MiB at cycle 100, an increase of 3.09 MiB. Every fourth sample from 40 through 100 was within 90.38–96.74 MiB. Physical footprint was 139.89 MiB at cycle 20, 140.84 MiB at 80 and 73.37 MiB at 100 after the planned three-second settling period. The final drop therefore includes delayed reclamation. The highest external RSS sample was 135.68 MiB. Periodic sampling can miss brief peaks.
+
+## R01 candidate build size and rehearsal summary (`5032ff47`)
+
+At baseline `5032ff470a658969bb15170153e63a2d0bc84993` on Intel macOS 15.8.5 (`24H350`, `x86_64`, 8 GiB, Xcode 26.3, SDK 26.2, Swift 6.2.4, Rust 1.100.1, `CARGO_BUILD_JOBS=1`):
+
+- Ordinary single-slice release executable `SightParcel.app/Contents/MacOS/SightParcel`: `3,034,744` bytes (`2.89 MiB`).
+- Local DEFLATE level-9 archive of `SightParcel.app` (including app and menu bar icons, unsigned development bundle): `2,734,746` bytes (`2.61 MiB`, within the `12 MiB` candidate Lite target).
+- `BridgeHarness` 100-cycle `64 × 48` pin open/zoom/opacity/close loop: `rss 319,836,160 → 321,359,872` bytes, `phys_footprint 145,002,496 → 146,210,816` bytes (`+1.15 MiB`), ending at `capture_budget_used() == 0`.
+- R01 offscreen/CLI synthetic rehearsal ([user-flow.md](user-flow.md)): Scenario A (`rev 1` crop, ABI 1.3 compose, 2 annotations, editable `.capart`, everyday PNG, floating pin + zero-copy shared duplicate) completed in `137.64 ms`; Scenario B (`reopen`, redraw arrow, `rev 2` `.capart`, PNG, flattened share, 2 divergent branches, and `composite-1` `.capart`) completed in `413.08 ms`; total `756.13 ms` with `0` errors. See [preview-report.md](../release/preview-report.md) for the consolidated R01 timing and resource envelope.
