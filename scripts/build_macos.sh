@@ -97,7 +97,7 @@ exe="$app/Contents/MacOS/SightParcel"
 "${swift[@]}" "$src/main.swift" "${ui[@]}" "${shared[@]}" "${link[@]}" -o "$exe"
 xcrun --sdk macosx clang -target "$triple" -isysroot "$sdk" -std=c11 -Wall -Wextra -Werror \
     -I crates/capture-ffi/include "$testdir/AbiHarness.c" "${link[@]}" -o "$out/AbiHarness"
-"${swift[@]}" -parse-as-library "${shared[@]}" "$testdir/BridgeHarness.swift" \
+"${swift[@]}" -parse-as-library "${shared[@]}" "$src/Overlay.swift" "$testdir/OverlayTests.swift" "$testdir/BridgeHarness.swift" \
     "$testdir/EditorTests.swift" "$testdir/PinTests.swift" "$testdir/CoordinateTests.swift" "$testdir/DisplayTests.swift" "$testdir/LifetimeTests.swift" "${link[@]}" -o "$out/BridgeHarness"
 for binary in "$exe" "$out/AbiHarness" "$out/BridgeHarness"; do
   file "$binary"
