@@ -10,6 +10,8 @@ This repository implements the headless Rust libraries (`sightparcel-core`, `sig
 
 The [display core](docs/decisions/0010-mixed-display-contract.md) combines synthetic frames at different scales and samples verified sRGB pixels, and the file tools understand composite sources. On macOS, [Decision 0010b](docs/decisions/0010b-macos-display.md) connects ABI 1.3 display mapping and explicit canonical **C** / **⇧C** (`#RRGGBB` / `rgb(r, g, b)`) text clipboard copying on verified or converted SDR frames while refusing exact color claims on untagged `assumed_srgb` captures and narrowing live capture to the active unrotated display until physical multi-monitor timing is verified. Windows interactive color picking and multi-display capture remain planned.
 
+On macOS, the selection window can display the original sRGB frame directly at native scale. The [Intel comparison](docs/development/benchmark.md#macos-selection-preview) measures selection readiness and paste separately. Saved and copied images keep their original pixel dimensions.
+
 ## The intended workflow
 
 1. Trigger capture explicitly, then select a region or cancel.
