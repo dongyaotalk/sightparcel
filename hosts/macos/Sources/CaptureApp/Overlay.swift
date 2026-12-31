@@ -2,7 +2,7 @@ import AppKit
 import QuartzCore
 
 enum Destination {
-    case copy, save
+    case copy, save, edit
 }
 
 final class Overlay: NSPanel {
@@ -124,7 +124,7 @@ final class SelectionView: NSView {
         border.frame = bounds
         border.path = drag.isEmpty ? nil : CGPath(rect: drag, transform: nil)
         let instructions = pixels.map { "\(Int($0.width)) × \(Int($0.height)) px" }
-            ?? "Drag to select   ·   Return to copy   ·   ⌘S to save   ·   Esc to cancel"
+            ?? "Drag to select   ·   E to edit   ·   Return to copy   ·   ⌘S to save   ·   Esc to cancel"
         let text = frozen.assumedSRGB
             ? "Assuming sRGB, colors may differ   ·   按 sRGB 处理，颜色可能有偏差   ·   " + instructions
             : instructions
@@ -161,6 +161,7 @@ final class SelectionView: NSView {
         guard pixels != nil else { return }
         let bar = NSStackView(views: [
             NSButton(title: "Cancel", target: self, action: #selector(dismiss)),
+            NSButton(title: "Edit", target: self, action: #selector(editSelection)),
             NSButton(title: "Save PNG…", target: self, action: #selector(saveSelection)),
             NSButton(title: "Copy", target: self, action: #selector(copySelection))
         ])
@@ -176,6 +177,7 @@ final class SelectionView: NSView {
         toolbar = bar
     }
 
+    @objc private func editSelection() { if let pixels { confirm?(pixels, .edit) } }
     @objc private func dismiss() { cancel?() }
     @objc private func saveSelection() { if let pixels { confirm?(pixels, .save) } }
     @objc private func copySelection() { if let pixels { confirm?(pixels, .copy) } }
@@ -183,6 +185,7 @@ final class SelectionView: NSView {
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 53: dismiss()
+        case 14 where !event.modifierFlags.contains(.command): editSelection()
         case 36, 76: copySelection()
         default: super.keyDown(with: event)
         }

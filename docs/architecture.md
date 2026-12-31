@@ -1,11 +1,11 @@
 # Architecture
 
-The three default headless members implement the [pixel and session contract](decisions/0003-core-pixel-contract.md), [ordinary PNG output](decisions/0003a-png-output.md), [CaptureArtifact 0.1 directory publication and validation](decisions/0004-capture-artifact-directory.md) and the [explicit file CLI](decisions/0005-artifact-cli.md). The macOS host uses the non-default [FFI member](../crates/capture-ffi/Cargo.toml) (with `sightparcel-artifact` default features disabled) for single-display selection. The [shared renderer and bounded history](decisions/0008-editable-annotations.md) support file editing without a host GUI. Native editing controls and other hosts remain planned.
+The three default headless members implement the [pixel and session contract](decisions/0003-core-pixel-contract.md), [ordinary PNG output](decisions/0003a-png-output.md), [CaptureArtifact 0.1 directory publication and validation](decisions/0004-capture-artifact-directory.md) and the [explicit file CLI](decisions/0005-artifact-cli.md). The macOS host uses the non-default [FFI member](../crates/capture-ffi/Cargo.toml) for single-display selection and [AppKit editing](decisions/0008b-macos-edit.md). It enables `directory` explicitly for local revisions. File commands and the native host share [one renderer and bounded history](decisions/0008-editable-annotations.md).
 
 | Owner | Responsibilities |
 | --- | --- |
 | Core · Rust | Safe geometry, checked buffers, pixel operations, commands, budgets, session state and cancellation. No I/O, native handles or UI. |
-| Artifact · Rust | Bounded PNG output first. Later add optional directory validation and explicit import/export. Use reviewed codecs and hash implementations. |
+| Artifact · Rust | Bounded PNG output, optional directory validation and explicit import/export. Use reviewed codecs and hash implementations. |
 | Native hosts | Windows Win32/DXGI and macOS AppKit/ScreenCaptureKit own frames, consent, overlay, clipboard and pins. UI work stays on the UI thread. |
 | CLI | Only explicit file operations. No implicit capture, execution of metadata or network fetch. |
 

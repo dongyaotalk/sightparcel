@@ -24,7 +24,16 @@ Products are under `target/macos/<rust-target>/`. Native tests link the C and Sw
 
 If the overlay says **Assuming sRGB**, macOS returned untagged DeviceRGB for an explicit SDR sRGB request. Colors may differ. Confirm only if this is acceptable, or press **Esc**. Avoid using this mode for precise color matching. See the [color and ownership decision](../../docs/decisions/0003m-macos-first-capture.md#frame-lifetime).
 
-The host does not retain an editing history. The OS and pasteboard owner determine the lifetime of copied data after transfer. A permission denial, stale capture or display change requires a fresh attempt.
+The OS and pasteboard owner determine the lifetime of copied data after transfer. A permission denial, stale capture or display change requires a fresh attempt.
+
+## Annotate
+
+After dragging a selection, click **Edit** or press **E**. Only the selected pixels enter the editor. To work from a file, use **Open Editable Copy…** in the status menu and select an editable `.capart` folder. Opening a file needs no screen access. Only one document can be open.
+
+- Press **1–4** for rectangle, line, arrow or pen. Pick a stroke color and width, then drag. The dashed guide disappears when Rust returns the finished image. Choose a layer in the pop-up to redraw it with the selected style or delete it. A new drag defaults to a new layer after a change.
+- **⌘Z** undoes and **⇧⌘Z** redoes up to 256 in-memory changes. Reopening starts with the saved layers and an empty undo history. **Esc** cancels the current drag, operation or share review. If the repaint was cancelled after an edit, use **Refresh**. Close the window to release its selection.
+- **⌘S** saves an editable copy. This can retain the selected source before cropping, hidden annotations and any supported local recognition data. OCR is unavailable in this version. Use a new local `.capart` path each time. A reopened document produces a new revision of the file you opened. Reopen a saved revision to continue from it.
+- **⌘C** copies the image. **⇧⌘S** exports PNG. For a flattened directory, use **Review Share…**, inspect all visible pixels and choose **Save Share…**. Return with **Back** to change the image and review again. This only writes a local copy. Visible sensitive information stays visible.
 
 ## Device verification
 
@@ -40,3 +49,7 @@ Build with the native test flag and the device opt-in described above. Read the 
 - Use `idle-long` for a 605-second observation with triggering disabled. Sample CPU time externally over the inner ten minutes.
 
 Run one mode at a time with fresh private destinations. Active capture modes take over the display and may replace the general pasteboard. They only admit the instrumented process's on-screen stimulus window. Missing identity or a pixel mismatch stops the trial.
+
+### T07b verification modes
+
+With the same test-only build, pass `--device-test editor-fixture <folder>` to open the synthetic 1920 × 1080 `grid.capart` prepared by the CLI from T01 grid frame 0. This mode uses no capture or clipboard. For an authorized live run use `--device-test editor <folder>` with both T01 1080p grid frames in a fresh private folder. This shows the isolated stimulus, captures the included window, checks every selected pixel and exercises the visible editor. It replaces the clipboard once and checks the PNG in the separate receiver. Both modes supply fresh destinations directly instead of driving system file panels. See [acceptance](../../docs/development/acceptance.md#t07b-macos-editor).

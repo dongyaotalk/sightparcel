@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 #define CAPTURE_MAJOR 1u
-#define CAPTURE_MINOR 0u
+#define CAPTURE_MINOR 1u
 typedef int32_t FfiStatus;
 enum {
     SP_OK = 0, SP_INVALID = 1, SP_VERSION = 2, SP_THREAD = 3, SP_CLOSED = 4,
@@ -45,10 +45,52 @@ FfiStatus capture_result_copy_png(CaptureSession *, const CaptureToken *, uint64
 FfiStatus capture_result_copy_rgba(CaptureSession *, const CaptureToken *, uint64_t generation,
                                    uint8_t *dst, uint64_t capacity, uint64_t *out);
 /* Pass only an explicit absolute UTF-8 PNG path in a controlled local parent.
-   No NUL or traversal. No replacement. One successful PNG copy arms the
+   No NUL or traversal. No replacement or output inside .capart folders. One successful PNG copy arms the
    clipboard exactly once. A capacity probe does not arm the token. */
 FfiStatus capture_save_png_new(CaptureSession *, const CaptureToken *, uint64_t generation,
                                const uint8_t *path, uint64_t len);
+/* 1.1 editing. 1.0 CaptureInput is unchanged. Start consumes the ingested
+   selection. Load accepts only an editable .capart directory. A document
+   survives end, but only one ticket can use it. Close between tickets.
+   Paths have the same rules as PNG. Keep every ancestor stable. */
+enum {
+    SP_RECT = 1, SP_LINE = 2, SP_ARROW = 3, SP_PEN = 4,
+    SP_UNDO = 5, SP_REDO = 6, SP_REMOVE = 7,
+    SP_EDITABLE = 0, SP_SHARE = 1
+};
+#define SP_APPEND UINT32_MAX
+typedef struct { int64_t x16, y16; } CapturePoint;
+typedef struct {
+    uint32_t abi_major, abi_minor, struct_size, command;
+    uint32_t index, rgba, width16, reserved;
+    uint64_t generation, version, count;
+} CaptureEdit;
+typedef struct {
+    uint64_t version, rgba_len;
+    uint32_t width, height, layers, assumed_srgb;
+} CaptureEditorInfo;
+FfiStatus capture_editor_start(CaptureSession *, const CaptureToken *, uint64_t generation,
+                               uint32_t assumed_srgb);
+FfiStatus capture_editor_load(CaptureSession *, const CaptureToken *, uint64_t generation,
+                              const uint8_t *path, uint64_t len);
+/* Borrow count points in top-left crop coordinates, units of 1/16 source px.
+   Two endpoints (opposite corners for rect), or 2..8192 pen points.
+   RGBA is 0xRRGGBBAA. SP_APPEND adds, otherwise redraw the visible layer
+   at the zero-based index with the same kind. No points for history/remove.
+   Use a fresh ticket after render. Render freezes that version, read its
+   straight sRGB via copy_rgba. Layers returns one byte per layer, hidden = 0. */
+FfiStatus capture_editor_apply(CaptureSession *, const CaptureToken *,
+                               const CaptureEdit *, const CapturePoint *points);
+FfiStatus capture_editor_render(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                uint32_t info_size, CaptureEditorInfo *out);
+FfiStatus capture_editor_layers(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                uint8_t *dst, uint64_t capacity, uint64_t *out);
+/* Use the reviewed render and version on this ticket. Editable writes a
+   new revision or a first artifact. Share writes a fresh flat local copy.
+   For PNG and clipboard use capture_prepare_png instead. */
+FfiStatus capture_editor_save(CaptureSession *, const CaptureToken *, uint64_t generation,
+                              uint64_t version, uint32_t kind, const uint8_t *path, uint64_t len);
+FfiStatus capture_editor_close(CaptureSession *);
 FfiStatus capture_session_end(CaptureSession *, const CaptureToken *, uint64_t generation);
 FfiStatus capture_session_close(CaptureSession *);
 FfiStatus capture_session_free(CaptureSession *);

@@ -20,10 +20,50 @@ static void *cancel(void *arg) {
     return NULL;
 }
 
+_Static_assert(sizeof(CapturePoint) == 16 && sizeof(CaptureEdit) == 56, "edit");
+_Static_assert(offsetof(CaptureEdit, generation) == 32 && offsetof(CaptureEdit, count) == 48, "edit fields");
+_Static_assert(sizeof(CaptureEditorInfo) == 32 && offsetof(CaptureEditorInfo, layers) == 24, "preview");
+
+static void editor(CaptureSession *s) {
+    CaptureToken *t = NULL;
+    assert(capture_cancel_token_new(s, 4, 5, &t) == SP_OK);
+    uint8_t raw[8*8*4] = {0};
+    CaptureInput d = {1, 1, sizeof d, 8, 8, 0, 4, 32, sizeof raw};
+    assert(capture_editor_load(s, t, 4, (const uint8_t *)"relative", 8) == SP_INVALID);
+    assert(capture_session_ingest_rgba(s, t, &d, raw) == SP_OK);
+    assert(capture_editor_start(s, t, 4, 0) == SP_OK);
+    CapturePoint points[] = {{16,16}, {112,112}};
+    CaptureEdit edit = {1, 1, sizeof edit, SP_ARROW, SP_APPEND, 0xff1122ff, 16, 0, 3, 0, 2};
+    assert(capture_editor_apply(s, t, &edit, points) == SP_STALE);
+    edit.generation = 4;
+    assert(capture_editor_apply(s, t, &edit, points) == SP_OK);
+    edit.count = 0;
+    edit.command = SP_UNDO;
+    edit.version = 1;
+    assert(capture_editor_apply(s, t, &edit, NULL) == SP_OK);
+    edit.version++;
+    edit.command = SP_REDO;
+    assert(capture_editor_apply(s, t, &edit, NULL) == SP_OK);
+    CaptureEditorInfo info;
+    assert(capture_editor_render(s, t, 4, sizeof info, &info) == SP_OK);
+    assert(info.version == 3 && info.layers == 1 && info.rgba_len == sizeof raw);
+    uint64_t n = 0;
+    assert(capture_editor_layers(s, t, 4, NULL, 0, &n) == SP_CAPACITY && n == 1);
+    assert(capture_editor_layers(s, t, 4, raw, 1, &n) == SP_OK && raw[0] == SP_ARROW);
+    assert(capture_result_copy_rgba(s, t, 4, raw, sizeof raw, &n) == SP_OK);
+    assert(n == sizeof raw && raw[(3*8+3)*4] == 255);
+    assert(capture_editor_save(s, t, 4, 3, SP_SHARE, NULL, 0) == SP_INVALID);
+    assert(capture_cancel_token_request(t) == SP_OK);
+    assert(capture_editor_layers(s, t, 4, raw, 1, &n) == SP_CANCELLED && n == 0);
+    assert(capture_session_end(s, t, 4) == SP_OK);
+    assert(capture_cancel_token_release(t) == SP_OK);
+    assert(capture_editor_close(s) == SP_OK);
+}
+
 int main(void) {
-    assert(capture_api_version() == 65536);
+    assert(capture_api_version() == 65537);
     CaptureSession *s = NULL;
-    assert(capture_session_new(1, 1, 48, &s) == SP_VERSION && !s);
+    assert(capture_session_new(1, 2, 48, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 47, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 48, &s) == SP_OK && s);
     CaptureToken *t = NULL;
@@ -79,6 +119,7 @@ int main(void) {
     assert(capture_session_end(s, t, 2) == SP_OK);
     assert(capture_cancel_token_release(t) == SP_OK);
     assert(capture_cancel_token_new(s, 3, 4, &t) == SP_STALE && !t);
+    editor(s);
     assert(capture_session_close(s) == SP_OK);
     assert(capture_session_free(s) == SP_OK);
     assert(capture_budget_used() == 0);

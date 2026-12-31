@@ -91,3 +91,19 @@ Run a separate 100-cycle retention series in one process. Repeat a static copy, 
 Run `cargo test --locked --release -p sightparcel-core --test work uhd_stack -- --nocapture`. The test constructs 4096 overlapping filled rectangles on a synthetic 3840 × 2160 canvas. The timer covers validation and rejection before mask or output allocation. It excludes fixture construction. The same layers on an interior 3 × 4 crop cost 49,152 candidate visits, 4096 fragment/tile pairs and 786,432 samples.
 
 On the Intel development machine, one optimized run with Rust 1.100.1 rejected the full stack in 1.134 ms. This is a single preflight observation. It provides no frame-rate or display latency evidence. The CLI regression separately checks exit 4 and absence of any output file.
+
+## T07b editor observations
+
+Record the worker's charged buffers separately from the process resident size and physical footprint. Compare at equivalent stages after closing each document. AppKit, the window server and allocator caches have distinct lifetimes. A zero ledger after close verifies release of charged buffers only. These short runs do not establish a steady-state performance result.
+
+On the Intel machine the ordinary single-slice release executable at `26bd660e` was 2,625,304 bytes. A local DEFLATE size check of the development app bundle was 994,345 bytes. The file-only synthetic run returned to zero charged bytes after each of two editor windows. The second close sampled 88,887,296 resident bytes and 20,750,336 physical footprint bytes. The test bundle includes extra instrumentation. No signing for distribution or packaging is implied.
+
+The separate single-window capture trial released its 5120 × 2880 frame before editing. The worker retained 8,294,400 charged bytes at selection handoff, exactly one 1920 × 1080 RGBA selection. The first document close returned the ledger to zero. After reopening, exporting and copying, the last sample retained 203,237 charged bytes, matching the PNG handed to the pasteboard. The worker drained on exit. The last sample preceded process exit and does not establish when the pasteboard releases its data.
+
+| Instrumented boundary | RSS (MiB) | Physical footprint (MiB) |
+| --- | ---: | ---: |
+| Selection handoff | 189.54 | 74.85 |
+| First editor close | 215.82 | 78.59 |
+| External paste verified | 234.01 | 77.70 |
+
+These are three samples from one process, including the dedicated stimulus window. Peak and steady-state use require separate measurements. The elevated RSS remains a follow-up. The 1080p dimensions describe the selected region of the larger capture frame.

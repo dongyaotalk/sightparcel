@@ -1,6 +1,8 @@
 //! Internal ABI. Safety contracts are shared with include/capture_ffi.h.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod editor;
+pub use editor::*;
 mod output;
 mod session;
 pub use output::*;
@@ -47,11 +49,11 @@ pub struct CaptureInput {
 
 #[no_mangle]
 pub extern "C" fn capture_api_version() -> u32 {
-    1 << 16
+    (1 << 16) | 1
 }
 
 fn version(major: u32, minor: u32, size: u32) -> Call {
-    if major != 1 || minor != 0 || size as usize != size_of::<CaptureInput>() {
+    if major != 1 || minor > 1 || size as usize != size_of::<CaptureInput>() {
         Err(VERSION)
     } else {
         Ok(())
