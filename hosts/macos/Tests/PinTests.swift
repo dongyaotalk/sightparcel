@@ -266,7 +266,7 @@ func pinTests() throws {
     print("Swift 12x4K provider release, 12-pin cap, hide lease release and shared view passed")
     fflush(stdout)
 
-    // 2. 6 independent 4K pins -> 192 MiB Rust sub-budget + 192 MiB Swift SharedPinImage inside 384 MiB global budget.
+    // 2. Together, six visible 4K pins use 199,065,600 source bytes and as many display bytes.
     let one4k = 3840 * 2160 * 4
     var raw4k = Data(count: one4k)
     var fourKIds = [UInt64]()
@@ -307,7 +307,7 @@ func pinTests() throws {
         withExtendedLifetime(freshCapture) {}
     }
 
-    // Closing one 4K pin frees a 192 MiB sub-budget slot -> pinning a new 4K selection recovers and succeeds!
+    // Closing one independent 4K pin returns 33,177,600 bytes to the source budget.
     var closedOne = false
     manager.closePin(fourKIds.removeFirst()) { _ in closedOne = true }
     waitMain { closedOne }
