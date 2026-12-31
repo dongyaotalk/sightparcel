@@ -141,3 +141,20 @@ On the same Intel Mac, source `f20060929365cb8c0febd6512346f4a1c05e274c` passed 
 The fixture used a newly generated 1920 × 1080 grid and a private pasteboard. The duplicate shared the same display buffer and the editor updated pin 1 in place with opacity 192. The exported PNG matched the earlier live output byte for byte by SHA-256. The worker drained with zero outstanding reservations. The live capture and external paste results above apply to `d2a3ba6`. This follow-up did not request a new screen frame or use the general pasteboard.
 
 Scope limits: injected AppKit events on one Intel 4K scaled display; no Apple Silicon device claim, no Windows UI claim, no multi-display seam test, and macOS WindowServer still governs exclusive full-screen spaces and system modal overlays. See [resource observations](benchmark.md#t08b-floating-pin-observations).
+
+## T09a display geometry, timing and color
+
+Run the following with the repository toolchain and the locked schema environment.
+
+```sh
+cargo test --locked -p sightparcel-core --test displays --test frame_timing
+cargo test --locked -p sightparcel-artifact --test directory composite
+cargo test --locked -p sightparcel-cli --test cli composite
+bash scripts/check.sh
+```
+
+- Compare numbered synthetic pixels at 100%, 125%, 150% and 200% scales, including negative origins, shared edges, gaps, rotations and one-pixel crops. Verify explicit resampling, peak reservations, release on failure, cancellation and stale topology rejection.
+- Inject monotonic acquisition intervals and optional system timestamps. Exercise moving numbered stripes, a static peer, pointer-only updates, missing or excessive skew and an explicit single-display fallback. Check exact sRGB strings and refusal for uncertain or transparent pixels.
+- Check `composite-1` with the Rust and Python readers. Reopen the editable source across a revision. Reject contradictory geometry, an unrelated capture token and nontransparent gaps. Compare exported and shared PNG bytes and ensure the share contains no segment map.
+
+These fixtures establish the [core contract](../decisions/0010-mixed-display-contract.md). Native multi-monitor capture, physical color accuracy, HDR conversion and device-specific timing tolerances remain unverified.

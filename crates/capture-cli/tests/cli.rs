@@ -586,3 +586,83 @@ fn animated_input_and_excessive_render_work_publish_nothing() {
     assert_eq!(code, 4, "{stderr}");
     assert!(!out.exists());
 }
+
+#[test]
+fn composite_export_preserves_pixels_but_share_strips_the_map() {
+    use sightparcel_core::display::{Color, Display, Frame, Plan, Resampling, Rotation, Scale};
+    use sightparcel_core::frame_timing::{FrameTime, Policy, Update};
+    let tmp = TempDir::new("composite");
+    let dir = tmp.path().join("source.capart");
+    let output = tmp.path().join("output.png");
+    let share = tmp.path().join("share.capart");
+    let budget = Budget::default();
+    let mut session = Session::default();
+    let cap = session.acquire().unwrap();
+    let display = |x| Display {
+        logical: Rect::new(x, -2, 1, 1).unwrap(),
+        scale: Scale::new(1, 1).unwrap(),
+        rotation: Rotation::R0,
+    };
+    let plan = Plan::new(
+        &cap,
+        &[display(-1), display(0)],
+        Rect::new(-1, -2, 2, 1).unwrap(),
+        Resampling::None,
+    )
+    .unwrap();
+    let frames = plan
+        .required_inputs()
+        .iter()
+        .map(|&(index, bounds)| Frame {
+            capture: cap.clone(),
+            index,
+            color: Color::VerifiedSrgb,
+            pixels: Pixels::from_rgba(
+                &budget,
+                bounds,
+                4,
+                &[index as u8, 20, 30, 255],
+                cap.cancellation(),
+            )
+            .unwrap(),
+            time: FrameTime {
+                start: 0,
+                end: 1,
+                stamp: None,
+                update: Update::Static,
+            },
+        })
+        .collect();
+    let selection = plan.compose(&session, frames, Policy::StaticOnly).unwrap();
+    session.acquired(&cap).unwrap();
+    let op = session.prepare(&cap).unwrap();
+    let prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::Composite {
+            artifact_id: UuidV4::from_random_bytes([1; 16]),
+            revision_id: UuidV4::from_random_bytes([2; 16]),
+            selection: &selection,
+        },
+    )
+    .unwrap();
+    commit_directory(&mut session, &prepared, &dir).unwrap();
+    let input = dir.to_str().unwrap();
+    assert_eq!(run_cli(&["validate", input]).0, EXIT_OK);
+    for (command, path) in [("export-image", &output), ("share", &share)] {
+        let (code, _, err) = run_cli(&[command, input, path.to_str().unwrap()]);
+        assert_eq!(code, EXIT_OK, "{err}");
+    }
+    let (manifest, flat) =
+        sightparcel_artifact::read_canvas(&share, &budget, &Cancellation::default()).unwrap();
+    assert_eq!(manifest.kind, ArtifactKind::FlattenedShare);
+    assert!(manifest.source.is_none() && manifest.required_features.is_empty());
+    assert!(!fs::read_to_string(share.join("manifest.json"))
+        .unwrap()
+        .contains("composite"));
+    assert_eq!(flat.bytes(), &[0, 20, 30, 255, 1, 20, 30, 255]);
+    assert_eq!(
+        fs::read(output).unwrap(),
+        fs::read(share.join(&manifest.resources[0].path)).unwrap()
+    );
+}

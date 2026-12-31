@@ -576,3 +576,162 @@ fn revisions_preserve_source_bytes_and_fork_without_overwriting() {
         );
     }
 }
+
+fn write_composite(dir: &Path, b: &Budget) -> Manifest {
+    use sightparcel_core::display::{Color, Display, Frame, Plan, Resampling, Rotation, Scale};
+    use sightparcel_core::frame_timing::{FrameTime, Policy, Update};
+    let mut session = Session::default();
+    let capture = session.acquire().unwrap();
+    let displays = [
+        Display {
+            logical: Rect::new(-251, -9, 1, 1).unwrap(),
+            scale: Scale::new(1, 1).unwrap(),
+            rotation: Rotation::R0,
+        },
+        Display {
+            logical: Rect::new(-249, -9, 1, 1).unwrap(),
+            scale: Scale::new(2, 1).unwrap(),
+            rotation: Rotation::R90,
+        },
+    ];
+    let plan = Plan::new(
+        &capture,
+        &displays,
+        Rect::new(-251, -9, 3, 1).unwrap(),
+        Resampling::Nearest,
+    )
+    .unwrap();
+    let frames = plan
+        .required_inputs()
+        .iter()
+        .map(|&(index, bounds)| Frame {
+            capture: capture.clone(),
+            index,
+            pixels: sample_pixels(
+                b,
+                bounds,
+                &[index as u8 + 1, 2, 3, 255].repeat(bounds.rgba_len().unwrap() / 4),
+            ),
+            color: if index == 0 {
+                Color::AssumedSrgb
+            } else {
+                Color::VerifiedSrgb
+            },
+            time: FrameTime {
+                start: 12003450,
+                end: 12003456,
+                stamp: None,
+                update: Update::Static,
+            },
+        })
+        .collect();
+    let selection = plan.compose(&session, frames, Policy::default()).unwrap();
+    let spec = || ArtifactSpec::Composite {
+        artifact_id: UuidV4::from_random_bytes([1; 16]),
+        revision_id: UuidV4::from_random_bytes([2; 16]),
+        selection: &selection,
+    };
+    let mut other = Session::default();
+    let unrelated = other.acquire().unwrap();
+    other.acquired(&unrelated).unwrap();
+    let wrong_op = other.prepare(&unrelated).unwrap();
+    assert!(matches!(
+        prepare_directory(&mut other, &wrong_op, spec()),
+        Err(Error::Core(CoreError::Stale))
+    ));
+    session.acquired(&capture).unwrap();
+    let op = session.prepare(&capture).unwrap();
+    let prepared = prepare_directory(&mut session, &op, spec()).unwrap();
+    commit_directory(&mut session, &prepared, dir).unwrap();
+    prepared.manifest().clone()
+}
+
+#[test]
+fn composite_preserves_local_map_and_gap_through_revision() {
+    use sightparcel_artifact::{prepare_revision, read_canvas, Revision};
+    let root = TempRoot::new("composite");
+    let dir = root.path().join("orig.capart");
+    let b = Budget::default();
+    let m = write_composite(&dir, &b);
+    let (loaded, pixels) = read_canvas(&dir, &b, &Cancellation::default()).unwrap();
+    assert_eq!(m, loaded);
+    assert_eq!(m.required_features, ["composite-1"]);
+    assert_eq!(
+        m.source.as_ref().unwrap().conversion_confidence,
+        ConversionConfidence::AssumedSrgb
+    );
+    assert_eq!(pixels.bounds(), Rect::new(0, 0, 6, 2).unwrap());
+    assert_eq!(pixels.sample(2, 1).unwrap(), [0; 4]);
+    assert_eq!(pixels.sample(4, 1).unwrap(), [2, 2, 3, 255]);
+    let bytes = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    for forbidden in [
+        "-251",
+        "-249",
+        "1200345",
+        "epoch",
+        "generation",
+        "display_id",
+    ] {
+        assert!(!bytes.contains(forbidden));
+    }
+    let mut session = Session::default();
+    let cap = session.acquire().unwrap();
+    session.acquired(&cap).unwrap();
+    let op = session.prepare(&cap).unwrap();
+    let next = Revision {
+        id: UuidV4::from_random_bytes([3; 16]),
+        branch: None,
+        crop: Rect::new(1, 0, 4, 1).unwrap(),
+        annotations: vec![],
+    };
+    let revision = prepare_revision(&mut session, &op, &dir, &m, next, &b).unwrap();
+    let output = root.path().join("revision.capart");
+    commit_directory(&mut session, &revision, &output).unwrap();
+    let new = validate_directory(&output, &b, &Cancellation::default()).unwrap();
+    assert_eq!(new.source, m.source);
+    assert_eq!(new.required_features, m.required_features);
+    assert_eq!(new.resources[0].sha256, m.resources[0].sha256);
+}
+
+#[test]
+fn composite_rejects_bad_declarations_and_pixels_in_claimed_gap() {
+    let root = TempRoot::new("bad-map");
+    let dir = root.path().join("orig.capart");
+    let b = Budget::default();
+    let mut m = write_composite(&dir, &b);
+    let json = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    for (before, after) in [
+        ("\"composite-1\"", ""),
+        ("\"index\":1", "\"index\":0"),
+        ("\"index\":0", "\"index\":0,\"hardware_id\":67"),
+        ("\"rotation\":90", "\"rotation\":45"),
+        ("\"scale_den\":1", "\"scale_den\":0"),
+        ("\"nearest\"", "\"none\""),
+        ("\"nearest\"", "\"unknown\""),
+        ("\"resampled_composite\"", "\"same_density_composite\""),
+        ("\"x\":4", "\"x\":1"),
+        ("\"x\":4", "\"x\":5"),
+    ] {
+        let bad = json.replacen(before, after, 1);
+        assert_ne!(bad, json);
+        assert!(
+            matches!(
+                Manifest::parse_and_validate(bad.as_bytes(), &b),
+                Err(Error::InvalidManifest(_))
+            ),
+            "{before} -> {after}"
+        );
+    }
+    // Move a segment into the gap. Geometry and PNG hashes are still valid,
+    // but the newly uncovered right column actually contains opaque pixels.
+    let map = m.source.as_mut().unwrap().composite.as_mut().unwrap();
+    map.segments[1].dest = Rect::new(3, 0, 2, 2).unwrap();
+    m.required_features.push("future-feature".into());
+    m.validate_semantics().unwrap();
+    fs::write(dir.join("manifest.json"), m.to_json_bytes().unwrap()).unwrap();
+    assert!(matches!(
+        validate_directory(&dir, &b, &Cancellation::default()),
+        Err(Error::InvalidManifest(_))
+    ));
+    assert_eq!(b.used(), 0);
+}

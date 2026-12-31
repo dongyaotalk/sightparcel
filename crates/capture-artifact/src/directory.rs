@@ -32,6 +32,12 @@ pub struct DerivedResourceSpec<'a> {
 }
 
 pub enum ArtifactSpec<'a> {
+    /// First revision from a validated multi-display selection.
+    Composite {
+        artifact_id: UuidV4,
+        revision_id: UuidV4,
+        selection: &'a sightparcel_core::display::Selection,
+    },
     Editable {
         artifact_id: UuidV4,
         revision_id: UuidV4,
@@ -85,7 +91,12 @@ pub fn prepare_directory(
     op: &Operation,
     spec: ArtifactSpec<'_>,
 ) -> Result<PreparedArtifact, Error> {
+    let ownership = match &spec {
+        ArtifactSpec::Composite { selection, .. } => selection.check_capture(session),
+        _ => Ok(()),
+    };
     prepare(session, op, || {
+        ownership?;
         let cancel = op.cancellation();
         let mut blobs: BTreeMap<String, PreparedBlob> = BTreeMap::new();
         let mut total_encoded = 0u64;
@@ -147,6 +158,7 @@ pub fn prepare_directory(
                     kind: ArtifactKind::Editable,
                     required_features,
                     source: Some(SourceInfo {
+                        composite: None,
                         resource_id: source_id,
                         bounds: source_pixels.bounds(),
                         conversion_confidence,
@@ -156,6 +168,48 @@ pub fn prepare_directory(
                     resources,
                 };
                 (budget, manifest)
+            }
+            ArtifactSpec::Composite {
+                artifact_id,
+                revision_id,
+                selection,
+            } => {
+                use sightparcel_core::display::Color;
+                let conversion_confidence = match selection.color() {
+                    Color::VerifiedSrgb => ConversionConfidence::Verified,
+                    Color::ConvertedToSrgb => ConversionConfidence::Converted,
+                    Color::AssumedSrgb => ConversionConfidence::AssumedSrgb,
+                    Color::Unknown => return Err(Error::UnsupportedColorSpace),
+                };
+                let pixels = selection.pixels();
+                let (hash, len) = encode_and_store(pixels, cancel, &mut blobs, &mut total_encoded)?;
+                let bounds = pixels.bounds();
+                let manifest = Manifest {
+                    artifact_id,
+                    revision_id,
+                    revision: 1,
+                    kind: ArtifactKind::Editable,
+                    required_features: vec!["composite-1".into()],
+                    source: Some(SourceInfo {
+                        resource_id: "source".into(),
+                        bounds,
+                        conversion_confidence,
+                        composite: Some(selection.mapping().clone()),
+                    }),
+                    crop: bounds,
+                    annotations: Vec::new(),
+                    resources: vec![ResourceEntry {
+                        id: "source".into(),
+                        role: ResourceRole::Source,
+                        path: format!("resources/{hash}.png"),
+                        sha256: hash,
+                        byte_length: len,
+                        width: bounds.width(),
+                        height: bounds.height(),
+                        derivation: None,
+                    }],
+                };
+                (pixels.budget().clone(), manifest)
             }
             ArtifactSpec::FlattenedShare {
                 artifact_id,
@@ -563,6 +617,14 @@ fn inspect_directory(
     };
 
     // 5. Hash and decode the SAME bounded bytes for every resource under Budget.
+    let source_coverage = manifest.source.as_ref().and_then(|source| {
+        let map = source.composite.as_ref()?;
+        let entry = manifest
+            .resources
+            .iter()
+            .find(|res| res.id == source.resource_id)?;
+        Some((&entry.sha256, crate::composite::Coverage::new(map)))
+    });
     let mut loaded_pixels = None;
     for (sha256, (expected_len, expected_w, expected_h)) in expected_hashes {
         cancel.check()?;
@@ -584,7 +646,11 @@ fn inspect_directory(
         if digest != sha256 {
             return Err(Error::ResourceMismatch);
         }
-        let (w, h) = verify_png_resource(&buf, budget, cancel)?;
+        let coverage = source_coverage
+            .as_ref()
+            .filter(|(hash, _)| **hash == sha256)
+            .map(|(_, c)| c);
+        let (w, h) = verify_png_resource(&buf, budget, cancel, coverage)?;
         if (w, h) != (expected_w, expected_h) {
             return Err(Error::ResourceMismatch);
         }

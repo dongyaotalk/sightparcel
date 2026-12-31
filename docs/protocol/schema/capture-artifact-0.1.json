@@ -116,6 +116,37 @@
         }
       }
     },
+    "positive_u32": {
+      "type": "integer", "minimum": 1, "maximum": 4294967295
+    },
+    "segment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "source_rect_px", "dest_rect_px", "rotation", "scale_num", "scale_den", "resampling"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0, "maximum": 31 },
+        "source_rect_px": { "$ref": "#/definitions/rect" },
+        "dest_rect_px": { "$ref": "#/definitions/rect" },
+        "rotation": { "type": "integer", "enum": [0, 90, 180, 270] },
+        "scale_num": { "$ref": "#/definitions/positive_u32" },
+        "scale_den": { "$ref": "#/definitions/positive_u32" },
+        "resampling": { "type": "string", "enum": ["none", "nearest"] }
+      }
+    },
+    "composite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mapping", "scale_num", "scale_den", "segments"],
+      "properties": {
+        "mapping": { "type": "string", "enum": ["same_density_composite", "resampled_composite"] },
+        "scale_num": { "$ref": "#/definitions/positive_u32" },
+        "scale_den": { "$ref": "#/definitions/positive_u32" },
+        "segments": {
+          "type": "array", "minItems": 2, "maxItems": 32,
+          "items": { "$ref": "#/definitions/segment" }
+        }
+      }
+    },
     "source": {
       "type": "object",
       "additionalProperties": false,
@@ -135,6 +166,7 @@
         "color_space": {
           "const": "srgb_straight_rgba8"
         },
+        "composite": { "$ref": "#/definitions/composite" },
         "conversion_confidence": {
           "type": "string",
           "enum": ["verified", "assumed_srgb", "converted"]

@@ -88,7 +88,7 @@ impl Session {
         Ok(capture)
     }
 
-    fn validate(&self, capture: &Capture) -> Result<(), Error> {
+    pub(crate) fn validate(&self, capture: &Capture) -> Result<(), Error> {
         if capture.generation != self.generation
             || capture.epoch != self.epoch
             || !self
