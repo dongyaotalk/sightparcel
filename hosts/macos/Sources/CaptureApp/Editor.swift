@@ -6,6 +6,8 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private let worker: CaptureWorker
     private let next: () -> (UInt64, UInt64)?
     private let finished: (Error?) -> Void
+    var onPinned: ((PinSnapshot, SharedPinImage, Bool) -> Void)?
+    private(set) var replacePinId: UInt64?
     private var active: Ticket?
     private var cancelled = false
     private var closing = false
@@ -33,6 +35,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private let undoButton = NSButton()
     private let redoButton = NSButton()
     private let removeButton = NSButton()
+    private let pinButton = NSButton()
     private let options = NSStackView()
     private let actions = NSStackView()
     private let review = NSStackView()
@@ -103,7 +106,8 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         row(options, [tools, colors, widths, layers, button(removeButton, "Delete", #selector(removeLayer)),
                       button(undoButton, "Undo", #selector(undoEdit)),
                       button(redoButton, "Redo", #selector(redoEdit))])
-        row(actions, [button(NSButton(), "Save Editable Copy…", #selector(saveEditable)),
+        row(actions, [button(pinButton, "Pin", #selector(pinImage)),
+                      button(NSButton(), "Save Editable Copy…", #selector(saveEditable)),
                       button(NSButton(), "Review Share…", #selector(reviewShare)),
                       button(NSButton(), "Export PNG…", #selector(saveImage)),
                       button(NSButton(), "Copy Image", #selector(copyImage))])
@@ -236,10 +240,48 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     }
 
     func open(_ url: URL) {
+        replacePinId = nil
+        pinButton.title = "Pin"
         run(nil, { bridge, t in
             try bridge.openDocument(t, url)
             return try bridge.preview(t)
         }, done: loaded)
+    }
+
+    func startFromPin(_ pinId: UInt64, closePin: Bool) {
+        replacePinId = closePin ? nil : pinId
+        pinButton.title = closePin ? "Pin" : "Update Pin"
+        run(nil, { bridge, t in
+            try bridge.reeditPin(t, pinId: pinId, closePin: closePin)
+            return try bridge.preview(t)
+        }, done: loaded)
+    }
+
+    @objc func pinImage() {
+        pinCurrent()
+    }
+
+    func pinCurrent(completion: ((Result<PinSnapshot, Error>) -> Void)? = nil) {
+        guard picker == nil, !reviewing, let snapshot else { return }
+        let replaceId = replacePinId ?? 0
+        let screenOrigin = CGPoint(x: frame.minX + 36, y: frame.minY + 36)
+        run(nil, { bridge, t in
+            try bridge.pinReviewed(t, frame: snapshot, replaceId: replaceId,
+                                   originX: Int64(screenOrigin.x.rounded()), originY: Int64(screenOrigin.y.rounded()))
+        }) { [weak self] result, _ in
+            guard let self else { return }
+            do {
+                let (snap, image) = try result.get()
+                self.saved = snapshot.version
+                self.isDocumentEdited = false
+                self.onPinned?(snap, image, replaceId != 0)
+                self.message(replaceId != 0 ? "Updated floating pin" : "Pinned selection")
+                completion?(.success(snap))
+            } catch {
+                self.message(error.localizedDescription)
+                completion?(.failure(error))
+            }
+        }
     }
 
     private func loaded(_ result: Result<EditorFrame, Error>, _ ticket: Ticket?) {
@@ -387,6 +429,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
             case "z": undoEdit()
             case "s": saveEditable()
             case "c": copyImage()
+            case "p": pinImage()
             default: return super.performKeyEquivalent(with: event)
             }
             return true

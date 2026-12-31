@@ -2,7 +2,7 @@
 
 **Capture what you see. Keep it reusable.** · [简体中文](docs/README.zh-CN.md)
 
-SightParcel is a lightweight, local-first desktop capture tool in development. The first goal is to select a region on one display and paste the exact pixels into another application. Saving a PNG should be just as direct. On macOS, press **E** after selecting a region to draw rectangles, lines, arrows and pen strokes. The [native editor](hosts/macos/README.md#annotate) and file commands share the Rust renderer. Floating pins are planned.
+SightParcel is a lightweight, local-first desktop capture tool in development. The first goal is to select a region on one display and paste the exact pixels into another application. Saving a PNG should be just as direct. On macOS, press **E** after selecting a region to draw rectangles, lines, arrows and pen strokes in the [native editor](hosts/macos/README.md#annotate), or press **P** (and **⌘P** in the editor, or **Pin from Clipboard** from the menu) to open [AppKit floating pins](hosts/macos/README.md#floating-pins) backed by the shared Rust renderer and pin board. Windows floating pins remain planned.
 
 **Development · 0.1.0-dev**
 

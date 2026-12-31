@@ -57,10 +57,10 @@ const REDO: u32 = 6;
 const REMOVE: u32 = 7;
 
 pub(crate) struct Document {
-    editor: Editor,
-    original: Option<(PathBuf, Manifest, Reservation)>,
-    crop: Rect,
-    confidence: ConversionConfidence,
+    pub(crate) editor: Editor,
+    pub(crate) original: Option<(PathBuf, Manifest, Reservation)>,
+    pub(crate) crop: Rect,
+    pub(crate) confidence: ConversionConfidence,
 }
 
 fn fresh() -> Call<UuidV4> {
@@ -356,7 +356,10 @@ pub unsafe extern "C" fn capture_editor_apply(
     guard(|| {
         // SAFETY: caller guarantees aligned, complete inputs.
         let (s, t, d) = unsafe { (input(s)?, input(t)?, input(desc)?) };
-        if (d.abi_major, d.abi_minor, d.struct_size) != (1, 1, size_of::<CaptureEdit>() as u32) {
+        if d.abi_major != 1
+            || !(1..=2).contains(&d.abi_minor)
+            || d.struct_size as usize != size_of::<CaptureEdit>()
+        {
             return Err(VERSION);
         }
         if d.reserved != 0 {

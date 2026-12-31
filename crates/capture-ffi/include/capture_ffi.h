@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 #define CAPTURE_MAJOR 1u
-#define CAPTURE_MINOR 1u
+#define CAPTURE_MINOR 2u
 typedef int32_t FfiStatus;
 enum {
     SP_OK = 0, SP_INVALID = 1, SP_VERSION = 2, SP_THREAD = 3, SP_CLOSED = 4,
@@ -91,6 +91,58 @@ FfiStatus capture_editor_layers(CaptureSession *, const CaptureToken *, uint64_t
 FfiStatus capture_editor_save(CaptureSession *, const CaptureToken *, uint64_t generation,
                               uint64_t version, uint32_t kind, const uint8_t *path, uint64_t len);
 FfiStatus capture_editor_close(CaptureSession *);
+
+/* 1.2 floating pins. Up to 12 live pins and 192 MiB deduplicated raw sources
+   share the 384 MiB session ledger on the owner thread. View changes never
+   clone pixels or alter source coordinates. Closing releases all references. */
+enum {
+    SP_PIN_VISIBLE = 1, SP_PIN_OPACITY = 2, SP_PIN_STEP_ZOOM = 3,
+    SP_PIN_SET_ZOOM = 4, SP_PIN_MOVE = 5, SP_PIN_PAN = 6,
+    SP_PIN_VIEWPORT = 7, SP_PIN_RESIZE_FIT = 8, SP_PIN_RESET = 9
+};
+typedef struct {
+    uint64_t pin_id, source_id, rgba_len;
+    int64_t origin_x, origin_y, pan_x, pan_y;
+    uint32_t width, height, viewport_w, viewport_h;
+    uint32_t zoom_bp, opacity, visible, assumed_srgb;
+} CapturePinInfo;
+typedef struct {
+    uint32_t abi_major, abi_minor, struct_size, command;
+    uint32_t u0, u1;
+    int64_t i0, i1;
+    uint64_t pin_id;
+} CapturePinViewOp;
+/* Consume ingested selection into a new floating pin. initial_fit_bp == 0 uses 1:1. */
+FfiStatus capture_pin_from_ingest(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                  int64_t origin_x, int64_t origin_y, uint32_t initial_fit_bp,
+                                  uint32_t assumed_srgb, uint32_t info_size, CapturePinInfo *out);
+/* Pin the reviewed editor version. replace_pin_id == 0 creates a new pin;
+   non-zero atomically replaces that open pin in place using zero extra slots. */
+FfiStatus capture_pin_from_editor(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                  uint64_t version, uint64_t replace_pin_id,
+                                  int64_t origin_x, int64_t origin_y, uint32_t initial_fit_bp,
+                                  uint32_t info_size, CapturePinInfo *out);
+/* Create a sibling pin sharing the same immutable source with zero pixel copies. */
+FfiStatus capture_pin_duplicate(CaptureSession *, uint64_t pin_id, int64_t origin_x,
+                                int64_t origin_y, uint32_t info_size, CapturePinInfo *out);
+FfiStatus capture_pin_info(CaptureSession *, uint64_t pin_id, uint32_t info_size,
+                           CapturePinInfo *out);
+FfiStatus capture_pin_counts(CaptureSession *, uint32_t *out_pins, uint32_t *out_sources,
+                             uint64_t *out_pinned_bytes);
+FfiStatus capture_pin_copy_rgba(CaptureSession *, uint64_t pin_id, uint8_t *dst,
+                                uint64_t capacity, uint64_t *out);
+FfiStatus capture_pin_view(CaptureSession *, const CapturePinViewOp *, uint32_t info_size,
+                           CapturePinInfo *out);
+/* Encode pin display pixels onto this ticket for copy_png/clipboard or save_png_new. */
+FfiStatus capture_pin_prepare_png(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                  uint64_t pin_id);
+/* Reopen a pin into the session editor with a fresh empty undo history.
+   close_pin == 1 closes the pin (zero-copy when sole owner); 0 keeps it open. */
+FfiStatus capture_pin_reedit(CaptureSession *, const CaptureToken *, uint64_t generation,
+                             uint64_t pin_id, uint32_t close_pin);
+FfiStatus capture_pin_close(CaptureSession *, uint64_t pin_id);
+FfiStatus capture_pin_close_all(CaptureSession *);
+
 FfiStatus capture_session_end(CaptureSession *, const CaptureToken *, uint64_t generation);
 FfiStatus capture_session_close(CaptureSession *);
 FfiStatus capture_session_free(CaptureSession *);

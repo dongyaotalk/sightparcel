@@ -2,7 +2,7 @@
 
 ## Reference only
 
-These snapshots are design references. No code or assets have been imported. They are neither build inputs nor submodules. The four commits carry matching MIT license text with the copyright lines for 2026 LouieTang and 2026 sniplite contributors.
+**Standing project rule:** Both external reference repositories (`MrTangLuyao/sniplite` and `hpcex/sniplite_mod`) are permanently read-only behavioral references kept outside this repository across all tasks. Inspect them only to study observable behavior, edge cases and independent test expectations; never copy, translate line-for-line, vendor or import code, shaders, scripts or assets from them. They are neither build inputs nor submodules. The four commits carry matching MIT license text with the copyright lines for 2026 LouieTang and 2026 sniplite contributors.
 
 | Repository and fixed commit | Files inspected or selected for study | Question for independent tests |
 | --- | --- | --- |
@@ -99,3 +99,9 @@ Local `cargo deny --locked --all-features check` (`cargo-deny 0.22.2`) passed wi
 The FFI member now requests the existing `sightparcel-artifact/directory` feature explicitly with defaults still disabled. On Intel macOS the additional linked graph consists of the already locked T03 packages `sha2`, `cpufeatures`, `digest`, `block-buffer`, `crypto-common`, `generic-array`, `typenum` and build dependency `version_check`. The T03 license choices and notice obligations above now apply to the Mac host as well. No new package, license exception, SDK, asset or Swift package is needed.
 
 For editor behavior, the upstream snapshot above at `7f509142` provided examples of changing and undoing earlier strokes in `src/annotation_test.zig`. The C++ snapshot at `64bf47cf` describes ordered layer history in `src/cpp/editor/history.hpp` and annotation state in `src/cpp/editor/annotation.hpp`. These were read-only references. All new AppKit controls, bridge code and tests are original. No source or assets were transplanted.
+
+## T08b macOS floating pins
+
+T08b adds no Cargo crates, Swift packages, system SDK redistributions, binary dependencies or license exceptions. The locked workspace dependency graph and notice obligations remain identical to T07b (`cargo deny --locked --all-features check` verified).
+
+Under the standing read-only rule above, `src/platform/macos/macos_io.m`, `src/platform/macos/macos_pin_test.m` and `src/capture/pin.zig` in `MrTangLuyao/sniplite` (`7f509142`) plus `src/cpp/capture/pin.hpp` and `src/cpp/capture/pin.cpp` in `hpcex/sniplite_mod` (`64bf47cf`) were inspected solely for observable floating-pin interaction behavior (wheel zoom, opacity stepping, double-click options and explicit clipboard pinning). All C ABI 1.2 bindings (`crates/capture-ffi`), AppKit `PinPanel`/`PinManager` implementation, and C/Swift/device harnesses are original SightParcel MIT work with zero source or asset reuse.
