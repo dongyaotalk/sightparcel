@@ -33,7 +33,17 @@ After dragging a selection, click **Edit** or press **E**. Only the selected pix
 - Press **1–4** for rectangle, line, arrow or pen. Pick a stroke color and width, then drag. The dashed guide disappears when Rust returns the finished image. Choose a layer in the pop-up to redraw it with the selected style or delete it. A new drag defaults to a new layer after a change.
 - **⌘Z** undoes and **⇧⌘Z** redoes up to 256 in-memory changes. Reopening starts with the saved layers and an empty undo history. **Esc** cancels the current drag, operation or share review. If the repaint was cancelled after an edit, use **Refresh**. Close the window to release its selection.
 - **⌘S** saves an editable copy. This can retain the selected source before cropping, hidden annotations and any supported local recognition data. OCR is unavailable in this version. Use a new local `.capart` path each time. A reopened document produces a new revision of the file you opened. Reopen a saved revision to continue from it.
-- **⌘C** copies the image. **⇧⌘S** exports PNG. For a flattened directory, use **Review Share…**, inspect all visible pixels and choose **Save Share…**. Return with **Back** to change the image and review again. This only writes a local copy. Visible sensitive information stays visible.
+- **⌘C** copies the image. **⇧⌘S** exports PNG. **⌘P** or **Pin** (or **Update Pin** when reopened from an existing pin) turns the reviewed pixels into a floating pin. For a flattened directory, use **Review Share…**, inspect all visible pixels and choose **Save Share…**. Return with **Back** to change the image and review again. This only writes a local copy. Visible sensitive information stays visible.
+
+## Floating pins
+
+Press **P** or click **Pin** after dragging a selection, press **⌘P** in the editor, or choose **Pin from Clipboard** in the status menu (explicit user action only; SightParcel never polls the clipboard). Only the compacted selection enters the pin board; the full capture frame is released before the pin appears. Up to 12 live pins and 192 MiB of deduplicated canonical raw pixels are allowed inside the 384 MiB global ledger.
+
+- **Move & resize**: Drag anywhere inside a pin to reposition it, or drag any corner to fit-resize the viewport.
+- **Zoom, pan & opacity**: Scroll to zoom (snaps cleanly to `1:1`), pinch on a trackpad for continuous zoom, hold **Shift** + scroll to pan inside a zoomed pin, and hold **Option** or **Control** + scroll (or press **[** / **]**) to adjust opacity (`16..=255`). Press **0** or **Shift–double-click** to reset `1:1`.
+- **Actions**: Right-click a pin or use keyboard shortcuts: **⌘C** copies PNG at original unscaled source resolution, **⌘S** saves a new PNG without overwriting existing files, **E** opens **Re-edit…** (where **⌘P** / **Update Pin** updates the pin in place while preserving opacity and position), **⌘D** duplicates a shared view with zero extra pixel bytes, **H** hides the pin (releasing its native display buffer while keeping the canonical source ready), and **⌘W** or **Esc** closes it.
+- **Status menu**: View open/hidden pin counts, run **Show Hidden Pins**, **Hide All Pins**, **Close All Pins**, or choose **Double-Click Pin** (**Close Pin** default, **Re-edit…**, or **Reset 1:1**). Quitting SightParcel disposes of all pins with no background recall history.
+- **Spaces & full-screen limits**: Pins use `NSPanel` at `NSFloatingWindowLevel` with `.canJoinAllSpaces` and `.fullScreenAuxiliary` so they float above normal apps without blocking capture overlays or system security dialogs. macOS WindowServer still governs exclusive non-auxiliary full-screen spaces, Mission Control and OS modal sheets.
 
 ## Device verification
 
@@ -53,3 +63,10 @@ Run one mode at a time with fresh private destinations. Active capture modes tak
 ### T07b verification modes
 
 With the same test-only build, pass `--device-test editor-fixture <folder>` to open the synthetic 1920 × 1080 `grid.capart` prepared by the CLI from T01 grid frame 0. This mode uses no capture or clipboard. For an authorized live run use `--device-test editor <folder>` with both T01 1080p grid frames in a fresh private folder. This shows the isolated stimulus, captures the included window, checks every selected pixel and exercises the visible editor. It replaces the clipboard once and checks the PNG in the separate receiver. Both modes supply fresh destinations directly instead of driving system file panels. See [acceptance](../../docs/development/acceptance.md#t07b-macos-editor).
+
+### T08b verification modes
+
+With the same opt-in `SIGHTPARCEL_DEVICE_TESTS=1` test build:
+
+- Pass `--device-test pin-fixture <folder>` (with `grid-1080p-0.png` in `<folder>`) to exercise real AppKit floating `PinPanel` creation (`level 3`), zoom/opacity updates, zero-copy shared duplicate views, re-editing with an arrow and in-place `Update Pin`, unscaled `1920 × 1080` PNG export (`pin-fixture.png`) and full ledger release without requesting Screen Recording permission.
+- For an authorized live run, pass `--device-test pin <folder>` (with `grid-1080p-0.png` and `grid-1080p-1.png`). It captures only SightParcel's own synthetic stimulus window via `SCContentFilter(display:including:)`, verifies full-frame release before pinning, exercises floating pin views, re-edit update, external receiver paste verification (`BridgeHarness --receive-grid`), explicit **Pin from Clipboard** on that synthetic PNG, and clean shutdown. See [acceptance](../../docs/development/acceptance.md#t08b-macos-floating-pins).

@@ -107,3 +107,21 @@ The separate single-window capture trial released its 5120 × 2880 frame before 
 | External paste verified | 234.01 | 77.70 |
 
 These are three samples from one process, including the dedicated stimulus window. Peak and steady-state use require separate measurements. The elevated RSS remains a follow-up. The 1080p dimensions describe the selected region of the larger capture frame.
+
+## T08b floating pin observations
+
+At source `d2a3ba64d560b75ab51882e6b6325fd7685f3d51` on Intel macOS 15.8.5 (x86_64, 8 GiB, Xcode 26.3, SDK 26.2, Swift 6.2.4, Rust 1.100.1), the ordinary single-slice release executable `SightParcel.app/Contents/MacOS/SightParcel` measured `2,883,448` bytes (`2.75 MiB`), and a local DEFLATE level-9 archive of `SightParcel.app` measured `1,083,367` bytes (`1.03 MiB`).
+
+In `BridgeHarness`, the 100-cycle `64 × 48` pin open/zoom/opacity/close loop ran after the 12×4K and 6×4K pressure suites and ended at `capture_budget_used() == 0` with `rss0 = 388,489,216` → `rss100 = 324,132,864` bytes and `fp0 = 243,380,224` → `fp100 = 244,776,960` bytes (`+1.33 MiB` physical footprint delta across 100 AppKit panel lifecycles).
+
+| Trial and boundary | RSS (MiB) | Physical footprint (MiB) | Charged ledger (bytes) |
+| --- | ---: | ---: | ---: |
+| `pin-fixture` launch baseline | 20.22 | 6.87 | 0 |
+| `pin-fixture` primary `1920 × 1080` pin (`level 3`) | 53.83 | 23.56 | 16,588,800 |
+| `pin-fixture` after re-edit update & export | 108.91 | 50.96 | 24,883,324 |
+| `pin-fixture` after `closeAll` | 85.12 | 24.95 | 0 |
+| `pin` live primary `1920 × 1080` pin (full `5120 × 2880` released) | 186.54 | 73.87 | 16,588,800 |
+| `pin` live with updated pin + explicit clipboard pin open | 200.03 | 123.09 | 41,664,561 |
+| `pin` live after `closeAll` (before process exit) | 187.22 | 84.62 | 192,437 |
+
+In the live trial, the remaining `192,437` charged bytes before process exit match the exact `pin-live.png` payload handed to `NSPasteboard` (identical in behavior to T07b's `203,237`-byte pasteboard retention); all Rust `PinBoard` sources and Swift `SharedPinImage` display leases dropped to zero on `closeAll`, and the worker drained cleanly on exit. These single-process observations include the instrumented stimulus window and do not establish continuous 60 Hz drag/zoom frame-time percentiles.
