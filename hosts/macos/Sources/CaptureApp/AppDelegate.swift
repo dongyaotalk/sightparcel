@@ -56,7 +56,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.reeditPin(pinId, closePin: closePin)
             },
             onCountChanged: { [weak self] in self?.refreshPinMenu() })
-        item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "SightParcel")
+        if let url = Bundle.main.url(forResource: "SightParcelTemplate", withExtension: "svg"),
+           let icon = NSImage(contentsOf: url), icon.isValid {
+            icon.isTemplate = true
+            icon.accessibilityDescription = "SightParcel"
+            item.button?.image = icon
+        } else {
+            item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "SightParcel")
+        }
         item.button?.toolTip = "SightParcel"
         menu.addItem(status)
         menu.addItem(.separator())

@@ -1,5 +1,16 @@
 # Sources and dependency ledger
 
+## SightParcel macOS artwork
+
+The viewfinder and curled note were designed for SightParcel. The large
+representations in `hosts/macos/Resources/SightParcel.icns` come from an
+image generated with OpenAI image generation from a text description.
+The small representations use separately drawn vector paths for legibility.
+`SightParcelTemplate.svg` is a hand-authored monochrome menu bar variant.
+The artwork uses the repository's MIT license. No third-party artwork, font,
+or reference-project asset was included. The fallback viewfinder is a system
+symbol resolved by AppKit at runtime.
+
 ## Reference only
 
 **Standing project rule:** Both external reference repositories (`MrTangLuyao/sniplite` and `hpcex/sniplite_mod`) are permanently read-only behavioral references kept outside this repository across all tasks. Inspect them only to study observable behavior, edge cases and independent test expectations; never copy, translate line-for-line, vendor or import code, shaders, scripts or assets from them. They are neither build inputs nor submodules. The four commits carry matching MIT license text with the copyright lines for 2026 LouieTang and 2026 sniplite contributors.

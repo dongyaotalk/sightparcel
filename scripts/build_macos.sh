@@ -59,6 +59,7 @@ with open(sys.argv[2], "wb") as output:
 with open(sys.argv[2], "rb") as output:
     product = plistlib.load(output)
 expected = dict(CFBundleIdentifier="io.github.dongyaotalk.sightparcel", CFBundleExecutable="SightParcel",
+                CFBundleIconFile="SightParcel.icns",
                 LSMinimumSystemVersion="14.0", CFBundleShortVersionString=short,
                 CFBundleVersion=build, SightParcelVersion=version)
 if any(product.get(key) != value for key, value in expected.items()):
@@ -66,6 +67,13 @@ if any(product.get(key) != value for key, value in expected.items()):
 print("Verified bundle", short, version, build)
 PY
 plutil -lint "$app/Contents/Info.plist"
+install_icons() {
+  local resources="$1/Resources"
+  mkdir -p "$resources"
+  cp hosts/macos/Resources/{SightParcel.icns,SightParcelTemplate.svg} "$resources/"
+}
+install_icons "$app/Contents"
+bundles=("$app")
 libdir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_directory"])' "$out/metadata.json")/$target/release"
 cargo build --locked --release -p sightparcel-ffi --target "$target"
 cargo rustc --locked --release -p sightparcel-ffi --target "$target" -- --print native-static-libs 2>&1 | tee "$out/link.txt"
@@ -108,11 +116,28 @@ if [[ ${SIGHTPARCEL_DEVICE_TESTS:-0} == 1 ]]; then
   device="$out/Device/SightParcel.app/Contents"
   mkdir -p "$device/MacOS"
   cp "$app/Contents/Info.plist" "$device/Info.plist"
+  install_icons "$device"
+  bundles+=("$out/Device/SightParcel.app")
   "${swift[@]}" -D DEVICE_TRIALS "$src/main.swift" "${ui[@]}" "${shared[@]}" \
       "$testdir/BridgeHarness.swift" "$testdir/EditorProbe.swift" "$testdir/PinProbe.swift" "${link[@]}" -o "$device/MacOS/SightParcel"
   [[ "$(xcrun lipo -archs "$device/MacOS/SightParcel")" == "$arch" ]]
 fi
 if [[ $tests == 1 ]]; then
+  xcrun swift - "${bundles[@]}" <<'SWIFT'
+import AppKit
+for path in CommandLine.arguments.dropFirst() {
+    guard let bundle = Bundle(path: path),
+          let name = bundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+          let url = bundle.url(forResource: name, withExtension: nil),
+          let icon = NSImage(contentsOf: url), icon.isValid,
+          let menuURL = bundle.url(forResource: "SightParcelTemplate", withExtension: "svg"),
+          let menu = NSImage(contentsOf: menuURL), menu.isValid,
+          menu.size == NSSize(width: 18, height: 18) else {
+        fatalError("Invalid app icon or menu bar template in \(path)")
+    }
+    print("Verified app icon and menu bar template in \(path)")
+}
+SWIFT
   cargo clippy --locked -p sightparcel-ffi --target "$target" --all-targets -- -D warnings
   cargo test --locked -p sightparcel-ffi --target "$target" -- --test-threads=1
   "$out/AbiHarness"
