@@ -20,7 +20,7 @@ T02 implements [bounded pixels and cancellation](decisions/0003-core-pixel-contr
 | T07a | core-edit-artifact | T04 | [Bounded editing and undo](decisions/0008-editable-annotations.md), [independent directory reader](protocol/consumer-guide.md) |
 | T07b | macos-edit | T07a and T06, Intel Mac | [AppKit editing, reopening and local share](decisions/0008b-macos-edit.md) |
 | T07c | windows-edit | T07a and T05, Windows device | Edit, reopen and share via the common core |
-| T08a | core-pin-model | T07a | Shared selections, view state and quota tests |
+| T08a | core-pin-model | T07a | [Shared selections, view state and quota tests](decisions/0009-pin-ownership.md) |
 | T08b | macos-pin | T08a and T07b, Mac device | Pin behavior across spaces and frame release |
 | T08c | windows-pin | T08a and T07c, Windows device | Pin window order and frame release |
 | T09a | core-display-color | T08a | Geometry, timing, color conversion and sample rules |

@@ -49,6 +49,14 @@ fn next(value: u64) -> Result<u64, Error> {
 }
 
 impl Session {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn phase(&self) -> Phase {
         let token = match self.phase {
             Phase::Acquiring | Phase::Selecting | Phase::Editing => {
