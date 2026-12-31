@@ -8,6 +8,8 @@
 
 目前仓库已包含无头 Rust 核心与目录库（`sightparcel-core`、`sightparcel-artifact`）、显式文件命令行工具（`sightparcel-cli`）、`CaptureArtifact 0.1` Schema 校验以及单显示器 macOS 原生宿主（`sightparcel-ffi` + AppKit）。尚未提供签名发布版或公开安装包。各平台的验证状态见[支持矩阵](platform-support.md)。
 
+[显示器映射与取色规则](decisions/0010-mixed-display-contract.md)已用合成帧验证。Rust 核心支持不同缩放比例的画面合成和可信 sRGB 像素取色，文件工具可以读取合成来源。原生应用仍限单屏框选，尚未提供交互取色。
+
 ## 使用方式
 
 1. 主动触发截图，拖动选区。提交前按 Esc 可取消。

@@ -25,6 +25,8 @@ Prepare the output under a budget. Decide cancellation versus commit in one seri
 
 Use checked half-open pixel rectangles with a top-left origin. Distinguish logical screen coordinates, physical panel pixels, captured frame pixels and view zoom. Map the selection from view points into the returned frame. On a scaled macOS desktop its dimensions may exceed the panel resolution. Start with one display. Require separate evidence for scaling, seams, rotation, frame timing and color conversion. Reject unsupported HDR or wide-gamut input unless conversion is verified.
 
+The [display contract](decisions/0010-mixed-display-contract.md) gives the host a separate headless path. Plan intersections and frame sizes before acquisition. Compose on one grid at the highest touched density, require an explicit filter for lower densities and preserve transparent gaps. Check update type and monotonic evidence independently of geometry. A topology epoch alone cannot establish synchronization. Exact sampling requires an opaque, verified sRGB result. Keep only local segment geometry and aggregate color confidence alongside the editable canvas. A flattened share discards the segment map.
+
 ## CaptureArtifact 0.1
 
 This is a development format implemented by T03 without a frozen external compatibility promise. PNG remains the everyday output.

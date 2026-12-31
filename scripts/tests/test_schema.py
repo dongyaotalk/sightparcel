@@ -16,6 +16,57 @@ class SchemaTests(unittest.TestCase):
     def validate(self, manifest):
         return cs.validate_manifest_bytes(json.dumps(manifest).encode("utf-8"), self.validator)
 
+    def composite(self):
+        m = cs.sample_editable_manifest()
+        m["annotations"] = []
+        m["required_features"] = ["composite-1"]
+        m["source"]["bounds"].update(x=0, y=0)
+        m["crop"].update(x=0, y=0)
+        m["source"]["composite"] = {
+            "mapping": "resampled_composite", "scale_num": 2, "scale_den": 1,
+            "segments": [
+                {"index": i, "rotation": 90 * i, "scale_num": i + 1, "scale_den": 1,
+                 "source_rect_px": {"x": 0, "y": 0, "width": n, "height": n},
+                 "dest_rect_px": {"x": i * 32, "y": 0, "width": 32, "height": 32},
+                 "resampling": "nearest" if i == 0 else "none"}
+                for i, n in enumerate((16, 32))
+            ],
+        }
+        return m
+
+    def test_composite_feature_binding_and_same_density(self):
+        m = self.composite()
+        self.validate(m)
+        mapping = m["source"]["composite"]
+        first = mapping["segments"][0]
+        first.update(scale_num=2, resampling="none")
+        first["source_rect_px"].update(width=32, height=32)
+        self.assertRaises(cs.InvalidManifestError, self.validate, m)
+        mapping["mapping"] = "same_density_composite"
+        self.validate(m)
+        m["required_features"].clear()
+        self.assertRaises(cs.InvalidManifestError, self.validate, m)
+        for m in (cs.sample_editable_manifest(), cs.sample_flattened_share_manifest()):
+            m["required_features"].append("composite-1")
+            self.assertRaises(cs.InvalidManifestError, self.validate, m)
+
+    def test_composite_metadata_closed_local_checked_before_support(self):
+        for field, value in (("index", 1), ("rotation", 360), ("scale_den", 0),
+                             ("scale_num", 3), ("resampling", "none"), ("resampling", "unknown"),
+                             ("display_id", 12), ("timestamp", 123)):
+            m = self.composite()
+            m["required_features"].append("future-feature")
+            m["source"]["composite"]["segments"][0][field] = value
+            self.assertRaises(cs.InvalidManifestError, self.validate, m)
+        m = self.composite()
+        m["source"]["composite"].update(scale_num=4, scale_den=2)
+        self.assertRaises(cs.InvalidManifestError, self.validate, m)
+        for rect, field, value in (("dest_rect_px", "x", 1), ("source_rect_px", "x", -1),
+                                   ("source_rect_px", "y", 32768), ("source_rect_px", "height", 1)):
+            m = self.composite()
+            m["source"]["composite"]["segments"][0][rect][field] = value
+            self.assertRaises(cs.InvalidManifestError, self.validate, m)
+
     def test_valid_editable_and_flattened_share(self):
         self.validate(cs.sample_editable_manifest())
         self.validate(cs.sample_flattened_share_manifest())

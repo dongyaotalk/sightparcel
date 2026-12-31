@@ -4,7 +4,9 @@
 mod annotation;
 mod budget;
 mod coverage;
+pub mod display;
 mod error;
+pub mod frame_timing;
 mod geometry;
 mod operation;
 mod pin;

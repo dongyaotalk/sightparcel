@@ -3,6 +3,8 @@
 
 mod commit;
 #[cfg(feature = "directory")]
+mod composite;
+#[cfg(feature = "directory")]
 mod directory;
 #[cfg(feature = "directory")]
 mod import;

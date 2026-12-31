@@ -3,6 +3,7 @@
 import argparse
 import copy
 import json
+from fractions import Fraction
 from pathlib import Path
 
 import fastjsonschema
@@ -18,7 +19,7 @@ MAX_RESOURCES = 128
 MAX_RESOURCE_BYTES = 160 * 1024 * 1024
 MAX_TOTAL_RESOURCE_BYTES = 512 * 1024 * 1024
 SUBPIXEL_SCALE = 16
-SUPPORTED_FEATURES = frozenset({"annotations-1"})
+SUPPORTED_FEATURES = frozenset({"annotations-1", "composite-1"})
 
 
 class InvalidManifestError(ValueError):
@@ -127,6 +128,61 @@ def _rect_contains(outer, inner):
     )
 
 
+def _scale(item):
+    n, d = item["scale_num"], item["scale_den"]
+    scale = Fraction(n, d)
+    if (scale.numerator, scale.denominator) != (n, d):
+        raise InvalidManifestError("scale must be reduced")
+    return scale
+
+
+def _logical_range(scale, pixels, destination=False):
+    n, d = scale.numerator, scale.denominator
+    lower = (pixels * d - 2 * (d - 1) + n - 1) // n
+    upper = (pixels * d + (d - 1 if destination else 0)) // n
+    return max(lower, 1), min(upper, 4294967295)
+
+
+def _check_composite(canvas, mapping):
+    if canvas["x"] or canvas["y"]:
+        raise InvalidManifestError("composites require local canvas coordinates")
+    target = _scale(mapping)
+    scales = [_scale(s) for s in mapping["segments"]]
+    if target != max(scales):
+        raise InvalidManifestError("wrong canvas scale")
+    mixed = min(scales) != target
+    if mixed != (mapping["mapping"] == "resampled_composite"):
+        raise InvalidManifestError("inconsistent composite mapping")
+    covered = []
+    for i, segment in enumerate(mapping["segments"]):
+        src, dst = segment["source_rect_px"], segment["dest_rect_px"]
+        _check_rect_bounds(src)
+        _check_rect_bounds(dst)
+        if (segment["index"] != i or min(src["x"], src["y"]) < 0
+                or src["x"] + src["width"] > MAX_SIDE or src["y"] + src["height"] > MAX_SIDE
+                or (src["x"] + src["width"]) * (src["y"] + src["height"]) > MAX_PIXELS
+                or not _rect_contains(canvas, dst)):
+            raise InvalidManifestError("segment outside local bounds")
+        x, y = dst["x"], dst["y"]
+        right, bottom = x + dst["width"], y + dst["height"]
+        if any(x < r and l < right and y < b and t < bottom for l, t, r, b in covered):
+            raise InvalidManifestError("overlapping display segments")
+        covered.append((x, y, right, bottom))
+        w, h = src["width"], src["height"]
+        if segment["rotation"] in (90, 270):
+            w, h = h, w
+        for size, out in ((w, dst["width"]), (h, dst["height"])):
+            a, b = _logical_range(scales[i], size)
+            c, d = _logical_range(target, out, destination=True)
+            if max(a, c) > min(b, d):
+                raise InvalidManifestError("inconsistent segment extent")
+        if scales[i] == target:
+            if segment["resampling"] != "none" or (w, h) != (dst["width"], dst["height"]):
+                raise InvalidManifestError("native segment must preserve dimensions")
+        elif segment["resampling"] != "nearest":
+            raise InvalidManifestError("mixed density requires explicit resampling")
+
+
 def validate_manifest_semantics(manifest):
     if manifest["artifact_id"] == manifest["revision_id"]:
         raise InvalidManifestError("artifact_id and revision_id must differ")
@@ -199,6 +255,9 @@ def validate_manifest_semantics(manifest):
     for rid in by_id:
         visit(rid)
 
+    composite = (manifest["source"] or {}).get("composite")
+    if ("composite-1" in manifest["required_features"]) != (composite is not None):
+        raise InvalidManifestError("composite-1 must match source mapping")
     _check_rect_bounds(manifest["crop"])
     if kind == "editable":
         src = manifest["source"]
@@ -208,6 +267,8 @@ def validate_manifest_semantics(manifest):
         if len(sources) != 1 or sources[0]["id"] != src["resource_id"]:
             raise InvalidManifestError("source must reference unique source resource")
         _check_rect_bounds(src["bounds"])
+        if composite is not None:
+            _check_composite(src["bounds"], composite)
         if src["bounds"]["width"] != sources[0]["width"] or src["bounds"]["height"] != sources[0]["height"]:
             raise InvalidManifestError("source bounds must match source resource dimensions")
         if not _rect_contains(src["bounds"], manifest["crop"]):

@@ -60,6 +60,7 @@ pub(crate) fn verify_png_resource(
     bytes: &[u8],
     budget: &sightparcel_core::Budget,
     cancel: &Cancellation,
+    coverage: Option<&crate::composite::Coverage>,
 ) -> Result<(u32, u32), Error> {
     let bounds = parse_strict_chunks(bytes, cancel)?;
     let row_bytes = (bounds.width() as usize)
@@ -82,7 +83,7 @@ pub(crate) fn verify_png_resource(
     {
         return Err(Error::InvalidPng);
     }
-    for _ in 0..bounds.height() {
+    for y in 0..bounds.height() {
         cancel.check()?;
         let row = reader
             .next_row()
@@ -90,6 +91,9 @@ pub(crate) fn verify_png_resource(
             .ok_or(Error::InvalidPng)?;
         if row.data().len() != row_bytes {
             return Err(Error::InvalidPng);
+        }
+        if let Some(coverage) = coverage {
+            coverage.check(y, row.data())?;
         }
         for rgba in row.data().as_chunks::<4>().0 {
             if rgba[3] == 0 && (rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0) {
@@ -111,7 +115,7 @@ pub(crate) fn decode_png_pixels(
     budget: &sightparcel_core::Budget,
     cancel: &Cancellation,
 ) -> Result<Pixels, Error> {
-    let (width, height) = verify_png_resource(bytes, budget, cancel)?;
+    let (width, height) = verify_png_resource(bytes, budget, cancel, None)?;
     let bounds = Rect::new(origin.0, origin.1, width, height)?;
     let total = bounds.rgba_len()?;
     let row_bytes = (width as usize).checked_mul(4).ok_or(CoreError::Overflow)?;

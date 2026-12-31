@@ -72,6 +72,23 @@ impl Pixels {
         })
     }
 
+    pub(crate) fn transparent(budget: &Budget, bounds: Rect) -> Result<Self, Error> {
+        let len = bounds.rgba_len()?;
+        let storage = budget.reserve(len)?;
+        let mut data = allocate(len)?;
+        data.resize(len, 0);
+        Ok(Self {
+            bounds,
+            data,
+            storage,
+        })
+    }
+
+    pub(crate) fn row_mut(&mut self, row: usize) -> &mut [u8] {
+        let stride = self.stride();
+        &mut self.data[row * stride..(row + 1) * stride]
+    }
+
     pub(crate) fn over(&mut self, offset: usize, ink: [u8; 4]) {
         let pixel: &mut [u8; 4] = (&mut self.data[offset..offset + 4]).try_into().unwrap();
         *pixel = blend(ink, *pixel);

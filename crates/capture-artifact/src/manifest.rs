@@ -127,6 +127,7 @@ pub struct SourceInfo {
     pub resource_id: String,
     pub bounds: Rect,
     pub conversion_confidence: ConversionConfidence,
+    pub composite: Option<sightparcel_core::display::Mapping>,
 }
 
 pub use sightparcel_core::{
@@ -277,6 +278,12 @@ impl Manifest {
             }
         }
 
+        let composite = self.source.as_ref().and_then(|s| s.composite.as_ref());
+        if seen_features.contains("composite-1") != composite.is_some() {
+            return Err(Error::InvalidManifest(
+                "composite-1 must match source mapping",
+            ));
+        }
         if seen_features.contains("annotations-1") == self.annotations.is_empty() {
             return Err(Error::InvalidManifest(
                 "annotations-1 must match the annotation list",
@@ -400,6 +407,11 @@ impl Manifest {
                 if source_entries.len() != 1 || source_entries[0].id != src.resource_id {
                     return Err(Error::InvalidReference);
                 }
+                if let Some(map) = &src.composite {
+                    if map.segments.len() < 2 || map.validate(src.bounds).is_err() {
+                        return Err(Error::InvalidManifest("invalid composite geometry"));
+                    }
+                }
                 let src_res = source_entries[0];
                 if src.bounds.width() != src_res.width || src.bounds.height() != src_res.height {
                     return Err(Error::InvalidManifest(
@@ -458,7 +470,7 @@ impl Manifest {
         if let Some(first) = self
             .required_features
             .iter()
-            .find(|f| f.as_str() != "annotations-1")
+            .find(|f| !matches!(f.as_str(), "annotations-1" | "composite-1"))
         {
             return Err(Error::UnsupportedFeature(first.clone()));
         }
@@ -575,6 +587,9 @@ impl Manifest {
                         JsonValue::Str(src.resource_id.clone()),
                     );
                     m.insert("bounds".into(), rect_to_json(src.bounds));
+                    if let Some(map) = &src.composite {
+                        m.insert("composite".into(), crate::composite::encode(map));
+                    }
                     m.insert(
                         "color_space".into(),
                         JsonValue::Str(COLOR_SPACE_SRGB.into()),
@@ -639,7 +654,7 @@ pub(crate) fn features_for(mut features: Vec<String>, annotations: &[Annotation]
     features
 }
 
-fn rect_to_json(rect: Rect) -> JsonValue {
+pub(crate) fn rect_to_json(rect: Rect) -> JsonValue {
     let mut m = BTreeMap::new();
     m.insert("x".into(), JsonValue::Int(rect.x()));
     m.insert("y".into(), JsonValue::Int(rect.y()));
@@ -767,14 +782,20 @@ fn resource_to_json(res: &ResourceEntry) -> JsonValue {
     JsonValue::Object(m)
 }
 
-fn require_exact_keys(obj: &BTreeMap<String, JsonValue>, expected: &[&str]) -> Result<(), Error> {
+pub(crate) fn require_exact_keys(
+    obj: &BTreeMap<String, JsonValue>,
+    expected: &[&str],
+) -> Result<(), Error> {
     if obj.len() != expected.len() || !expected.iter().all(|k| obj.contains_key(*k)) {
         return Err(Error::InvalidManifest("missing or unexpected JSON field"));
     }
     Ok(())
 }
 
-fn req_str<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Result<&'a str, Error> {
+pub(crate) fn req_str<'a>(
+    obj: &'a BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<&'a str, Error> {
     obj.get(key)
         .and_then(JsonValue::as_str)
         .ok_or(Error::InvalidManifest("expected string field"))
@@ -792,7 +813,7 @@ fn req_i64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<i64, Error> {
         .ok_or(Error::InvalidManifest("expected signed integer field"))
 }
 
-fn req_u32(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<u32, Error> {
+pub(crate) fn req_u32(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<u32, Error> {
     obj.get(key)
         .and_then(JsonValue::as_u32)
         .ok_or(Error::InvalidManifest("expected u32 field"))
@@ -812,7 +833,7 @@ fn parse_required_features(val: Option<&JsonValue>) -> Result<Vec<String>, Error
     Ok(out)
 }
 
-fn parse_rect(val: Option<&JsonValue>) -> Result<Rect, Error> {
+pub(crate) fn parse_rect(val: Option<&JsonValue>) -> Result<Rect, Error> {
     let obj = val
         .and_then(JsonValue::as_object)
         .ok_or(Error::InvalidManifest("rect must be an object"))?;
@@ -830,19 +851,25 @@ fn parse_source(val: Option<&JsonValue>) -> Result<Option<SourceInfo>, Error> {
     match val {
         Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::Object(obj)) => {
-            require_exact_keys(
-                obj,
-                &[
-                    "bounds",
-                    "color_space",
-                    "conversion_confidence",
-                    "resource_id",
-                ],
-            )?;
+            let mut keys = vec![
+                "bounds",
+                "color_space",
+                "conversion_confidence",
+                "resource_id",
+            ];
+            let composite = obj
+                .get("composite")
+                .map(crate::composite::parse)
+                .transpose()?;
+            if composite.is_some() {
+                keys.push("composite");
+            }
+            require_exact_keys(obj, &keys)?;
             if req_str(obj, "color_space")? != COLOR_SPACE_SRGB {
                 return Err(Error::InvalidManifest("unsupported source color_space"));
             }
             Ok(Some(SourceInfo {
+                composite,
                 resource_id: req_str(obj, "resource_id")?.to_owned(),
                 bounds: parse_rect(obj.get("bounds"))?,
                 conversion_confidence: ConversionConfidence::parse(req_str(

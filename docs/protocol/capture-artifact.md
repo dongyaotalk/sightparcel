@@ -19,12 +19,22 @@ The formal Draft-07 schema is [capture-artifact-0.1.json](schema/capture-artifac
 - `format`: `"capture-artifact"`, `format_version`: `"0.1"`.
 - `artifact_id` and `revision_id`: distinct lowercase canonical UUIDv4 strings; `revision`: integer `>= 1`.
 - `kind`: `"editable"` or `"flattened_share"`.
-- `required_features`: unique lowercase feature slugs (`<= 32`). Use `annotations-1` exactly when the annotation array is nonempty. Unknown required features return `UnsupportedFeature` **only after** all structural, cryptographic, PNG, derivation and geometry checks succeed.
+- `required_features`: unique lowercase feature slugs (`<= 32`). Use `annotations-1` exactly when the annotation array is nonempty. Use `composite-1` exactly when `source.composite` exists. The two features are independent. Unknown required features return `UnsupportedFeature` **only after** all structural, cryptographic, PNG, derivation and geometry checks succeed.
 - `source`: required object in `editable` mode (`resource_id`, `bounds`, `color_space: "srgb_straight_rgba8"`, `conversion_confidence: "verified" | "assumed_srgb" | "converted"`); MUST be `null` in `flattened_share` mode.
 - `crop`: pixel rectangle (`x`, `y`, `width`, `height`) contained in `source.bounds` for `editable`, or `(0, 0, width, height)` matching the sole rendered resource for `flattened_share`.
 - `annotations`: ordered array (`order == 0..N-1`) with unique IDs, visibility flag, straight RGBA8 `color` (RGB cleared at zero alpha), `stroke_width_p16` and 1/16-pixel geometry inside `source.bounds`. A flattened share has an empty list.
 - `resources`: `1..=128` entries (`image/png`, `path == "resources/<sha256>.png"`, `1..=160 MiB` per item, `<= 512 MiB` total encoded bytes, `<= 32,768` per side, `<= 32 MiPixels`). Each PNG must carry only `IHDR` (8-bit non-interlaced RGBA), perceptual `sRGB`, `IDAT` (`<= 64 KiB` each) and `IEND`, with zero RGB at zero alpha.
 - `derivation`: `null` for `source` and `flattened_share` rendered resources; required `{ inputs, recipe, revision }` object for `derived` and `editable` rendered resources, with `revision == manifest.revision`, existing unique `inputs` and an acyclic derivation graph.
+
+## Composite sources
+
+An editable source spanning 2–32 displays adds a closed `composite` object. Single-display sources omit it. The source PNG already contains the selected canvas with local origin (0, 0). Render it directly. A revision or fork keeps the original map and PNG. A flattened share removes both the map and its feature flag.
+
+- `scale_num` and `scale_den` are relatively prime positive unsigned 32-bit integers. The canvas scale equals the largest segment scale.
+- `segments` lists the intersections. Each entry contains only `index` (zero-based array position), `source_rect_px` (local to its own native frame), `dest_rect_px` (local to the stored canvas), `scale_num`, `scale_den`, `rotation` (clockwise 0, 90, 180 or 270 degrees) and `resampling`. No display ID, desktop origin, absolute time or capture interval is stored.
+- `mapping` is `same_density_composite` when all segments have canvas density. It is `resampled_composite` when any segment has lower density. Canvas-density segments require `none` and equal oriented dimensions. Lower densities require `nearest`. See the [rounding and pixel-center rules](../decisions/0010-mixed-display-contract.md#geometry).
+- The rectangles use half-open, nonnegative pixel coordinates. Native rectangles must fit within image limits even when measured from the native origin. Destination rectangles must fit the source canvas and never overlap. For each upright axis there must be a common positive integral logical length within the rounding bounds of both extents. For pixel length P and scale N/D, the allowed product of logical length and N lies between `P*D - 2*(D-1)` and `P*D` inclusive. The destination upper bound also allows `D-1` for rounding shared edges.
+- The directory reader checks every uncovered source pixel for transparent black while verifying PNG rows. The manifest checker alone cannot inspect pixel coverage. The weakest conversion confidence applies to the whole source. Any `assumed_srgb` input excludes exact sampling.
 
 ## Editable layers
 
