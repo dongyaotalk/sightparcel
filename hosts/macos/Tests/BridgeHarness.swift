@@ -143,11 +143,18 @@ final class DeviceProbe: NSObject {
     }
 
     private var editorProbe: EditorProbe?
+    private var pinProbe: PinProbe?
     private var editorStage = 0
     private var publishedChange: Int?
     var openEditor: ((URL) -> Void)?
+    var pinManager: PinManager?
+    var openPinEditor: ((UInt64) -> Void)?
 
     func editing(_ editor: EditorWindow) {
+        if let pinProbe {
+            pinProbe.attachEditor(editor)
+            return
+        }
         guard mode == "editor" || mode == "editor-fixture" else { return }
         Self.sourceWindow = nil
         window?.orderOut(nil)
@@ -162,6 +169,10 @@ final class DeviceProbe: NSObject {
     }
 
     func editorClosed(_ error: Error?) {
+        if let pinProbe {
+            pinProbe.onEditorClosed(error)
+            return
+        }
         guard editorProbe != nil else { return }
         guard error == nil, editorProbe?.passed == true else { record("editor_failed"); quit(); return }
         editorProbe = nil
@@ -176,6 +187,31 @@ final class DeviceProbe: NSObject {
                 let message = "edited \(publishedChange) \(url.path)\n"
                 inbox.fileHandleForWriting.write(Data(message.utf8))
             } else { record("fixture_complete"); quit() }
+        }
+    }
+
+    func pinned(_ result: Result<PinSnapshot, Error>) {
+        guard mode == "pin", let pinManager, let openPinEditor else { return }
+        Self.sourceWindow = nil
+        window?.orderOut(nil)
+        switch result {
+        case .success(let snap):
+            let probe = PinProbe(
+                directory: directory, liveCapture: true, manager: pinManager,
+                openPinEditor: openPinEditor,
+                sendPasteCheck: { [weak self] change, url in
+                    self?.inbox.fileHandleForWriting.write(Data("edited \(change) \(url.path)\n".utf8))
+                },
+                sampleMemory: { [weak self] in self?.sample() },
+                finish: { [weak self] ok in
+                    record("pin_live \(ok)")
+                    self?.quit()
+                })
+            pinProbe = probe
+            probe.onPrimaryPinned(snap)
+        case .failure:
+            record("pin_failed")
+            quit()
         }
     }
 
@@ -203,6 +239,22 @@ final class DeviceProbe: NSObject {
         if mode == "editor-fixture" {
             NSApp.activate(ignoringOtherApps: true)
             openEditor?(directory.appendingPathComponent("grid.capart"))
+            return
+        }
+        if mode == "pin-fixture" {
+            guard let pinManager, let openPinEditor else { record("pin_setup_failed"); quit(); return }
+            NSApp.activate(ignoringOtherApps: true)
+            let probe = PinProbe(
+                directory: directory, liveCapture: false, manager: pinManager,
+                openPinEditor: openPinEditor,
+                sendPasteCheck: { _, _ in },
+                sampleMemory: { [weak self] in self?.sample() },
+                finish: { [weak self] ok in
+                    record("pin_fixture \(ok)")
+                    self?.quit()
+                })
+            pinProbe = probe
+            probe.startFixture()
             return
         }
         if mode == "preflight" { quit(); return }
@@ -239,7 +291,7 @@ final class DeviceProbe: NSObject {
             return
         }
         switch mode {
-        case "editor", "hotkey", "smoke", "memory", "quit-frame": sequence = [mode]
+        case "editor", "pin", "hotkey", "smoke", "memory", "quit-frame": sequence = [mode]
         case "cold-static": sequence = ["static"]
         case "cold-dynamic": sequence = ["dynamic"]
         case "files": sequence = (0..<30).flatMap { _ in ["static-save","dynamic-save"] }
@@ -381,7 +433,7 @@ final class DeviceProbe: NSObject {
         record("interactive \(micros())")
         if current == "escape-select" { escape(); return }
         let top = CGPoint(x: stimulus.rect.minX, y: stimulus.rect.maxY)
-        let end = CGPoint(x: stimulus.rect.maxX, y: top.y - CGFloat(mode == "editor" ? 1080 : Grid.height)/stimulus.scale)
+        let end = CGPoint(x: stimulus.rect.maxX, y: top.y - CGFloat((mode == "editor" || mode == "pin") ? 1080 : Grid.height)/stimulus.scale)
         for (type,point) in [(NSEvent.EventType.leftMouseDown,top),(.leftMouseDragged,end),(.leftMouseUp,end)] {
             let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
@@ -393,10 +445,12 @@ final class DeviceProbe: NSObject {
             }
         }
         let save = saveURL != nil
+        let keyCode: UInt16 = mode == "editor" ? 14 : (mode == "pin" ? 35 : (save ? 1 : 36))
         let key = NSEvent.keyEvent(with: .keyDown, location: end, modifierFlags: save ? [.command] : [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
-            context: nil, characters: save ? "s" : "\r", charactersIgnoringModifiers: save ? "s" : "\r",
-            isARepeat: false, keyCode: mode == "editor" ? 14 : (save ? 1 : 36))!
+            context: nil, characters: save ? "s" : (mode == "pin" ? "p" : "\r"),
+            charactersIgnoringModifiers: save ? "s" : (mode == "pin" ? "p" : "\r"),
+            isARepeat: false, keyCode: keyCode)!
         if save { _ = view.performKeyEquivalent(with: key) } else { view.keyDown(with: key) }
     }
 
@@ -451,6 +505,11 @@ final class DeviceProbe: NSObject {
         if mode == "editor" {
             if message == "edited_paste_ok" { sample(); record("editor_complete") }
             quit()
+            return
+        }
+        if mode == "pin" {
+            if message == "edited_paste_ok" { pinProbe?.onPasteVerified() }
+            else { record("pin_paste_failed"); quit() }
             return
         }
         guard message.hasPrefix("read "), saveURL != nil || message.contains(" paste "),
@@ -534,12 +593,13 @@ private func receive() {
 enum BridgeHarness {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--receive-grid" { receive(); return }
-        precondition(capture_api_version() == 65537)
+        precondition(capture_api_version() == 65538)
         precondition(MemoryLayout<CaptureInput>.size == 48 && MemoryLayout<CaptureInput>.alignment == 8)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
         try coordinateTests()
         try editorTests()
+        try pinTests()
         try drainInFlight()
         for _ in 0..<2 { try runWorker() }
         precondition(capture_budget_used() == 0)

@@ -6,6 +6,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
     private let status = NSMenuItem(title: "Ready", action: nil, keyEquivalent: "")
+    private let pinsSummary = NSMenuItem(title: "Pins: 0 open", action: nil, keyEquivalent: "")
+    private let showPinsItem = NSMenuItem(title: "Show Hidden Pins", action: nil, keyEquivalent: "")
+    private let hidePinsItem = NSMenuItem(title: "Hide All Pins", action: nil, keyEquivalent: "")
+    private let closePinsItem = NSMenuItem(title: "Close All Pins", action: nil, keyEquivalent: "")
+    private var doubleClickItems: [PinDoubleClickAction: NSMenuItem] = [:]
+    private var pinManager: PinManager!
     private var hotkey: Hotkey?
     private var monitor: Any?
     private var ticket: Ticket?
@@ -25,6 +31,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        pinManager = PinManager(
+            worker: worker,
+            nextTicket: { [weak self] in self?.nextGeneration() },
+            onStatus: { [weak self] text in
+                self?.status.title = text
+                self?.item.button?.toolTip = "SightParcel · \(text)"
+            },
+            onError: { [weak self] error in
+                guard let self else { return }
+                self.status.title = error.localizedDescription
+                self.item.button?.toolTip = "SightParcel · \(self.status.title)"
+                #if DEVICE_TRIALS
+                if self.probe != nil { return }
+                #endif
+                if !self.quitting {
+                    let alert = NSAlert()
+                    alert.messageText = "SightParcel"
+                    alert.informativeText = error.localizedDescription
+                    alert.runModal()
+                }
+            },
+            onReedit: { [weak self] pinId, closePin in
+                self?.reeditPin(pinId, closePin: closePin)
+            },
+            onCountChanged: { [weak self] in self?.refreshPinMenu() })
         item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "SightParcel")
         item.button?.toolTip = "SightParcel"
         menu.addItem(status)
@@ -32,7 +63,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let capture = menu.addItem(withTitle: "Capture Selection", action: #selector(fromMenu), keyEquivalent: "")
         capture.target = self
         menu.addItem(withTitle: "Open Editable Copy…", action: #selector(openCopy), keyEquivalent: "o").target = self
+        menu.addItem(withTitle: "Pin from Clipboard", action: #selector(pinClipboard), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Cancel Capture", action: #selector(cancel), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        pinsSummary.isEnabled = false
+        menu.addItem(pinsSummary)
+        showPinsItem.target = self
+        showPinsItem.action = #selector(showHiddenPins)
+        hidePinsItem.target = self
+        hidePinsItem.action = #selector(hideAllPins)
+        closePinsItem.target = self
+        closePinsItem.action = #selector(closeAllPins)
+        menu.addItem(showPinsItem)
+        menu.addItem(hidePinsItem)
+        menu.addItem(closePinsItem)
+        let dcParent = NSMenuItem(title: "Double-Click Pin", action: nil, keyEquivalent: "")
+        let dcMenu = NSMenu()
+        for (action, title) in [(PinDoubleClickAction.close, "Close Pin"),
+                                (.reEdit, "Re-edit…"),
+                                (.resetZoom, "Reset 1:1")] {
+            let entry = NSMenuItem(title: title, action: #selector(selectDoubleClick(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = action.rawValue
+            dcMenu.addItem(entry)
+            doubleClickItems[action] = entry
+        }
+        dcParent.submenu = dcMenu
+        menu.addItem(dcParent)
+        refreshPinMenu()
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit SightParcel", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
@@ -53,8 +111,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.busy = true
             self.presentEditor().open(url)
         }
+        probe?.pinManager = pinManager
+        probe?.openPinEditor = { [weak self] pinId in
+            self?.reeditPin(pinId, closePin: false)
+        }
         probe?.start(menu: menu, cancel: { [weak self] in self?.cancel() })
         #endif
+    }
+
+    private func nextGeneration() -> (UInt64, UInt64)? {
+        guard !quitting, generation < .max else { return nil }
+        generation += 1
+        return (generation, epoch)
+    }
+
+    private func refreshPinMenu() {
+        let open = pinManager.openCount
+        let hidden = pinManager.hiddenCount
+        pinsSummary.title = hidden > 0 ? "Pins: \(open) open (\(hidden) hidden)" : "Pins: \(open) open"
+        showPinsItem.isEnabled = hidden > 0
+        hidePinsItem.isEnabled = open > hidden
+        closePinsItem.isEnabled = open > 0
+        for (action, item) in doubleClickItems {
+            item.state = pinManager.doubleClickAction == action ? .on : .off
+        }
+    }
+
+    @objc private func pinClipboard() {
+        guard !quitting, let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        pinManager.pinFromClipboard(on: screen)
+    }
+
+    @objc private func showHiddenPins() { pinManager.showAll() }
+    @objc private func hideAllPins() { pinManager.hideAll() }
+    @objc private func closeAllPins() { pinManager.closeAll() }
+
+    @objc private func selectDoubleClick(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let action = PinDoubleClickAction(rawValue: raw) else { return }
+        pinManager.doubleClickAction = action
+        refreshPinMenu()
+    }
+
+    private func reeditPin(_ pinId: UInt64, closePin: Bool) {
+        if let editor { editor.makeKeyAndOrderFront(nil); return }
+        guard !busy, !starting, !quitting else { return }
+        busy = true
+        NSApp.activate(ignoringOtherApps: true)
+        presentEditor().startFromPin(pinId, closePin: closePin)
     }
 
     @objc private func topologyChanged() {
@@ -171,7 +275,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return try source.compact(rect, ticket: token)
             }
             #if DEVICE_TRIALS
-            if DeviceProbe.active { try Grid.verify(bytes, height: destination == .edit ? 1080 : Grid.height) }
+            if DeviceProbe.active {
+                try Grid.verify(bytes, height: (destination == .edit || destination == .pin) ? 1080 : Grid.height)
+            }
             #endif
             try bridge.ingest(token, rgba: bytes, width: Int(rect.width), height: Int(rect.height))
         }) { result in
@@ -199,6 +305,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.ticket = nil
                     self.display = nil
                     self.presentEditor().start(token, assumed: assumed)
+                } else if destination == .pin {
+                    let currentDisplay = self.display
+                    self.ticket = nil
+                    self.display = nil
+                    self.busy = false
+                    let scale = currentDisplay.map { CGFloat($0.size.width) / max(1, $0.frame.width) }
+                        ?? (NSScreen.main?.backingScaleFactor ?? 2)
+                    let origin: CGPoint
+                    if let d = currentDisplay {
+                        let sx = d.frame.width / CGFloat(d.size.width)
+                        let sy = d.frame.height / CGFloat(d.size.height)
+                        origin = CGPoint(x: d.frame.minX + rect.minX * sx,
+                                         y: d.frame.maxY - rect.maxY * sy)
+                    } else {
+                        origin = CGPoint(x: 80, y: 80)
+                    }
+                    self.pinManager.createFromIngest(token, screenOrigin: origin,
+                                                     backingScale: scale, assumed: assumed) { pinResult in
+                        #if DEVICE_TRIALS
+                        self.probe?.pinned(pinResult)
+                        #endif
+                    }
                 } else if destination == .save { self.choosePath(token) }
                 else { self.prepare(token, path: nil) }
             } catch { self.finish(error) }
@@ -229,9 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func presentEditor() -> EditorWindow {
         status.title = "Editing selection"
         let window = EditorWindow(worker: worker, next: { [weak self] in
-            guard let self, !self.quitting, self.generation < .max else { return nil }
-            self.generation += 1
-            return (self.generation, self.epoch)
+            self?.nextGeneration()
         }, finished: { [weak self] error in
             guard let self else { return }
             self.editor = nil
@@ -241,6 +367,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.probe?.editorClosed(error)
             #endif
         })
+        window.onPinned = { [weak self] snap, pixels, replaced in
+            let scale = NSScreen.main?.backingScaleFactor ?? 2
+            self?.pinManager.installFromEditor(snapshot: snap, pixels: pixels,
+                                               backingScale: scale, replaced: replaced)
+        }
         editor = window
         #if DEVICE_TRIALS
         probe?.editing(window)
@@ -352,6 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if interactive, let editor, !editor.windowShouldClose(editor) { return .terminateCancel }
         quitting = true
         cancel()
+        pinManager.detachAllUI()
         hotkey = nil
         if let monitor { NSEvent.removeMonitor(monitor) }
         // terminate(_:) can spin a modal loop while already on the main queue.

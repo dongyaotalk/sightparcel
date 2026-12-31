@@ -1,6 +1,7 @@
 use crate::*;
-use sightparcel_artifact::EncodedPng;
-use sightparcel_core::{Operation, Pixels, Session};
+use sightparcel_artifact::{ConversionConfidence, EncodedPng};
+use sightparcel_core::{Operation, PinBoard, PinSourceId, Pixels, Session};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, ThreadId};
 
@@ -9,13 +10,28 @@ pub struct CaptureSession {
     state: Mutex<State>,
 }
 
-#[derive(Default)]
-struct State {
-    generation: u64,
-    epoch: u64,
-    active: Option<Action>,
-    document: Option<editor::Document>,
-    closed: bool,
+pub(crate) struct State {
+    pub(crate) generation: u64,
+    pub(crate) epoch: u64,
+    pub(crate) active: Option<Action>,
+    pub(crate) document: Option<editor::Document>,
+    pub(crate) pins: PinBoard,
+    pub(crate) pin_confidence: BTreeMap<PinSourceId, ConversionConfidence>,
+    pub(crate) closed: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            epoch: 0,
+            active: None,
+            document: None,
+            pins: PinBoard::new(BUDGET.clone()),
+            pin_confidence: BTreeMap::new(),
+            closed: false,
+        }
+    }
 }
 
 pub(crate) struct Action {
@@ -104,6 +120,10 @@ impl CaptureSession {
             t.pending()?;
             f(a, &mut s.document)
         })
+    }
+
+    pub(crate) fn owner_state(&self, f: impl FnOnce(&mut State) -> Call) -> Call {
+        self.on_owner(f)
     }
 
     pub(crate) fn discard_document(&self) -> Call {
@@ -217,6 +237,8 @@ pub unsafe extern "C" fn capture_session_close(session: *mut CaptureSession) -> 
             }
             s.active = None;
             s.document = None;
+            s.pins.clear();
+            s.pin_confidence.clear();
             s.closed = true;
             Ok(())
         })

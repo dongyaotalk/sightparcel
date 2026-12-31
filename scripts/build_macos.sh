@@ -80,7 +80,7 @@ link=(-L "$libdir" -lsightparcel_ffi "${native[@]}")
 header=crates/capture-ffi/include/capture_ffi.h
 src=hosts/macos/Sources/CaptureApp
 testdir=hosts/macos/Tests
-shared=("$src/Bridge.swift" "$src/EditorBridge.swift" "$src/EditorCanvas.swift" "$src/Editor.swift" "$src/CaptureWorker.swift" "$src/Coordinates.swift"
+shared=("$src/Bridge.swift" "$src/EditorBridge.swift" "$src/EditorCanvas.swift" "$src/Editor.swift" "$src/PinBridge.swift" "$src/Pin.swift" "$src/CaptureWorker.swift" "$src/Coordinates.swift"
         "$src/ScreenCapture.swift" "$src/Clipboard.swift")
 ui=("$src/AppDelegate.swift" "$src/Permissions.swift" "$src/Hotkey.swift" "$src/Overlay.swift")
 swift=(xcrun --sdk macosx swiftc -swift-version 5 -j 1 -O -whole-module-optimization -target "$triple" -sdk "$sdk"
@@ -90,7 +90,7 @@ exe="$app/Contents/MacOS/SightParcel"
 xcrun --sdk macosx clang -target "$triple" -isysroot "$sdk" -std=c11 -Wall -Wextra -Werror \
     -I crates/capture-ffi/include "$testdir/AbiHarness.c" "${link[@]}" -o "$out/AbiHarness"
 "${swift[@]}" -parse-as-library "${shared[@]}" "$testdir/BridgeHarness.swift" \
-    "$testdir/EditorTests.swift" "$testdir/CoordinateTests.swift" "$testdir/LifetimeTests.swift" "${link[@]}" -o "$out/BridgeHarness"
+    "$testdir/EditorTests.swift" "$testdir/PinTests.swift" "$testdir/CoordinateTests.swift" "$testdir/LifetimeTests.swift" "${link[@]}" -o "$out/BridgeHarness"
 for binary in "$exe" "$out/AbiHarness" "$out/BridgeHarness"; do
   file "$binary"
   actual=$(xcrun lipo -archs "$binary")
@@ -109,7 +109,7 @@ if [[ ${SIGHTPARCEL_DEVICE_TESTS:-0} == 1 ]]; then
   mkdir -p "$device/MacOS"
   cp "$app/Contents/Info.plist" "$device/Info.plist"
   "${swift[@]}" -D DEVICE_TRIALS "$src/main.swift" "${ui[@]}" "${shared[@]}" \
-      "$testdir/BridgeHarness.swift" "$testdir/EditorProbe.swift" "${link[@]}" -o "$device/MacOS/SightParcel"
+      "$testdir/BridgeHarness.swift" "$testdir/EditorProbe.swift" "$testdir/PinProbe.swift" "${link[@]}" -o "$device/MacOS/SightParcel"
   [[ "$(xcrun lipo -archs "$device/MacOS/SightParcel")" == "$arch" ]]
 fi
 if [[ $tests == 1 ]]; then

@@ -60,7 +60,7 @@ extension CaptureWorker {
                             _ callback: @escaping (Result<T,Error>) -> Void) {
         guard submit({ bridge in
             let result = Result { try job(bridge.get()) }
-            DispatchQueue.main.async { callback(result) }
+            DispatchQueue.main.async { autoreleasepool { callback(result) } }
         }) else { callback(.failure(CaptureFailure(13))); return }
     }
 }
