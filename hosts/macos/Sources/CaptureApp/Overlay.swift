@@ -52,6 +52,7 @@ final class Overlay: NSPanel {
 final class SelectionView: NSView {
     private var frozen: Frozen?
     private var multiDisplayNote = false
+    private var directPreview = false
     #if DEVICE_TRIALS
     private(set) var hasDrawn = false
     #endif
@@ -85,13 +86,26 @@ final class SelectionView: NSView {
         return CGRect(x: CGFloat(px), y: CGFloat(py), width: 1, height: 1)
     }
 
-    // The expensive backing draw is independent of drag feedback. Keep
-    // only paths and a small label in the moving layers, never a second image.
+    // Present the existing sRGB image on the view's backing layer at 1:1.
+    // Other profiles still go through the original Core Graphics conversion.
+    // Feedback layers never own a frame. Each panel serves a single ticket.
     func install(_ frame: Frozen, scale: CGFloat, multiDisplayNote: Bool = false) {
         frozen = frame
         self.multiDisplayNote = multiDisplayNote
+        directPreview = frame.image.colorSpace?.name == CGColorSpace.sRGB
+            && (frame.color == .verifiedSrgb || frame.color == .assumedSrgb)
+            && bounds.width * scale == CGFloat(frame.size.width)
+            && bounds.height * scale == CGFloat(frame.size.height)
+        #if DEVICE_TRIALS
+        if DeviceProbe.referenceDrawing { directPreview = false }
+        #endif
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
+        if directPreview {
+            layer?.contentsScale = scale
+            layer?.magnificationFilter = .nearest
+            layer?.minificationFilter = .nearest
+        }
         shade.fillRule = .evenOdd
         shade.fillColor = CGColor(gray: 0, alpha: 0.36)
         border.fillColor = nil
@@ -109,6 +123,10 @@ final class SelectionView: NSView {
     }
 
     func reset() {
+        // A hidden layer must not retain the snapshot through a fade or reuse.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if directPreview { layer?.contents = nil }
         frozen = nil
         confirm = nil
         cancel = nil
@@ -116,6 +134,21 @@ final class SelectionView: NSView {
         toolbar?.removeFromSuperview()
         toolbar = nil
         for part in [shade, border, hint] { part.removeFromSuperlayer() }
+        CATransaction.commit()
+    }
+
+    override var wantsUpdateLayer: Bool { directPreview }
+
+    override func updateLayer() {
+        guard let layer, let frozen else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = frozen.image
+        CATransaction.commit()
+        #if DEVICE_TRIALS
+        hasDrawn = (layer.contents as AnyObject?) === frozen.image
+        DeviceProbe.mark("attached")
+        #endif
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -177,6 +210,9 @@ final class SelectionView: NSView {
         start = loc
         drag = .zero
         updateFeedback()
+        #if DEVICE_TRIALS
+        DeviceProbe.mark("input")
+        #endif
     }
 
     override func mouseDragged(with event: NSEvent) {

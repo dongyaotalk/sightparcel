@@ -209,7 +209,13 @@ enum ScreenCapture {
             return
         }
         #endif
+        #if DEVICE_TRIALS
+        DeviceProbe.mark("enumerate")
+        #endif
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in
+            #if DEVICE_TRIALS
+            DeviceProbe.mark("content")
+            #endif
             do {
                 try ticket.check()
                 guard let source = content?.displays.first(where: { $0.displayID == display.id }) else {

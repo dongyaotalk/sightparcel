@@ -96,6 +96,8 @@ private final class Stimulus: NSView {
 }
 
 final class DeviceProbe: NSObject {
+    // Only the opt-in paired trial uses the previous draw path as a control.
+    private(set) static var referenceDrawing = false
     static func mark(_ event: String) { record("\(event) \(micros())") }
 
     // Measure the app's own mappings and physical footprint separately.
@@ -336,6 +338,9 @@ final class DeviceProbe: NSObject {
         case "retention":
             sequence = (0..<25).flatMap { _ in ["static","escape-select","dynamic","static-save"] }
         case "faults": sequence = ["escape-frame","escape-select","rapid","exists","write-error","cancel-copy","cancel-save"]
+        case "paired":
+            // Warm both paths once per condition, then alternate AB/BA by pair.
+            sequence = (0...30).flatMap { _ in ["static", "static", "dynamic", "dynamic"] }
         case "normal": sequence = (0..<30).flatMap { _ in ["static","dynamic"] } + ["static-save","dynamic-save"]
         default: record("unknown"); quit(); return
         }
@@ -385,8 +390,14 @@ final class DeviceProbe: NSObject {
     private func next() {
         if mode == "retention" { sample() }
         guard index < sequence.count else { record("complete \(index) late \(late)"); quit(); return }
+        if mode == "paired" {
+            Self.referenceDrawing = (index / 4).isMultiple(of: 2) == index.isMultiple(of: 2)
+        }
         change = NSPasteboard.general.changeCount
         record("trial \(index) \(current) budget \(capture_budget_used())")
+        if mode == "paired" {
+            record("variant \(Self.referenceDrawing ? "A" : "B") pair \(index / 4)")
+        }
         if current.hasPrefix("dynamic") {
             stimulus?.marker = 1
             animation = Timer.scheduledTimer(withTimeInterval: 0.20, repeats: true) { [weak self] _ in
@@ -449,6 +460,7 @@ final class DeviceProbe: NSObject {
     func presented(_ panel: Overlay) {
         overlay = panel
         CATransaction.flush()
+        Self.mark("flush")
         ticks = 0
         refresh = panel.displayLink(target: self, selector: #selector(vsync))
         refresh?.add(to: .main, forMode: .common)
@@ -461,6 +473,7 @@ final class DeviceProbe: NSObject {
 
     @objc private func vsync() {
         ticks += 1
+        if ticks == 1 { Self.mark("tick1") }
         guard ticks >= 2, refresh != nil, let panel = overlay,
               panel.level == .screenSaver, panel.isKeyWindow,
               let view = panel.contentView as? SelectionView, view.hasDrawn,
@@ -484,7 +497,9 @@ final class DeviceProbe: NSObject {
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
             switch type {
-            case .leftMouseDown: view.mouseDown(with: event)
+            case .leftMouseDown:
+                view.mouseDown(with: event)
+                if mode == "paired" { sample() }
             case .leftMouseDragged: view.mouseDragged(with: event)
             default: view.mouseUp(with: event)
             }
@@ -716,6 +731,7 @@ enum BridgeHarness {
         precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
         try coordinateTests()
+        try overlayTests()
         try editorTests()
         try pinTests()
         try displayTests()

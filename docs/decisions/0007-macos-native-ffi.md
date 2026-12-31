@@ -12,7 +12,11 @@ The dedicated worker owns creation, use, close and free of the session on one OS
 
 ## A frame has one owner chain
 
-Keep the frozen frame only until the independent crop is ready. Draw it into the view backing once per invalidation. Changes to the drag only update the dimming path, outline and text layers with implicit animations disabled. The layers store no CGImage. Remove them and detach the view before handing off the source. Do not pool a panel carrying old pixels across captures.
+Keep the frozen frame only until the independent crop is ready. T06 drew it into the view backing once per invalidation. The [paired preview experiment](../development/benchmark.md#macos-selection-preview) changes how the host supplies that backing. The dimming path, outline and text remain separate layers without image references. Drag feedback updates those layers with implicit animations disabled.
+
+For a one-to-one pixel mapping and a named sRGB image with verified or explicitly assumed sRGB interpretation, AppKit can attach the frozen image directly to the selection view’s backing layer. Disable interpolation and implicit transitions. The displayed assumption and refusal of exact sampling still apply to untagged captures. Keep the original Core Graphics drawing path for converted profiles, non-matching scales and other supported images. Neither preview path changes the worker’s input, pixel coordinates or color conversion.
+
+Retire the single-use panel by clearing the backing image with actions disabled, removing the feedback layers and detaching the view before the worker receives the frame. Never reuse a panel carrying old pixels. A new capture still requires a fresh ticket, current permission, matching topology and a new snapshot. The layer shares the existing leased image during display. Measure compositor and process costs separately from that lease.
 
 Bound the incoming stride and require an 8-bit SDR layout with premultiplied or skipped alpha. The narrow disclosed untagged exception remains unchanged. For tagged P3, Core Graphics draws into a compact premultiplied sRGB context at native scale. Unpremultiply per row and clear color at zero alpha. Drain the crop's temporary objects before ingest. The Rust core copies only the active bytes of each row. Charge native storage, borrowed input, independent selection and PNG scratch for overlapping lifetimes. The ledger is independent of RSS, physical footprint and compositor allocations.
 

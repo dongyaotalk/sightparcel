@@ -10,6 +10,8 @@
 
 [显示器映射与取色规则](decisions/0010-mixed-display-contract.md)已通过 Rust 核心及 [macOS ABI 1.3 宿主决策](decisions/0010b-macos-display.md)接入。macOS 宿主现已支持显式 **C** / **⇧C**（`#RRGGBB` / `rgb(r, g, b)`）纯文本取色剪贴板（与 PNG 图片复制完全隔离），在未标记的 `assumed_srgb` 帧上严格拒绝精确取色，并在无法证实跨屏同步帧时间时自动收敛到指针所在的单块未旋转显示器。物理多屏接缝、旋转屏幕与 Windows 宿主集成仍待后续实机验证。
 
+macOS 选区窗口可以按原始像素直接显示符合条件的 sRGB 冻结帧，复制和保存仍保留原始像素尺寸。[Intel Mac 实测](development/benchmark.md#macos-selection-preview)分别记录选区可操作与外部粘贴的耗时。
+
 ## 使用方式
 
 1. 主动触发截图，拖动选区。提交前按 Esc 可取消。
