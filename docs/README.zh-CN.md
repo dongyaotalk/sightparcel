@@ -4,9 +4,9 @@
 
 视笺是一款开发中的轻量本地桌面视觉采集工具，采用安全 Rust 核心与原生桌面宿主架构。日常截图在本地完成像素复制或新文件 PNG 保存，无需账号、云服务或后台轮询。
 
-**开发中 · 0.1.0-dev · [R01 源码预览候选报告](release/preview-report.md)**
+**Phase A 源码候选 · 0.1.0-preview.1 · [R03 获批版本报告（Phase A）](release/approved-version.md)**
 
-> **预览范围说明**：[R01 开发者预览](release/preview-report.md)仅获批作为 **macOS Intel（`x86_64`）单平台源码预览**（无头 Rust/CLI 与 macOS Intel 源码检出结论为 `GO`；全平台发行、签名/打包二进制、Apple Silicon 真机界面、Windows 与 Linux 均为 `NO-GO`）。当前尚无安装包、签名下载或公开发行。详见[支持矩阵](platform-support.md)与[决策 0011](decisions/0011-preview-gates.md)。
+> **发布范围说明（Phase A 仅源码）**：`0.1.0-preview.1`（[R03 Phase A 报告](release/approved-version.md)、[决策 0019](decisions/0019-approved-version.md)）承接 [R01 开发者预览](release/preview-report.md)（[决策 0011](decisions/0011-preview-gates.md)），仅获批作为**无头 Rust/CLI 与 macOS Intel（`x86_64`）单平台源码版本**（无头 Rust/CLI 与 macOS Intel 源码检出结论为 `GO`；全平台发行、签名/打包二进制、Apple Silicon 真机界面、Windows 与 Linux 均为 `NO-GO`）。Phase A 不打 Git 标签、不发布签名下载、安装包或公开 GitHub Release。详见[支持矩阵](platform-support.md)。
 
 ## 原版合成 macOS 预览画面
 
@@ -18,7 +18,7 @@
 
 ## 能力与验证状态
 
-| 模块 / 平台 | `0.1.0-dev` 当前状态 | 说明 |
+| 模块 / 平台 | `0.1.0-preview.1` 当前状态 | 说明 |
 | --- | --- | --- |
 | 无头 Rust 核心、PNG 输出、`CaptureArtifact 0.1` 与 CLI | 已验证（源码） | 安全 Rust（`#![forbid(unsafe_code)]`）、有界内存账本、JSON Schema、[纯标准库 Python 读取示例](protocol/consumer-guide.md) |
 | macOS Intel（`x86_64`）宿主 | 已验证单屏合成预览（源码） | 单屏主动截帧、原生比例 sRGB 直接预览、PNG 复制/保存、**E** 原生编辑器（`1–4` 工具、撤销/重做、重开修订、`Review Share…`）、**P** / **⌘P** 悬浮贴图（12 张 / 192 MiB 去重子预算、共享视图零拷贝、剪贴板贴图）、显式 **C** / **⇧C** 规范 HEX/RGB 文本取色（`assumed_srgb` 拒绝） |
@@ -49,7 +49,7 @@ cargo run --locked -p sightparcel-cli -- share input.capart visible.capart
 
 ## 项目入口
 
-- [R01 预览候选报告](release/preview-report.md) · [支持矩阵](platform-support.md) · [决策 0011](decisions/0011-preview-gates.md)
+- [R03 获批版本报告（Phase A）](release/approved-version.md) · [决策 0019](decisions/0019-approved-version.md) · [R01 预览候选报告](release/preview-report.md) · [决策 0011](decisions/0011-preview-gates.md) · [支持矩阵](platform-support.md)
 - [产品范围](product.md) · [架构](architecture.md) · [开发路线](roadmap.md)
 - [真机验收](development/acceptance.md) · [实测基准](development/benchmark.md) · [用户流程](development/user-flow.md) · [互操作记录](development/interoperability.md) · [CI 规则](development/ci-policy.md)
 - [macOS 宿主说明](../hosts/macos/README.md) · [参与开发](../CONTRIBUTING.md) · [Issue 与 PR 流程](../WORKFLOW.md) · [安全](../SECURITY.md)

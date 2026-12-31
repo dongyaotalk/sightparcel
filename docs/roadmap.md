@@ -34,6 +34,6 @@ T02 implements [bounded pixels and cancellation](decisions/0003-core-pixel-contr
 | T14 | linux-portal | R01 and a real Linux use case and device | Verify user-selected portal capture and bounded import |
 | T15 | optional-automation | T11 and a need beyond the CLI | Evaluate file-only automation, including a decision to defer |
 | R02 | release-candidate | R01 merged and chosen extensions merged or explicitly deferred | Revalidate feature combinations, resources, compatibility and limits |
-| R03 | release-authorized | Accepted R01 or R02 and approved version and Phase A scope | Version PR, final commit recheck and internal evidence |
+| R03 | release-authorized | Accepted R01 or R02 and approved version and Phase A scope | [Phase A `0.1.0-preview.1` approved version report](release/approved-version.md), [Decision 0019](decisions/0019-approved-version.md), final `S` recheck and internal unsigned evidence (signing and Phase B public release remain unapproved) |
 
 Candidate reports may record a no-go. Phase A stops before external distribution. If approved separately, prepare the exact artifacts and verify hashes, signatures and installation. Phase B requires authorization for those final bytes. Never rebuild under an earlier approval.

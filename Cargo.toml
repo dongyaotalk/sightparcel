@@ -4,7 +4,7 @@ members = ["crates/capture-core", "crates/capture-artifact", "crates/capture-cli
 default-members = ["crates/capture-core", "crates/capture-artifact", "crates/capture-cli"]
 
 [workspace.package]
-version = "0.1.0-dev"
+version = "0.1.0-preview.1"
 edition = "2021"
 rust-version = "1.100.1"
 license = "MIT"

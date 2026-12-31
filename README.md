@@ -4,9 +4,9 @@
 
 SightParcel is a lightweight, local-first desktop capture tool in development, combining a safe Rust pixel/artifact core with native desktop hosts. Everyday capture copies or saves exact PNG pixels locally with no account, cloud sync, or background screen polling.
 
-**Development · 0.1.0-dev · [R01 Source Preview Report](docs/release/preview-report.md)**
+**Phase A Source Candidate · 0.1.0-preview.1 · [R03 Approved Version Report](docs/release/approved-version.md)**
 
-> **Preview scope:** The [R01 developer preview](docs/release/preview-report.md) is approved as a **macOS Intel (`x86_64`) single-platform source preview only** (`GO` for headless Rust/CLI and macOS Intel source checkouts; `NO-GO` for full multi-platform release, signed/packaged binaries, physical Apple Silicon GUI, Windows, and Linux). There is no installer, signed download, or public release yet. See the [platform matrix](docs/platform-support.md) and [Decision 0011](docs/decisions/0011-preview-gates.md).
+> **Release scope (Phase A — source only):** `0.1.0-preview.1` ([R03 Phase A report](docs/release/approved-version.md), [Decision 0019](docs/decisions/0019-approved-version.md)) builds on the [R01 developer preview](docs/release/preview-report.md) ([Decision 0011](docs/decisions/0011-preview-gates.md)) as an approved **macOS Intel (`x86_64`) single-platform and headless Rust/CLI source version only** (`GO` for headless Rust/CLI and macOS Intel source checkouts; `NO-GO` for full multi-platform release, signed/packaged binaries, physical Apple Silicon GUI, Windows, and Linux). No git tag, signed download, installer, or public GitHub Release is published in Phase A. See the [platform matrix](docs/platform-support.md).
 
 ## Synthetic macOS preview
 
@@ -18,7 +18,7 @@ Rendered strictly from SightParcel's real macOS AppKit views and Rust PNG encode
 
 ## Capability status
 
-| Area | Status in `0.1.0-dev` | Details |
+| Area | Status in `0.1.0-preview.1` | Details |
 | --- | --- | --- |
 | Headless Rust core, PNG writer, `CaptureArtifact 0.1` & CLI | Verified (source) | Safe Rust (`#![forbid(unsafe_code)]`), bounded memory ledger, JSON Schema, [stdlib Python reader](docs/protocol/consumer-guide.md) |
 | macOS Intel (`x86_64`) host | Verified single-display synthetic preview (source) | Active-display capture, direct native-scale sRGB preview, copy/save PNG, **E** native editor (`1–4`, undo/redo, reopen, `Review Share…`), **P** / **⌘P** floating pins (12-pin / 192 MiB sub-budget, shared views, clipboard pin), explicit **C** / **⇧C** canonical HEX/RGB text clipboard (refused on `assumed_srgb`) |
@@ -49,7 +49,7 @@ SightParcel is an original [MIT-licensed](LICENSE) project ([notices](NOTICE.md)
 
 ## Project guide
 
-- [R01 Preview Report](docs/release/preview-report.md) · [Platform Matrix](docs/platform-support.md) · [Decision 0011](docs/decisions/0011-preview-gates.md)
+- [R03 Approved Version (Phase A)](docs/release/approved-version.md) · [Decision 0019](docs/decisions/0019-approved-version.md) · [R01 Preview Report](docs/release/preview-report.md) · [Decision 0011](docs/decisions/0011-preview-gates.md) · [Platform Matrix](docs/platform-support.md)
 - [Product](docs/product.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md)
 - [Device Acceptance](docs/development/acceptance.md) · [Benchmarks](docs/development/benchmark.md) · [User Flow](docs/development/user-flow.md) · [Interoperability](docs/development/interoperability.md) · [CI Policy](docs/development/ci-policy.md)
 - [macOS Host Guide](hosts/macos/README.md) · [Contributing](CONTRIBUTING.md) · [Workflow](WORKFLOW.md) · [Security](SECURITY.md)
