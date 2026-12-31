@@ -7,14 +7,20 @@ mod coverage;
 mod error;
 mod geometry;
 mod operation;
+mod pin;
 mod pixels;
 mod session;
 mod work;
 
-pub use budget::{Budget, Reservation, CPU_LIMIT};
+pub use budget::{Budget, Reservation, CPU_LIMIT, PIN_LIMIT};
 pub use error::Error;
 pub use geometry::{Rect, MAX_PIXELS, MAX_SIDE};
 pub use operation::{Cancellation, ClipboardFormat, Delivery, Operation, Outcome};
+pub use pin::{
+    Pin, PinBoard, PinId, PinOrigin, PinQuota, PinSource, PinSourceId, PinView, PinnedCanvas,
+    PreparedPin, MAX_OPACITY, MAX_PINS, MAX_VIEW_SIDE, MAX_ZOOM_BP, MIN_OPACITY, MIN_ZOOM_BP,
+    ZOOM_ONE,
+};
 pub use pixels::{blend, Pixels};
 pub use session::{Capture, Phase, Session};
 

@@ -99,3 +99,37 @@ fn equal_counters_do_not_transfer_authority_between_owners() {
     assert_eq!(oa.cancellation().check(), Err(Error::Cancelled));
     assert_eq!(b.check(&ob), Ok(()));
 }
+
+#[test]
+fn session_counters_and_retry_keep_earlier_commits_independent() {
+    let mut s = Session::default();
+    assert_eq!(s.generation(), 0);
+    assert_eq!(s.epoch(), 0);
+
+    let first = s.acquire().unwrap();
+    assert_eq!(s.generation(), 1);
+    s.acquired(&first).unwrap();
+    let op1 = s.prepare(&first).unwrap();
+    s.fail_preparation(&op1).unwrap();
+    assert_eq!(s.phase(), Phase::Finished(Outcome::PreparationFailed));
+
+    // After a failed preparation (e.g. pin quota full), the same capture can retry.
+    let op2 = s.prepare(&first).unwrap();
+    assert_eq!(op2.generation(), 1);
+    assert!(op2.id() > op1.id());
+    s.commit(&op2, || (Delivery::Success, ())).unwrap();
+    assert_eq!(
+        s.phase(),
+        Phase::Finished(Outcome::Committed(Delivery::Success))
+    );
+
+    // Later topology change and cancellation advance epoch/generation without altering old commit.
+    s.topology_changed().unwrap();
+    assert_eq!(s.epoch(), 1);
+    let second = s.acquire().unwrap();
+    assert_eq!(s.generation(), 2);
+    assert_eq!(second.epoch(), 1);
+    s.revoke();
+    assert_eq!(s.phase(), Phase::Finished(Outcome::Cancelled));
+    assert_eq!(s.check(&op2), Err(Error::Stale));
+}
