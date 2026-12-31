@@ -367,9 +367,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.probe?.editorClosed(error)
             #endif
         })
-        window.onPinned = { [weak self] snap, pixels, replaced in
+        window.onPinned = { [weak self] snap, image, replaced in
             let scale = NSScreen.main?.backingScaleFactor ?? 2
-            self?.pinManager.installFromEditor(snapshot: snap, pixels: pixels,
+            self?.pinManager.installFromEditor(snapshot: snap, image: image,
                                                backingScale: scale, replaced: replaced)
         }
         editor = window

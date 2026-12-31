@@ -6,12 +6,11 @@ import UniformTypeIdentifiers
 // Shared straight sRGB CGImage backed by one budget-reserved Data buffer.
 // Sibling PinPanel windows referencing the same Rust PinSource share this object.
 final class SharedPinImage {
-    let sourceId: UInt64
     let size: PixelSize
     let pixels: Data
     let image: CGImage
 
-    init(sourceId: UInt64, size: PixelSize, pixels: Data) throws {
+    init(size: PixelSize, pixels: Data) throws {
         guard pixels.count == size.bytes else { throw CaptureFailure(Int32(SP_INVALID)) }
         let decoded: CGImage = try autoreleasepool {
             guard let provider = CGDataProvider(data: pixels as CFData),
@@ -24,7 +23,6 @@ final class SharedPinImage {
             else { throw CaptureFailure(Int32(SP_CODEC)) }
             return image
         }
-        self.sourceId = sourceId
         self.size = size
         self.pixels = pixels
         self.image = decoded
@@ -364,14 +362,10 @@ final class PinManager {
         return imageCache[sourceId]?.value
     }
 
-    private func resolveImage(snapshot: PinSnapshot, rawPixels: Data?) throws -> SharedPinImage {
-        if let existing = cachedImage(for: snapshot.sourceId) {
-            return existing
-        }
-        guard let rawPixels else { throw CaptureFailure(Int32(SP_STALE)) }
-        let created = try SharedPinImage(sourceId: snapshot.sourceId, size: snapshot.size, pixels: rawPixels)
-        imageCache[snapshot.sourceId] = WeakPinImage(created)
-        return created
+    private func cache(_ image: SharedPinImage, for id: UInt64) -> SharedPinImage {
+        if let existing = cachedImage(for: id) { return existing }
+        imageCache[id] = WeakPinImage(image)
+        return image
     }
 
     func createFromIngest(_ token: Ticket, screenOrigin: CGPoint, backingScale: CGFloat,
@@ -379,17 +373,16 @@ final class PinManager {
                           completion: ((Result<PinSnapshot, Error>) -> Void)? = nil) {
         let ox = Int64(screenOrigin.x.rounded())
         let oy = Int64(screenOrigin.y.rounded())
-        worker.enqueue({ bridge -> (PinSnapshot, Data) in
+        worker.enqueue({ bridge -> (PinSnapshot, SharedPinImage) in
             defer { _ = try? bridge.end(token) }
             let snap = try bridge.pinFromIngest(token, originX: ox, originY: oy,
                                                 initialFitBp: initialFitBp, assumed: assumed)
-            let pixels = try bridge.pinRgba(snap.pinId, expectedBytes: snap.rgbaLen)
-            return (snap, pixels)
+            return (snap, try bridge.imageForNewPin(snap))
         }) { [weak self] result in
             guard let self else { return }
             do {
-                let (snap, pixels) = try result.get()
-                let img = try self.resolveImage(snapshot: snap, rawPixels: pixels)
+                let (snap, image) = try result.get()
+                let img = self.cache(image, for: snap.sourceId)
                 let panel = PinPanel(snapshot: snap, image: img, backingScale: backingScale, manager: self)
                 self.panels[snap.pinId] = panel
                 self.onCountChanged()
@@ -402,20 +395,17 @@ final class PinManager {
         }
     }
 
-    func installFromEditor(snapshot: PinSnapshot, pixels: Data, backingScale: CGFloat, replaced: Bool) {
-        do {
-            let img = try resolveImage(snapshot: snapshot, rawPixels: pixels)
-            if replaced, let existing = panels[snapshot.pinId] {
-                existing.apply(snapshot, image: img)
-            } else {
-                let panel = PinPanel(snapshot: snapshot, image: img, backingScale: backingScale, manager: self)
-                panels[snapshot.pinId] = panel
-            }
-            onCountChanged()
-            onStatus(replaced ? "Updated pin" : "Pinned (\(panels.count) open)")
-        } catch {
-            onError(error)
+    func installFromEditor(snapshot: PinSnapshot, image: SharedPinImage, backingScale: CGFloat, replaced: Bool) {
+        let img = cache(image, for: snapshot.sourceId)
+        if replaced {
+            // A close may already be queued behind the editor's worker job.
+            guard let existing = panels[snapshot.pinId] else { return }
+            existing.apply(snapshot, image: img)
+        } else {
+            panels[snapshot.pinId] = PinPanel(snapshot: snapshot, image: img, backingScale: backingScale, manager: self)
         }
+        onCountChanged()
+        onStatus(replaced ? "Updated pin" : "Pinned (\(panels.count) open)")
     }
 
     // Explicit user-triggered clipboard pin only. Never polled automatically.
@@ -446,7 +436,7 @@ final class PinManager {
         let drawH = hPts * (fitBp > 0 ? CGFloat(fitBp) / 10_000.0 : 1.0)
         let origin = CGPoint(x: visible.midX - drawW / 2, y: visible.midY - drawH / 2)
 
-        worker.enqueue({ bridge -> (PinSnapshot, Data) in
+        worker.enqueue({ bridge -> (PinSnapshot, SharedPinImage) in
             let ticket = try bridge.begin(gen, epoch: ep)
             defer { _ = try? bridge.end(ticket) }
             let size = try PixelSize(cgImage.width, cgImage.height)
@@ -458,13 +448,12 @@ final class PinManager {
             let oy = Int64(origin.y.rounded())
             let snap = try bridge.pinFromIngest(ticket, originX: ox, originY: oy,
                                                 initialFitBp: fitBp, assumed: false)
-            let displayBytes = try bridge.pinRgba(snap.pinId, expectedBytes: snap.rgbaLen)
-            return (snap, displayBytes)
+            return (snap, try bridge.imageForNewPin(snap))
         }) { [weak self] result in
             guard let self else { return }
             do {
-                let (snap, pixels) = try result.get()
-                let img = try self.resolveImage(snapshot: snap, rawPixels: pixels)
+                let (snap, image) = try result.get()
+                let img = self.cache(image, for: snap.sourceId)
                 let panel = PinPanel(snapshot: snap, image: img, backingScale: scale, manager: self)
                 self.panels[snap.pinId] = panel
                 self.onCountChanged()
@@ -518,16 +507,18 @@ final class PinManager {
         let ox = existing.snapshot.originX + 24
         let oy = existing.snapshot.originY - 24
         let scale = existing.backingScale
-        let cached = cachedImage(for: existing.snapshot.sourceId)
-        worker.enqueue({ bridge -> (PinSnapshot, Data?) in
-            let snap = try bridge.duplicatePin(id, originX: ox, originY: oy)
-            let pixels = cached == nil ? try bridge.pinRgba(snap.pinId, expectedBytes: snap.rgbaLen) : nil
-            return (snap, pixels)
+        let sourceId = existing.snapshot.sourceId
+        let cached = cachedImage(for: sourceId)
+        worker.enqueue({ bridge -> (PinSnapshot, SharedPinImage) in
+            let current = try bridge.pinInfo(id)
+            guard current.sourceId == sourceId else { throw CaptureFailure(Int32(SP_STALE)) }
+            let image = try cached ?? bridge.pinImage(current)
+            return (try bridge.duplicatePin(id, originX: ox, originY: oy), image)
         }) { [weak self] result in
             guard let self else { return }
             do {
-                let (snap, pixels) = try result.get()
-                let img = try cached ?? self.resolveImage(snapshot: snap, rawPixels: pixels)
+                let (snap, image) = try result.get()
+                let img = self.cache(image, for: snap.sourceId)
                 let panel = PinPanel(snapshot: snap, image: img, backingScale: scale, manager: self)
                 self.panels[snap.pinId] = panel
                 self.onCountChanged()
@@ -544,22 +535,28 @@ final class PinManager {
                    i0: Int64 = 0, i1: Int64 = 0, badge: String? = nil,
                    completion: ((Result<PinSnapshot, Error>) -> Void)? = nil) {
         guard let existing = panels[id] else { return }
-        let needImage = command == Int(SP_PIN_VISIBLE) && u0 == 1 && cachedImage(for: existing.snapshot.sourceId) == nil
-        worker.enqueue({ bridge -> (PinSnapshot, Data?) in
+        let showing = command == Int(SP_PIN_VISIBLE) && u0 == 1
+        let sourceId = existing.snapshot.sourceId
+        let cached = showing ? cachedImage(for: sourceId) : nil
+        worker.enqueue({ bridge -> (PinSnapshot, SharedPinImage?) in
+            var image: SharedPinImage?
+            if showing {
+                let current = try bridge.pinInfo(id)
+                guard current.sourceId == sourceId else { throw CaptureFailure(Int32(SP_STALE)) }
+                image = try cached ?? bridge.pinImage(current)
+            }
             let snap = try bridge.updatePinView(id, command: command, u0: u0, u1: u1, i0: i0, i1: i1)
-            let pixels = needImage ? try bridge.pinRgba(snap.pinId, expectedBytes: snap.rgbaLen) : nil
-            return (snap, pixels)
+            return (snap, image)
         }) { [weak self] result in
             guard let self else { return }
             do {
-                let (snap, pixels) = try result.get()
-                guard let panel = self.panels[id] else { return }
-                let img: SharedPinImage?
-                if snap.visible {
-                    img = try self.resolveImage(snapshot: snap, rawPixels: pixels)
-                } else {
-                    img = nil
+                let (snap, prepared) = try result.get()
+                guard let panel = self.panels[id] else {
+                    completion?(.failure(CaptureFailure(Int32(SP_STALE))))
+                    return
                 }
+                let img = prepared.map { self.cache($0, for: snap.sourceId) }
+                    ?? (snap.visible ? self.cachedImage(for: snap.sourceId) : nil)
                 let text = badge ?? ((command == Int(SP_PIN_STEP_ZOOM) || command == Int(SP_PIN_SET_ZOOM) || command == Int(SP_PIN_RESIZE_FIT))
                     ? "\(Int((Double(snap.zoomBp) / 100.0).rounded()))%" : nil)
                 panel.apply(snap, image: img, badge: text)

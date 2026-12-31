@@ -6,7 +6,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private let worker: CaptureWorker
     private let next: () -> (UInt64, UInt64)?
     private let finished: (Error?) -> Void
-    var onPinned: ((PinSnapshot, Data, Bool) -> Void)?
+    var onPinned: ((PinSnapshot, SharedPinImage, Bool) -> Void)?
     private(set) var replacePinId: UInt64?
     private var active: Ticket?
     private var cancelled = false
@@ -265,20 +265,16 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         guard picker == nil, !reviewing, let snapshot else { return }
         let replaceId = replacePinId ?? 0
         let screenOrigin = CGPoint(x: frame.minX + 36, y: frame.minY + 36)
-        run(nil, { bridge, t -> (PinSnapshot, Data) in
-            try bridge.verifyPreview(t, snapshot)
-            let snap = try bridge.pinFromEditor(
-                t, version: snapshot.version, replacePinId: replaceId,
-                originX: Int64(screenOrigin.x.rounded()), originY: Int64(screenOrigin.y.rounded()))
-            let pixels = try bridge.pinRgba(snap.pinId, expectedBytes: snap.rgbaLen)
-            return (snap, pixels)
+        run(nil, { bridge, t in
+            try bridge.pinReviewed(t, frame: snapshot, replaceId: replaceId,
+                                   originX: Int64(screenOrigin.x.rounded()), originY: Int64(screenOrigin.y.rounded()))
         }) { [weak self] result, _ in
             guard let self else { return }
             do {
-                let (snap, pixels) = try result.get()
+                let (snap, image) = try result.get()
                 self.saved = snapshot.version
                 self.isDocumentEdited = false
-                self.onPinned?(snap, pixels, replaceId != 0)
+                self.onPinned?(snap, image, replaceId != 0)
                 self.message(replaceId != 0 ? "Updated floating pin" : "Pinned selection")
                 completion?(.success(snap))
             } catch {

@@ -63,6 +63,65 @@ private func vmSample() -> (UInt64, UInt64) {
     return (info.resident_size, info.phys_footprint)
 }
 
+// Hold reservations, not hundreds of MiB of physical test memory.
+// A 512-square RGBA source occupies exactly one MiB.
+private func pinPressureTests(_ bridge: Bridge) throws {
+    let mib = 1024 * 1024
+    func remaining(_ free: Int) throws -> Lease {
+        try Lease(384 * mib - Int(capture_budget_used()) - free)
+    }
+    func expectLimit(_ work: () throws -> Void) throws {
+        do {
+            try work()
+            preconditionFailure("Expected a display budget rejection")
+        } catch let failure as CaptureFailure {
+            precondition(failure.code == Int32(SP_LIMIT))
+        }
+    }
+    let raw = Data(repeating: 255, count: mib)
+    let first = try bridge.begin(1, epoch: 0)
+    try bridge.ingest(first, rgba: raw, width: 512, height: 512)
+    try bridge.startEditing(first, assumed: false)
+    let frame = try bridge.preview(first)
+    try bridge.end(first)
+
+    // Enough for preview verification and the committed source, but not
+    // for the redundant display copy previously allocated after commit.
+    let second = try bridge.begin(2, epoch: 0)
+    let (pin, image) = try withExtendedLifetime(remaining(2 * mib + 8192)) {
+        try bridge.pinReviewed(second, frame: frame, replaceId: 0, originX: 0, originY: 0)
+    }
+    precondition(image.pixels == raw)
+    try bridge.end(second)
+    let original = try bridge.pinCounts()
+    precondition(original == PinCounts(pins: 1, sources: 1, pinnedBytes: UInt64(mib)))
+
+    let third = try bridge.begin(3, epoch: 0)
+    try withExtendedLifetime(remaining(mib)) {
+        try expectLimit {
+            _ = try bridge.pinReviewed(third, frame: frame, replaceId: pin.pinId, originX: 0, originY: 0)
+        }
+    }
+    try bridge.end(third)
+    let unchanged = try bridge.pinInfo(pin.pinId)
+    precondition(unchanged == pin)
+    try bridge.closeDocument()
+
+    // Simulate another native lease arriving after selection ingestion.
+    let fourth = try bridge.begin(4, epoch: 0)
+    try bridge.ingest(fourth, rgba: raw, width: 512, height: 512)
+    try withExtendedLifetime(remaining(8192)) {
+        let fresh = try bridge.pinFromIngest(fourth, originX: 0, originY: 0, assumed: false)
+        try expectLimit { _ = try bridge.imageForNewPin(fresh) }
+        let counts = try bridge.pinCounts()
+        precondition(counts == original)
+    }
+    try bridge.end(fourth)
+    let recovered = try bridge.pinImage(pin)
+    precondition(recovered.pixels == raw)
+    try bridge.closePin(pin.pinId)
+}
+
 func pinTests() throws {
     precondition(MemoryLayout<CapturePinInfo>.size == 88 && MemoryLayout<CapturePinInfo>.alignment == 8)
     precondition(MemoryLayout<CapturePinInfo>.offset(of: \.origin_x) == 24)
@@ -75,7 +134,13 @@ func pinTests() throws {
     app.setActivationPolicy(.prohibited)
 
     let worker = CaptureWorker()
-    var generation: UInt64 = 0
+    var pressure: Result<Void, Error>?
+    worker.enqueue({ try pinPressureTests($0) }) { pressure = $0 }
+    waitMain { pressure != nil }
+    try pressure!.get()
+    precondition(capture_budget_used() == 0)
+    print("Swift editor pin under pressure, failed replacement and new-pin rollback passed")
+    var generation: UInt64 = 4
     var lastError: Error?
     let manager = PinManager(
         worker: worker,
@@ -222,7 +287,7 @@ func pinTests() throws {
     }
     precondition(manager.openCount == 6)
 
-    // With all 6 4K panels visible (398.13 MiB / 384 MiB total due to native CGDataProvider buffers),
+    // With all 6 4K panels visible (379.69 MiB / 384 MiB total due to native CGDataProvider buffers),
     // a new full-4K frame lease hits the 384 MiB global limit honestly without dropping existing pins.
     do {
         _ = try Lease(one4k)

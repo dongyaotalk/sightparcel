@@ -92,6 +92,32 @@ extension Bridge {
         return PinCounts(pins: Int(pins), sources: Int(sources), pinnedBytes: bytes)
     }
 
+    // A replacement cannot be rolled back once the old Rust source is gone.
+    // Build the display from the verified, already leased editor bytes first.
+    func pinReviewed(_ t: Ticket, frame: EditorFrame, replaceId: UInt64,
+                     originX: Int64, originY: Int64) throws -> (PinSnapshot, SharedPinImage) {
+        try verifyPreview(t, frame)
+        let image = try SharedPinImage(size: frame.size, pixels: frame.pixels)
+        let snap = try pinFromEditor(t, version: frame.version, replacePinId: replaceId,
+                                     originX: originX, originY: originY)
+        return (snap, image)
+    }
+
+    func pinImage(_ snap: PinSnapshot) throws -> SharedPinImage {
+        let pixels = try pinRgba(snap.pinId, expectedBytes: snap.rgbaLen)
+        return try SharedPinImage(size: snap.size, pixels: pixels)
+    }
+
+    // Ingestion consumes the compact source. If the display lease or image
+    // fails, retire only this new pin before returning to the main thread.
+    func imageForNewPin(_ snap: PinSnapshot) throws -> SharedPinImage {
+        do { return try pinImage(snap) }
+        catch {
+            try closePin(snap.pinId)
+            throw error
+        }
+    }
+
     func pinRgba(_ pinId: UInt64, expectedBytes: Int) throws -> Data {
         var data = try allocatedBytes(expectedBytes)
         var count: UInt64 = 0
