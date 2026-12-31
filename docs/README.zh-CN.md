@@ -2,45 +2,55 @@
 
 **截取所见，留作素材。** · [English](../README.md)
 
-视笺是一款开发中的轻量本地桌面截图工具。第一个目标是按下快捷键，在单块屏幕上框选内容，再把像素准确地粘贴到另一个应用。保存普通 PNG 同样是基本操作。在 macOS 中，框选后按 **E** 打开[原生编辑器](../hosts/macos/README.md#annotate)，用矩形、直线、箭头和画笔标注；按 **P**（或在编辑器按 **⌘P**、或在状态栏点击 **Pin from Clipboard**）打开[原生悬浮贴图](../hosts/macos/README.md#floating-pins)，与文件工具共用 Rust 渲染器和贴图核心模型。Windows 悬浮贴图待开发。
+视笺是一款开发中的轻量本地桌面视觉采集工具，采用安全 Rust 核心与原生桌面宿主架构。日常截图在本地完成像素复制或新文件 PNG 保存，无需账号、云服务或后台轮询。
 
-**开发中 · 0.1.0-dev**
+**开发中 · 0.1.0-dev · [R01 源码预览候选报告](release/preview-report.md)**
 
-目前仓库已包含无头 Rust 核心与目录库（`sightparcel-core`、`sightparcel-artifact`）、显式文件命令行工具（`sightparcel-cli`）、`CaptureArtifact 0.1` Schema 校验以及单显示器 macOS 原生宿主（`sightparcel-ffi` + AppKit）。尚未提供签名发布版或公开安装包。各平台的验证状态见[支持矩阵](platform-support.md)。
+> **预览范围说明**：[R01 开发者预览](release/preview-report.md)仅获批作为 **macOS Intel（`x86_64`）单平台源码预览**（无头 Rust/CLI 与 macOS Intel 源码检出结论为 `GO`；全平台发行、签名/打包二进制、Apple Silicon 真机界面、Windows 与 Linux 均为 `NO-GO`）。当前尚无安装包、签名下载或公开发行。详见[支持矩阵](platform-support.md)与[决策 0011](decisions/0011-preview-gates.md)。
 
-[显示器映射与取色规则](decisions/0010-mixed-display-contract.md)已通过 Rust 核心及 [macOS ABI 1.3 宿主决策](decisions/0010b-macos-display.md)接入。macOS 宿主现已支持显式 **C** / **⇧C**（`#RRGGBB` / `rgb(r, g, b)`）纯文本取色剪贴板（与 PNG 图片复制完全隔离），在未标记的 `assumed_srgb` 帧上严格拒绝精确取色，并在无法证实跨屏同步帧时间时自动收敛到指针所在的单块未旋转显示器。物理多屏接缝、旋转屏幕与 Windows 宿主集成仍待后续实机验证。
+## 原版合成 macOS 预览画面
 
-macOS 选区窗口可以按原始像素直接显示符合条件的 sRGB 冻结帧，复制和保存仍保留原始像素尺寸。[Intel Mac 实测](development/benchmark.md#macos-selection-preview)分别记录选区可操作与外部粘贴的耗时。
+以下两张截图严格由视笺真实 macOS AppKit 视图与 Rust PNG 编码器在原创合成几何题卡上渲染生成（零真实桌面像素、零元数据块，详见[截图来源说明](screenshots/README.md)）：
 
-## 使用方式
+![视笺 macOS 选区遮罩与操作工具栏在原创合成几何题卡上的渲染结果](screenshots/macos-capture.png)
 
-1. 主动触发截图，拖动选区。提交前按 Esc 可取消。
-2. 复制选区或保存新的 PNG。日常截图在本机完成，无需账号。
-3. 编辑时按 **1–4** 切换工具，按 **⌘Z** 撤销、**⇧⌘Z** 重做。选中图层后重新拖动可替换它。
-4. **⌘S** 保存可编辑副本，可能保留裁剪前选区和隐藏标注。用菜单中的 **Open Editable Copy…** 重开本地 `.capart` 目录。修改后请另存到新路径。撤销记录只在本次窗口中有效。
-5. **⌘C** 复制图片，**⇧⌘S** 导出 PNG。**Review Share…** 可先审阅最终可见像素，再把扁平副本保存到本机。应用不会自动发送文件。
+![视笺 macOS 原生标注编辑器与悬浮贴图在原创合成几何题卡上的渲染结果](screenshots/macos-pin.png)
 
-Windows 与 macOS 原生宿主负责权限、窗口及剪贴板。[Rust 核心](../crates/capture-core/src/lib.rs)负责有资源上限的像素处理和编辑状态。[可选交换格式](architecture.md#captureartifact-01)独立演进。
+## 能力与验证状态
 
-## 本地验证
+| 模块 / 平台 | `0.1.0-dev` 当前状态 | 说明 |
+| --- | --- | --- |
+| 无头 Rust 核心、PNG 输出、`CaptureArtifact 0.1` 与 CLI | 已验证（源码） | 安全 Rust（`#![forbid(unsafe_code)]`）、有界内存账本、JSON Schema、[纯标准库 Python 读取示例](protocol/consumer-guide.md) |
+| macOS Intel（`x86_64`）宿主 | 已验证单屏合成预览（源码） | 单屏主动截帧、原生比例 sRGB 直接预览、PNG 复制/保存、**E** 原生编辑器（`1–4` 工具、撤销/重做、重开修订、`Review Share…`）、**P** / **⌘P** 悬浮贴图（12 张 / 192 MiB 去重子预算、共享视图零拷贝、剪贴板贴图）、显式 **C** / **⇧C** 规范 HEX/RGB 文本取色（`assumed_srgb` 拒绝） |
+| macOS Apple Silicon（`arm64`） | 仅 CI 原生构建与无头验证（GUI `NO-GO`） | `mac_arm64` 定时 CI 构建与测试通过；缺乏真机界面实测 |
+| Windows 11 x64 / Linux | 未实现（`NO-GO`） | Windows 宿主（`T02w`–`T09c`）与 Linux 门户（`T14`）待开发；`fs_windows` 仅覆盖无头文件库与 CLI |
+| 可选扩展与二进制分发 | 未包含（`NO-GO`） | 不含长截图、ZIP 归档、离线 OCR、录屏、原生 HDR 保真或签名安装包 |
 
-运行 `cargo run --locked -p sightparcel-cli -- export-image input.capart visible.png`，可以把矩形、直线、箭头和画笔标注渲染到新的裁剪 PNG。使用同一工具的 `share input.capart visible.capart` 可生成经验证的扁平副本。可编辑目录可能保留隐藏标注和裁剪框外的像素。详见[读回示例](protocol/consumer-guide.md)。
+## 构建、权限与隐私边界
 
-准备 Git、Python 3.11 及以上版本、rustup 与[指定版本的 Rust](../rust-toolchain.toml)。在仓库根目录执行对应命令。
+- **源码构建与检查**：准备 Git、Python 3.11 及以上版本、rustup 与[指定工具链](../rust-toolchain.toml)。在仓库根目录运行 `bash scripts/check.sh`（Windows 运行 `pwsh -File scripts/check.ps1`），在 Intel macOS 上运行 `bash scripts/build_macos.sh --target x86_64-apple-darwin --run-tests`（详见[macOS 宿主说明](../hosts/macos/README.md)与[本地检查说明](../scripts/README.md)）。
+- **系统权限**：macOS 仅在用户主动触发（`⌃⌥S` 或状态栏菜单）时检查屏幕录制权限，不申请辅助功能、输入监控、开机自启或联网权限；闲置时零屏幕轮询。
+- **已知限制**：实机 macOS 实时截图当前收敛至指针所在的单块未旋转显示器；macOS 15 未标记的 `assumed_srgb` 帧会明确提示并拒绝 **C** / **⇧C** 精确取色（`SP_COLOR`）。详见[实测基准](development/benchmark.md)与[用户流程记录](development/user-flow.md)。
+
+## 普通 PNG 与 CaptureArtifact 0.1
+
+1. 主动触发截图并拖动选区，按 **Return** 复制 PNG 或 **⌘S** 保存到新文件（永不覆盖已有文件）；提交前按 **Esc** 干净取消。
+2. 按 **E** 进入标注（矩形、直线、箭头、画笔），按 **P** 创建原生置顶悬浮贴图（整屏帧缓冲在进入编辑或贴图前即释放）。
+3. 仅在需要保留原始选区与可编辑图层以便后续重开修改时，在编辑器中按 **⌘S** 保存可编辑 `.capart` 目录；对外分享前请使用 **Review Share…** 或 `sightparcel-cli share` 审阅扁平化最终像素。`CaptureArtifact 0.1` 仍为未冻结的开发格式（详见[协议规范](protocol/capture-artifact.md)与[互操作记录](development/interoperability.md)）。
 
 ```sh
-bash scripts/check.sh
+cargo run --locked -p sightparcel-cli -- export-image input.capart visible.png
+cargo run --locked -p sightparcel-cli -- share input.capart visible.capart
 ```
 
-```powershell
-pwsh -File scripts/check.ps1
-```
+## 参考声明与许可
 
-Rust 测试覆盖核心像素/会话契约、普通 PNG 输出、`CaptureArtifact 0.1` 目录与 `sightparcel-cli`。Python 测试覆盖合并规则、任务范围、合成样例与 JSON Schema 校验。单独的依赖审计及 `--bootstrap-schema` 说明见[检查说明](../scripts/README.md)。
+视笺是独立原创的 [MIT 许可](../LICENSE)项目（见[版权声明](../NOTICE.md)）。外部参考仓库（`MrTangLuyao/sniplite`、`hpcex/sniplite_mod`、`MMFoundation/OhMyShot`、`sw33tLie/macshot`）均长期保留在仓库外部，严格仅作只读行为与测量方法参考，零源码或素材移植；完整参考记录与 Cargo 依赖台账见[THIRD_PARTY.md](../THIRD_PARTY.md)。
 
 ## 项目入口
 
-- [产品范围](product.md) · [架构](architecture.md) · [决策记录](decisions/0001-project-boundaries.md)
-- [开发路线](roadmap.md) · [真机验收](development/acceptance.md) · [CI 规则](development/ci-policy.md)
-- [参与开发](../CONTRIBUTING.md) · [Issue 与 PR 流程](../WORKFLOW.md) · [安全](../SECURITY.md)
+- [R01 预览候选报告](release/preview-report.md) · [支持矩阵](platform-support.md) · [决策 0011](decisions/0011-preview-gates.md)
+- [产品范围](product.md) · [架构](architecture.md) · [开发路线](roadmap.md)
+- [真机验收](development/acceptance.md) · [实测基准](development/benchmark.md) · [用户流程](development/user-flow.md) · [互操作记录](development/interoperability.md) · [CI 规则](development/ci-policy.md)
+- [macOS 宿主说明](../hosts/macos/README.md) · [参与开发](../CONTRIBUTING.md) · [Issue 与 PR 流程](../WORKFLOW.md) · [安全](../SECURITY.md)
 - [变更记录](../CHANGELOG.md) · [MIT 许可](../LICENSE) · [声明](../NOTICE.md) · [参考来源](../THIRD_PARTY.md)
