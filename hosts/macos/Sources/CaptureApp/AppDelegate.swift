@@ -29,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var quitting = false
     private var waitingForFrame = false
     private var starting = false
+    private var inlineActive = false
+    private var inlineDocumentMayExist = false
     #if DEVICE_TRIALS
     private var probe: DeviceProbe?
     #endif
@@ -192,6 +194,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func trigger(hotkey: Bool = false) {
+        if editor != nil {
+            bringEditorToFront()
+            statusMenu.setTransientIssue(L10n.reasonEditorOpen)
+            updateTooltip(L10n.reasonEditorOpen)
+            return
+        }
         guard !busy, !starting, !quitting, generation < .max, epoch < .max else { return }
         #if DEVICE_TRIALS
         guard let probe, probe.acceptsTrigger(hotkey: hotkey) else { return }
@@ -304,8 +312,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     return nil
                 },
+                openInline: { [weak self] rect, completion in
+                    self?.openInline(rect, completion: completion)
+                },
+                editInline: { [weak self] version, drawing, completion in
+                    self?.editInline(version: version, drawing: drawing, completion: completion)
+                },
                 confirm: { [weak self] rect, destination in
                     self?.select(rect, destination, token)
+                },
+                confirmInline: { [weak self] _, destination in
+                    self?.selectInline(destination)
                 },
                 cancel: { [weak self] in self?.cancel() }
             )
@@ -511,6 +528,240 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Inline annotation
+
+    private func openInline(_ rect: CGRect, completion: @escaping (Result<InlineSnapshot, Error>) -> Void) {
+        guard !quitting, !inlineActive, let token = ticket, let frozen = frame else {
+            completion(.failure(CaptureFailure(Int32(SP_STALE))))
+            return
+        }
+        let w = Int(rect.width), h = Int(rect.height)
+        guard w > 0, h > 0 else {
+            completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+            return
+        }
+        inlineActive = true
+        inlineDocumentMayExist = true
+        let assumed = frozen.assumedSRGB
+        let color = frozen.color
+        let startUs = frozen.startUs
+        let endUs = frozen.endUs
+        let updateKind = frozen.updateKind
+        let stampKind = frozen.stampKind
+        let stampUs = frozen.stampUs
+        var handoff: Frozen? = frozen
+        worker.enqueue({ bridge -> InlineSnapshot in
+            try token.check()
+            guard let src = handoff else { throw ScreenError.frame }
+            let compact = try src.compact(rect, ticket: token)
+            handoff = nil
+            try bridge.stageDisplayFrame(
+                token, index: 0, rgba: compact, width: w, height: h, color: color,
+                startUs: startUs, endUs: endUs, update: updateKind,
+                stampKind: stampKind, stampUs: stampUs
+            )
+            let local = try LogicalRect(x: 0, y: 0, width: w, height: h)
+            let desc = CaptureDisplay(
+                logical_x: 0, logical_y: 0, logical_w: UInt32(w), logical_h: UInt32(h),
+                scale_num: 1, scale_den: 1, rotation: UInt32(SP_ROTATE_0), reserved: 0
+            )
+            _ = try bridge.composeDisplays(
+                token, displays: [desc], selection: local,
+                filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+            )
+            return try bridge.startInline(token, assumed: assumed)
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snapshot):
+                guard self.inlineActive, self.ticket === token else {
+                    self.worker.enqueue({ bridge in try bridge.end(token) }, { _ in })
+                    completion(.failure(CaptureFailure(Int32(SP_CANCELLED))))
+                    return
+                }
+                self.ticket = nil
+                self.frame = nil
+                self.worker.enqueue({ bridge in try bridge.end(token) }, { _ in })
+                completion(.success(snapshot))
+            case .failure(let error):
+                guard self.inlineActive, self.ticket === token else { return }
+                self.inlineActive = false
+                completion(.failure(error))
+                self.finish(error)
+            }
+        }
+    }
+
+    private func editInline(version: UInt64, drawing: Drawing,
+                            completion: @escaping (Result<InlineSnapshot, Error>) -> Void) {
+        guard inlineActive, !quitting else {
+            completion(.failure(CaptureFailure(Int32(SP_STALE))))
+            return
+        }
+        // Retire this edit ticket before delivering the snapshot: the overlay may
+        // synchronously start the next queued edit from the completion handler.
+        runInlineTask({ bridge, ticket in
+            try bridge.edit(ticket, at: version, drawing)
+            return try bridge.inlineSnapshot(ticket)
+        }, endInTask: true, done: completion)
+    }
+
+    private func runInlineTask<T>(_ task: @escaping (Bridge, Ticket) throws -> T,
+                                  endInTask: Bool = false,
+                                  done: @escaping (Result<T, Error>) -> Void) {
+        guard inlineActive, !quitting, let (generation, epoch) = nextGeneration() else {
+            done(.failure(CaptureFailure(Int32(SP_STALE))))
+            return
+        }
+        worker.enqueue({ bridge -> Ticket in
+            try bridge.begin(generation, epoch: epoch)
+        }) { [weak self] beginResult in
+            guard let self else { return }
+            switch beginResult {
+            case .failure(let error):
+                if self.inlineActive { done(.failure(error)) }
+            case .success(let ticket):
+                guard self.inlineActive, !self.quitting else {
+                    self.worker.enqueue({ bridge in
+                        _ = try? bridge.end(ticket)
+                        _ = try? bridge.closeDocument()
+                    }, { _ in })
+                    return
+                }
+                self.ticket = ticket
+                self.worker.enqueue({ bridge in
+                    do {
+                        let value = try task(bridge, ticket)
+                        if endInTask { try bridge.end(ticket) }
+                        return value
+                    } catch {
+                        if endInTask { _ = try? bridge.end(ticket) }
+                        throw error
+                    }
+                }) { [weak self] result in
+                    guard let self else { return }
+                    guard self.inlineActive else {
+                        self.worker.enqueue({ bridge in
+                            _ = try? bridge.end(ticket)
+                            _ = try? bridge.closeDocument()
+                        }, { _ in })
+                        if self.ticket === ticket { self.ticket = nil }
+                        return
+                    }
+                    if endInTask {
+                        if self.ticket === ticket { self.ticket = nil }
+                        done(result)
+                        return
+                    }
+                    done(result)
+                    if self.ticket === ticket {
+                        self.worker.enqueue({ bridge in try bridge.end(ticket) }, { _ in })
+                        self.ticket = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectInline(_ destination: Destination) {
+        guard inlineActive else { return }
+        switch destination {
+        case .copy:
+            copyInlineOutput()
+        case .save:
+            saveInlinePanel()
+        case .edit:
+            transferInlineToEditor()
+        default:
+            overlay?.inlineOutputCancelled()
+        }
+    }
+
+    private func copyInlineOutput() {
+        runInlineTask({ bridge, ticket -> Data in
+            try bridge.renderForOutput(ticket)
+            try bridge.prepare(ticket)
+            return try bridge.png(ticket)
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let data):
+                guard let ticket = self.ticket else {
+                    self.inlineOutputFailed(CaptureFailure(Int32(SP_STALE)), destination: .copy)
+                    return
+                }
+                self.statusMenu.setPhase(.committing)
+                self.updateTooltip(L10n.statusFinishing)
+                do {
+                    try Clipboard.publish(data, ticket: ticket)
+                    self.finish(nil, message: L10n.statusCopiedPng)
+                } catch {
+                    self.inlineOutputFailed(error, destination: .copy)
+                }
+            case .failure(let error):
+                self.inlineOutputFailed(error, destination: .copy)
+            }
+        }
+    }
+
+    private func saveInlinePanel() {
+        guard inlineActive, picker == nil else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "Selection.png"
+        panel.canCreateDirectories = false
+        panel.message = L10n.savePngMessage
+        picker = panel
+        panel.begin { [weak self, weak panel] response in
+            guard let self, let panel, self.picker === panel else { return }
+            self.picker = nil
+            guard response == .OK, let url = panel.url, self.inlineActive else {
+                self.overlay?.inlineOutputCancelled()
+                return
+            }
+            self.saveInlineOutput(to: url)
+        }
+    }
+
+    private func saveInlineOutput(to url: URL) {
+        runInlineTask({ bridge, ticket in
+            try bridge.renderForOutput(ticket)
+            try bridge.prepare(ticket)
+            try bridge.save(ticket, to: url)
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                self.finish(nil, message: L10n.statusSavedPng)
+            case .failure(let error):
+                self.inlineOutputFailed(error, destination: .save)
+            }
+        }
+    }
+
+    private func inlineOutputFailed(_ error: Error, destination: Destination) {
+        let message = destination == .save
+            ? L10n.inlineSaveFailed(error.localizedDescription)
+            : L10n.inlineCopyFailed(error.localizedDescription)
+        overlay?.inlineOutputFailed(message)
+        statusMenu.setPhase(.capturing(L10n.statusSelecting))
+        updateTooltip(L10n.statusSelecting)
+    }
+
+    private func transferInlineToEditor() {
+        guard inlineActive, let view = overlay?.contentView as? SelectionView else { return }
+        let counts = view.inlineHistoryCounts
+        overlay?.detach()
+        overlay = nil
+        inlineActive = false
+        inlineDocumentMayExist = false
+        ticket = nil
+        topology = nil
+        display = nil
+        NSApp.activate(ignoringOtherApps: true)
+        presentEditor().startExisting(undoCount: counts.undo, redoCount: counts.redo)
+    }
+
     private func openCopy() {
         if editor != nil { bringEditorToFront(); return }
         guard !busy, !starting, !quitting else { return }
@@ -653,6 +904,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEVICE_TRIALS
         probe?.completed(error: error, message: message, token: ticket)
         #endif
+        let hadInlineDocument = inlineDocumentMayExist
+        inlineDocumentMayExist = false
+        inlineActive = false
         if let token = ticket {
             if error != nil { token.cancel() }
             retire(token)
@@ -667,6 +921,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         picker = nil
         activePanel?.cancel(nil)
         statusMenu.setPhase(.idle)
+        if hadInlineDocument {
+            worker.enqueue({ bridge in try bridge.closeDocument() }, { _ in })
+        }
         if let error {
             if (error as? ScreenError) == .permission {
                 statusMenu.setPermissionIssue(true)

@@ -50,7 +50,7 @@ fn scroll_abi_layout_stitch_save_reopen_and_pin() {
     assert_eq!(align_of::<CaptureScrollFrame>(), 8);
     assert_eq!(size_of::<CaptureScrollInfo>(), 48);
     assert_eq!(align_of::<CaptureScrollInfo>(), 8);
-    assert_eq!(capture_api_version(), (1 << 16) | 4);
+    assert_eq!(capture_api_version(), (1 << 16) | 5);
 
     let tmp = TempRoot::new("roundtrip");
     let mut s: *mut CaptureSession = ptr::null_mut();

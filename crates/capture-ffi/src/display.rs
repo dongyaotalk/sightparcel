@@ -222,7 +222,7 @@ pub unsafe extern "C" fn capture_display_stage_frame(
         // SAFETY: caller guarantees aligned, complete, live inputs for this call.
         let (s, t, m) = unsafe { (input(session)?, input(token)?, input(meta)?) };
         if m.abi_major != 1
-            || !(3..=4).contains(&m.abi_minor)
+            || !(3..=5).contains(&m.abi_minor)
             || m.struct_size as usize != size_of::<CaptureFrameMeta>()
         {
             return Err(VERSION);
@@ -311,7 +311,7 @@ pub unsafe extern "C" fn capture_display_compose(
         let (out, s, t, d) =
             unsafe { (initialize(out)?, input(session)?, input(token)?, input(op)?) };
         if d.abi_major != 1
-            || !(3..=4).contains(&d.abi_minor)
+            || !(3..=5).contains(&d.abi_minor)
             || d.struct_size as usize != size_of::<CaptureComposeOp>()
             || info_size as usize != size_of::<CaptureComposeInfo>()
         {

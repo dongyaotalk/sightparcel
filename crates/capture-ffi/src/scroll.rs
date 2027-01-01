@@ -1,4 +1,4 @@
-//! Internal ABI 1.4 bindings for bounded unidirectional downward vertical
+//! Internal ABI 1.4+ bindings for bounded unidirectional downward vertical
 //! scrolling capture, segmentation and `scroll-1` artifact publication.
 
 use crate::{
@@ -119,8 +119,9 @@ pub unsafe extern "C" fn capture_scroll_start(
     guard(|| {
         // SAFETY: caller guarantees live handles and complete POD for this call.
         let (s, t, cfg) = unsafe { (input(session)?, input(token)?, input(config)?) };
-        if (cfg.abi_major, cfg.abi_minor, cfg.struct_size)
-            != (1, 4, size_of::<CaptureScrollConfig>() as u32)
+        if cfg.abi_major != 1
+            || !(4..=5).contains(&cfg.abi_minor)
+            || cfg.struct_size as usize != size_of::<CaptureScrollConfig>()
         {
             return Err(VERSION);
         }
@@ -187,8 +188,9 @@ pub unsafe extern "C" fn capture_scroll_feed(
                 input(frame)?,
             )
         };
-        if (f.abi_major, f.abi_minor, f.struct_size)
-            != (1, 4, size_of::<CaptureScrollFrame>() as u32)
+        if f.abi_major != 1
+            || !(4..=5).contains(&f.abi_minor)
+            || f.struct_size as usize != size_of::<CaptureScrollFrame>()
             || info_size as usize != size_of::<CaptureScrollInfo>()
         {
             return Err(VERSION);

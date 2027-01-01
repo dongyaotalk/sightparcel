@@ -314,6 +314,14 @@ final class DeviceProbe: NSObject {
             runUX02Fixture(worker: worker, nextTicket: nextTicket)
             return
         }
+        if mode == "ux03-fixture" {
+            guard let worker, let nextTicket else {
+                record("ux03_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            runUX03Fixture(worker: worker, nextTicket: nextTicket)
+            return
+        }
         if mode == "scroll-fixture" {
             guard let worker, let nextTicket else {
                 record("scroll_setup_failed"); quit(); return
@@ -1074,6 +1082,412 @@ final class DeviceProbe: NSObject {
         }
     }
 
+
+    // Permission-free UX03 AppKit fixture: real Overlay + SelectionView + CaptureWorker + Rust
+    // ABI 1.5 inline document. Verifies crop-local first stroke geometry, endpoint replace,
+    // undo/redo, retained objects after a failed copy, PNG copy parity (arrow visible), full-frame
+    // reference release and ledger cleanup, then a fresh continuous capture with no stale objects.
+    private func runUX03Fixture(worker: CaptureWorker, nextTicket: @escaping () -> (UInt64, UInt64)?) {
+        sample()
+        func spin(_ condition: @escaping () -> Bool, timeout: TimeInterval = 8) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+            }
+            return condition()
+        }
+        func key(_ code: UInt16, chars: String = "", flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                isARepeat: false, keyCode: code
+            )!
+        }
+        func mouse(_ type: NSEvent.EventType, at pt: CGPoint) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: pt, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            )!
+        }
+        func drag(_ view: SelectionView, _ points: [CGPoint]) {
+            guard let first = points.first, let last = points.last else { return }
+            view.mouseDown(with: mouse(.leftMouseDown, at: first))
+            for pt in points.dropFirst() { view.mouseDragged(with: mouse(.leftMouseDragged, at: pt)) }
+            view.mouseUp(with: mouse(.leftMouseUp, at: last))
+        }
+        func makeFrame(_ w: Int, _ h: Int) throws -> Frozen {
+            let size = try PixelSize(w, h)
+            var rgba = Data(count: size.bytes)
+            rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                for y in 0..<h {
+                    let rule = (y % 32 == 0)
+                    for x in 0..<w {
+                        let i = (y * w + x) * 4
+                        if rule || (x % 32 == 0) {
+                            raw[i] = 236; raw[i + 1] = 240; raw[i + 2] = 244; raw[i + 3] = 255
+                        } else {
+                            raw[i] = UInt8(((x * 5 + y * 3) & 0x7F) + 65)
+                            raw[i + 1] = UInt8(((x * 3 + y * 7) & 0x7F) + 45)
+                            raw[i + 2] = UInt8((((x ^ y) * 5) & 0x5F) + 30)
+                            raw[i + 3] = 255
+                        }
+                    }
+                }
+            }
+            let bmp = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            let img = CGImage(
+                width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size.stride,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: bmp),
+                provider: CGDataProvider(data: rgba as CFData)!, decode: nil, shouldInterpolate: false,
+                intent: .defaultIntent
+            )!
+            return try Frozen(img, size: size, lease: Lease(size.bytes))
+        }
+        func expectedPoint(_ p: CGPoint, in sel: CGRect, cropW: Int, cropH: Int) -> InlinePoint {
+            let fx = Double((p.x - sel.minX) / sel.width)
+            let fy = Double((sel.maxY - p.y) / sel.height)
+            return InlinePoint(x16: Int64((fx * Double(cropW) * 16).rounded()),
+                               y16: Int64((fy * Double(cropH) * 16).rounded()))
+        }
+        func viewPoint(_ p: InlinePoint, in sel: CGRect, cropW: Int, cropH: Int) -> CGPoint {
+            CGPoint(
+                x: sel.minX + CGFloat(Double(p.x16) / 16.0) / CGFloat(cropW) * sel.width,
+                y: sel.maxY - CGFloat(Double(p.y16) / 16.0) / CGFloat(cropH) * sel.height
+            )
+        }
+        var allOk = false
+        var detail = ""
+        do {
+            let w = 2560, h = 1440
+            let fullBytes = w * h * 4
+            let viewSize = CGSize(width: 1280, height: 720)
+            let spec = try DesktopLayout.normalize([
+                DesktopLayout.RawScreen(id: 1, appKitFrame: CGRect(origin: .zero, size: viewSize),
+                                        uprightWidth: w, uprightHeight: h, rotationDegrees: 0)
+            ])[0]
+            let disp = Display(id: 1, size: try PixelSize(w, h), frame: spec.appKitFrame, spec: spec, totalDisplays: 1)
+            let px = CGRect(x: 1060, y: 572, width: 434, height: 296)
+            let cropW = 434, cropH = 296
+
+            // Phase A: real inline session on a fresh full frame.
+            var handoff: Frozen? = try makeFrame(w, h)
+            let startBudget = capture_budget_used()
+            var picks: [(CGRect, Destination)] = []
+            var copyData: Data?
+            var copyEnded = false
+            var editError: String?
+            let board = NSPasteboard(name: NSPasteboard.Name("sightparcel.ux03.fixture.\(UUID().uuidString)"))
+            var panelRef: Overlay?
+            var svRef: SelectionView?
+            let panel = Overlay(
+                display: disp,
+                frozen: handoff!,
+                restorablePixels: px,
+                scrollPrecheck: { _ in nil },
+                openInline: { rect, completion in
+                    guard let (g, e) = nextTicket() else {
+                        completion(.failure(CaptureFailure(4))); return
+                    }
+                    worker.enqueue({ bridge -> InlineSnapshot in
+                        let t = try bridge.begin(g, epoch: e)
+                        do {
+                            try t.check()
+                            guard let src = handoff else { throw ScreenError.frame }
+                            let cw = Int(rect.width), ch = Int(rect.height)
+                            let compact = try src.compact(rect, ticket: t)
+                            handoff = nil
+                            try bridge.stageDisplayFrame(
+                                t, index: 0, rgba: compact, width: cw, height: ch, color: .verifiedSrgb,
+                                startUs: 1, endUs: 2, update: .staticContent,
+                                stampKind: .none, stampUs: 0
+                            )
+                            let local = try LogicalRect(x: 0, y: 0, width: cw, height: ch)
+                            let desc = CaptureDisplay(
+                                logical_x: 0, logical_y: 0, logical_w: UInt32(cw), logical_h: UInt32(ch),
+                                scale_num: 1, scale_den: 1, rotation: UInt32(SP_ROTATE_0), reserved: 0
+                            )
+                            _ = try bridge.composeDisplays(
+                                t, displays: [desc], selection: local,
+                                filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+                            )
+                            let snap = try bridge.startInline(t, assumed: false)
+                            try bridge.end(t)
+                            return snap
+                        } catch {
+                            _ = try? bridge.end(t)
+                            throw error
+                        }
+                    }) { result in completion(result) }
+                },
+                editInline: { version, drawing, completion in
+                    guard let (g, e) = nextTicket() else {
+                        completion(.failure(CaptureFailure(4))); return
+                    }
+                    worker.enqueue({ bridge -> InlineSnapshot in
+                        let t = try bridge.begin(g, epoch: e)
+                        do {
+                            try bridge.edit(t, at: version, drawing)
+                            let snap = try bridge.inlineSnapshot(t)
+                            try bridge.end(t)
+                            return snap
+                        } catch {
+                            _ = try? bridge.end(t)
+                            throw error
+                        }
+                    }) { result in
+                        if case .failure(let error) = result { editError = error.localizedDescription }
+                        completion(result)
+                    }
+                },
+                confirm: { _, _ in },
+                confirmInline: { rect, destination in
+                    picks.append((rect, destination))
+                    guard destination == .copy, let (g, e) = nextTicket() else { return }
+                    worker.enqueue({ bridge -> (Data, Ticket) in
+                        let t = try bridge.begin(g, epoch: e)
+                        try bridge.renderForOutput(t)
+                        try bridge.prepare(t)
+                        return (try bridge.png(t), t)
+                    }) { result in
+                        switch result {
+                        case .success(let (data, ticket)):
+                            do {
+                                try Clipboard.publish(data, ticket: ticket, to: board)
+                                copyData = data
+                            } catch {
+                                editError = error.localizedDescription
+                                panelRef?.inlineOutputFailed(error.localizedDescription)
+                            }
+                            worker.enqueue({ bridge in try bridge.end(ticket) }) { end in
+                                if case .failure(let error) = end { editError = "end: \(error)" }
+                                copyEnded = true
+                            }
+                        case .failure(let error):
+                            editError = error.localizedDescription
+                            panelRef?.inlineOutputFailed(error.localizedDescription)
+                            copyEnded = true
+                        }
+                    }
+                },
+                cancel: {}
+            )
+            panelRef = panel
+            guard let sv = panel.contentView as? SelectionView else {
+                record("ux03_fixture_error no_canvas"); quit(); return
+            }
+            svRef = sv
+            defer {
+                panelRef?.detach()
+                svRef = nil
+                panelRef = nil
+            }
+            _ = svRef
+            sv.keyDown(with: key(15, chars: "r"))
+            precondition(sv.selectedPixels == px, "restored selection must match restorable pixels")
+            let sel = sv.selectedViewRect!
+            precondition(startBudget == fullBytes)
+
+            sv.keyDown(with: key(20, chars: "3")) // arrow
+            let start = viewPoint(InlinePoint(x16: 60 * 16, y16: 190 * 16), in: sel, cropW: cropW, cropH: cropH)
+            let end = viewPoint(InlinePoint(x16: 360 * 16, y16: 80 * 16), in: sel, cropW: cropW, cropH: cropH)
+            drag(sv, [start, CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2), end])
+            guard spin({ sv.inlineReadyForTest && sv.inlineAnnotationsForTest.count == 1 }) else {
+                record("ux03_fixture_error first_stroke_timeout edit \(editError ?? "-")")
+                quit(); return
+            }
+            let arrow0 = sv.inlineAnnotationsForTest[0]
+            var geometryOk = arrow0.kind == .arrow && arrow0.index == 0
+                && arrow0.start == expectedPoint(start, in: sel, cropW: cropW, cropH: cropH)
+                && arrow0.end == expectedPoint(end, in: sel, cropW: cropW, cropH: cropH)
+                && sv.selectedPixels == px && sv.selectedViewRect == sel
+            let frozenReleased = !sv.hasFrozenReferenceForTest
+            let afterOpenBudget = capture_budget_used()
+            let budgetReleased = frozenReleased && afterOpenBudget > 0 && afterOpenBudget < fullBytes / 2
+            record("ux03_inline_geometry \(geometryOk) frozen_released \(frozenReleased) budget \(afterOpenBudget) full \(fullBytes)")
+
+            // Endpoint drag replaces the arrow in the shared Rust document.
+            let endView = viewPoint(arrow0.end, in: sel, cropW: cropW, cropH: cropH)
+            let target = CGPoint(x: endView.x - 30, y: endView.y + 25)
+            drag(sv, [endView, target])
+            let editedOk = spin({ sv.inlineAnnotationsForTest.count == 1 && sv.inlineAnnotationsForTest[0].end != arrow0.end })
+            let arrow1 = sv.inlineAnnotationsForTest[0]
+            let endpointOk = editedOk && arrow1.start == arrow0.start && arrow1.kind == .arrow
+
+            // Undo restores the endpoint; redo reapplies it.
+            sv.keyDown(with: key(6, chars: "z", flags: .command))
+            let undoOk = spin({ sv.inlineAnnotationsForTest.first?.end == arrow0.end && sv.inlineHistoryCounts.undo == 1 && sv.inlineHistoryCounts.redo == 1 })
+            sv.keyDown(with: key(6, chars: "z", flags: [.command, .shift]))
+            let redoOk = spin({ sv.inlineAnnotationsForTest.first?.end == arrow1.end && sv.inlineHistoryCounts.undo == 2 && sv.inlineHistoryCounts.redo == 0 })
+            record("ux03_inline_edit endpoint \(endpointOk) undo \(undoOk) redo \(redoOk)")
+
+            // A failed copy keeps the object and explicit retry via Return produces the PNG.
+            sv.inlineOutputFailed(L10n.inlineCopyFailed("ux03-simulated"))
+            let retained = sv.inlineAnnotationsForTest.count == 1
+                && (sv.noticeTextDisplayed ?? "").contains("ux03-simulated")
+            sv.keyDown(with: key(36, chars: "\r"))
+            let copied = spin({ copyData != nil && copyEnded && picks.count == 1 })
+            var pngOk = false
+            var pngBytes = 0
+            autoreleasepool {
+            if let data = copyData, copied {
+                pngBytes = data.count
+                let decoded = NSBitmapImageRep(data: data)
+                let boardOk = board.data(forType: .png) == data
+                    && picks.count == 1 && picks[0].1 == .copy && picks[0].0 == px
+                let dimsOk = decoded?.pixelsWide == cropW && decoded?.pixelsHigh == cropH
+                // Verify the red default arrow was rendered into the PNG at its midpoint.
+                var strokeVisible = false
+                if let rep = decoded, let cg = rep.cgImage {
+                    var buf = [UInt8](repeating: 0, count: cropW * cropH * 4)
+                    if let ctx = CGContext(data: &buf, width: cropW, height: cropH,
+                                           bitsPerComponent: 8, bytesPerRow: cropW * 4,
+                                           space: CGColorSpaceCreateDeviceRGB(),
+                                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cropW, height: cropH))
+                        let midX = Int(((Double(arrow1.start.x16) + Double(arrow1.end.x16)) / 32.0).rounded())
+                        let midY = Int(((Double(arrow1.start.y16) + Double(arrow1.end.y16)) / 32.0).rounded())
+                        for dy in -2...2 {
+                            for dx in -2...2 {
+                                let x = midX + dx, y = midY + dy
+                                guard x >= 0, x < cropW, y >= 0, y < cropH else { continue }
+                                for flipped in [false, true] {
+                                    let row = flipped ? cropH - 1 - y : y
+                                    let i = (row * cropW + x) * 4
+                                    let r = Int(buf[i]), g = Int(buf[i + 1]), b = Int(buf[i + 2])
+                                    let sx = Int(px.minX) + x, sy = Int(px.minY) + row
+                                    let br = ((sx * 5 + sy * 3) & 0x7F) + 65
+                                    let bg = ((sx * 3 + sy * 7) & 0x7F) + 45
+                                    let bb = (((sx ^ sy) * 5) & 0x5F) + 30
+                                    if r > 170 && r > g + 50 && r > b + 50
+                                        && (abs(r - br) + abs(g - bg) + abs(b - bb) > 60) {
+                                        strokeVisible = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pngOk = boardOk && dimsOk && strokeVisible
+                record("ux03_png bytes \(pngBytes) dims \(dimsOk) board \(boardOk) stroke \(strokeVisible)")
+            }
+            }
+            record("ux03_inline_copy retained \(retained) copied \(copied) png \(pngOk)")
+            copyData = nil
+            board.clearContents()
+            board.releaseGlobally()
+
+            panelRef?.detach()
+            svRef = nil
+            panelRef = nil
+            var docClosed = false
+            worker.enqueue({ bridge in try bridge.closeDocument() }) { closeResult in
+                                if case .failure(let error) = closeResult { editError = "close: \(error)" }
+                                docClosed = true
+                            }
+            let cleanupOk = spin({ docClosed && capture_budget_used() == 0 })
+            record("ux03_inline_cleanup \(cleanupOk) budget \(capture_budget_used()) error \(editError ?? "-")")
+            allOk = geometryOk && budgetReleased && endpointOk && undoOk && redoOk
+                && retained && copied && pngOk && cleanupOk
+
+            // Phase B: a fresh capture right after copying never inherits old objects.
+            if allOk {
+                do {
+                    let px2 = CGRect(x: 320, y: 400, width: 300, height: 200)
+                    let cropW2 = 300, cropH2 = 200
+                    var handoff2: Frozen? = try makeFrame(w, h)
+                    var panel2: Overlay!
+                    panel2 = Overlay(
+                        display: disp, frozen: handoff2!, restorablePixels: px2,
+                        scrollPrecheck: { _ in nil },
+                        openInline: { rect, completion in
+                            guard let (g, e) = nextTicket() else {
+                                completion(.failure(CaptureFailure(4))); return
+                            }
+                            worker.enqueue({ bridge -> InlineSnapshot in
+                                let t = try bridge.begin(g, epoch: e)
+                                do {
+                                    try t.check()
+                                    guard let src = handoff2 else { throw ScreenError.frame }
+                                    let cw = Int(rect.width), ch = Int(rect.height)
+                                    let compact = try src.compact(rect, ticket: t)
+                                    handoff2 = nil
+                                    try bridge.stageDisplayFrame(
+                                        t, index: 0, rgba: compact, width: cw, height: ch, color: .verifiedSrgb,
+                                        startUs: 1, endUs: 2, update: .staticContent,
+                                        stampKind: .none, stampUs: 0
+                                    )
+                                    let local = try LogicalRect(x: 0, y: 0, width: cw, height: ch)
+                                    let desc = CaptureDisplay(
+                                        logical_x: 0, logical_y: 0, logical_w: UInt32(cw), logical_h: UInt32(ch),
+                                        scale_num: 1, scale_den: 1, rotation: UInt32(SP_ROTATE_0), reserved: 0
+                                    )
+                                    _ = try bridge.composeDisplays(
+                                        t, displays: [desc], selection: local,
+                                        filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+                                    )
+                                    let snap = try bridge.startInline(t, assumed: false)
+                                    try bridge.end(t)
+                                    return snap
+                                } catch {
+                                    _ = try? bridge.end(t)
+                                    throw error
+                                }
+                            }) { result in completion(result) }
+                        },
+                        editInline: { version, drawing, completion in
+                            guard let (g, e) = nextTicket() else {
+                                completion(.failure(CaptureFailure(4))); return
+                            }
+                            worker.enqueue({ bridge -> InlineSnapshot in
+                                let t = try bridge.begin(g, epoch: e)
+                                do {
+                                    try bridge.edit(t, at: version, drawing)
+                                    let snap = try bridge.inlineSnapshot(t)
+                                    try bridge.end(t)
+                                    return snap
+                                } catch {
+                                    _ = try? bridge.end(t)
+                                    throw error
+                                }
+                            }) { result in completion(result) }
+                        },
+                        confirm: { _, _ in }, confirmInline: { _, _ in }, cancel: {}
+                    )
+                    guard let sv2 = panel2.contentView as? SelectionView else {
+                        record("ux03_fixture_error second_canvas"); quit(); return
+                    }
+                    sv2.keyDown(with: key(15, chars: "r"))
+                    let sel2 = sv2.selectedViewRect!
+                    sv2.keyDown(with: key(21, chars: "4")) // pen
+                    let p0 = viewPoint(InlinePoint(x16: 30 * 16, y16: 40 * 16), in: sel2, cropW: cropW2, cropH: cropH2)
+                    let p1 = viewPoint(InlinePoint(x16: 120 * 16, y16: 140 * 16), in: sel2, cropW: cropW2, cropH: cropH2)
+                    let p2 = viewPoint(InlinePoint(x16: 250 * 16, y16: 60 * 16), in: sel2, cropW: cropW2, cropH: cropH2)
+                    drag(sv2, [p0, p1, p2])
+                    let secondReady = spin({ sv2.inlineReadyForTest && sv2.inlineAnnotationsForTest.count == 1 })
+                    let fresh = secondReady && sv2.inlineAnnotationsForTest[0].kind == .pen
+                        && sv2.inlineAnnotationsForTest[0].points.count >= 2
+                        && sv2.inlineAnnotationsForTest[0].points != arrow1.points
+                    panel2.detach()
+                    var docClosed2 = false
+                    worker.enqueue({ bridge in try bridge.closeDocument() }) { _ in docClosed2 = true }
+                    let clean2 = spin({ docClosed2 && capture_budget_used() == 0 })
+                    record("ux03_continuous fresh \(fresh) closed \(docClosed2) budget \(capture_budget_used())")
+                    allOk = fresh && clean2
+                } catch {
+                    detail = error.localizedDescription
+                }
+            }
+            sample()
+        } catch {
+            detail = error.localizedDescription
+        }
+        record("ux03_fixture_ok geometry \(allOk) detail \(detail)")
+        record("ux03_fixture \(allOk)")
+        quit()
+    }
+
     private func quit() {
         Self.sourceWindow = nil
         animation?.invalidate()
@@ -1195,7 +1609,7 @@ private func receive() {
 enum BridgeHarness {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--receive-grid" { receive(); return }
-        precondition(capture_api_version() == 65540)
+        precondition(capture_api_version() == 65541)
         precondition(MemoryLayout<CaptureInput>.size == 48 && MemoryLayout<CaptureInput>.alignment == 8)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)

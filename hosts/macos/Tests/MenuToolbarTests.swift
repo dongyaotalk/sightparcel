@@ -110,6 +110,14 @@ private func testLanguageResolutionAndCatalog() {
             assertSingleLanguage(L10n.menuHideAllPins, language: lang, context: "menuHideAllPins")
             assertSingleLanguage(L10n.menuCloseAllPins, language: lang, context: "menuCloseAllPins")
             assertSingleLanguage(L10n.noticeAssumedSrgb, language: lang, context: "noticeAssumedSrgb")
+            assertSingleLanguage(L10n.reasonNoInlineUndo, language: lang, context: "reasonNoInlineUndo")
+            assertSingleLanguage(L10n.reasonNoInlineRedo, language: lang, context: "reasonNoInlineRedo")
+            assertSingleLanguage(L10n.reasonNoSelectedObject, language: lang, context: "reasonNoSelectedObject")
+            assertSingleLanguage(L10n.actionDeleteAnnotation, language: lang, context: "actionDeleteAnnotation")
+            assertSingleLanguage(L10n.inlineEditFailed("detail"), language: lang, context: "inlineEditFailed")
+            assertSingleLanguage(L10n.inlineCopyFailed("detail"), language: lang, context: "inlineCopyFailed")
+            assertSingleLanguage(L10n.inlineSaveFailed("detail"), language: lang, context: "inlineSaveFailed")
+            assertSingleLanguage(L10n.inlineCanvasAccessibility, language: lang, context: "inlineCanvasAccessibility")
             assertSingleLanguage(L10n.noticePreSelection(coord: "(10, 20)", canRestore: true, multiDisplay: true, assumedSRGB: true),
                                  language: lang, context: "noticePreSelection")
             assertSingleLanguage(L10n.scrollRejectMargin(verticalPt: 76, horizontalPt: 768),
@@ -289,17 +297,20 @@ private func testSelectionToolbarLayoutGroupsAppearanceAndAccessibility() throws
                     precondition(!barCenter.intersects(selCenter) && !barCenter.intersects(pinCenter) && !barCenter.intersects(badgeCenter))
                     precondition(!pinCenter.intersects(selCenter) && !pinCenter.intersects(badgeCenter))
 
-                    // Group ordering: Annotate | Undo (disabled in place) | Cancel | Scroll | Color | Save | Copy (rightmost)
+                    // Group ordering: Tools 1-4 | Annotate | Undo/Redo (disabled in place) | Cancel | Scroll | Color | Save | Copy
                     let ids = view.toolbarActionIdentifiers
                     if assumed {
-                        precondition(ids == ["annotate", "undo", "cancel", "scroll", "colorDisabled", "save", "copy"])
+                        precondition(ids == ["toolRect", "toolLine", "toolArrow", "toolPen", "annotate", "undo", "redo", "cancel", "scroll", "colorDisabled", "save", "copy"])
                     } else {
-                        precondition(ids == ["annotate", "undo", "cancel", "scroll", "copyHex", "copyRgb", "save", "copy"])
+                        precondition(ids == ["toolRect", "toolLine", "toolArrow", "toolPen", "annotate", "undo", "redo", "cancel", "scroll", "copyHex", "copyRgb", "save", "copy"])
                     }
                     let undoBtn = view.toolbarButton(id: "undo")!
+                    let redoBtn = view.toolbarButton(id: "redo")!
                     let cancelBtn = view.toolbarButton(id: "cancel")!
                     let copyBtn = view.toolbarButton(id: "copy")!
                     precondition(!undoBtn.isEnabled && (undoBtn.toolTip ?? "").contains(L10n.reasonNoInlineUndo))
+                    precondition(!redoBtn.isEnabled && (redoBtn.toolTip ?? "").contains(L10n.reasonNoInlineRedo))
+                    precondition(view.toolbarButton(id: "toolArrow")!.buttonRole == .toolToggle(selected: false))
                     precondition(cancelBtn.buttonRole == .cancelAction && copyBtn.buttonRole == .primaryCopy)
                     precondition(copyBtn.frame.minX > cancelBtn.frame.maxX && copyBtn.frame.width > cancelBtn.frame.width)
                     for id in ids {
@@ -359,15 +370,21 @@ private func testSelectionToolbarLayoutGroupsAppearanceAndAccessibility() throws
                     ux02Drag(narrowView, from: CGPoint(x: 50, y: 70), to: CGPoint(x: 267, y: 200))
                     precondition(narrowView.toolbarDensity == .folded, "Expected folded toolbar on narrow 320pt canvas, got \(narrowView.toolbarDensity)")
                     precondition(narrowView.toolbarButton(id: "more") != nil)
+                    precondition(narrowView.toolbarButton(id: "toolArrow") != nil)
                     precondition(narrowView.toolbarButton(id: "undo") != nil && !narrowView.toolbarButton(id: "undo")!.isEnabled)
+                    precondition(narrowView.toolbarButton(id: "redo") != nil && !narrowView.toolbarButton(id: "redo")!.isEnabled)
                     precondition(!narrowView.toolbarFrame!.intersects(narrowView.selectedViewRect!))
+                    precondition(narrowView.toolbarFrame!.width <= 304)
                     // Check folded More (⋯) menu enforces assumed_srgb color refusal.
-                    let moreMenu = narrowView.moreColorMenu()
+                    let moreMenu = narrowView.overflowMenu()
+                    let hex = moreMenu.items.first { $0.title == L10n.actionCopyHex }
+                    let rgb = moreMenu.items.first { $0.title == L10n.actionCopyRgb }
                     if assumed {
                         precondition(narrowView.noticeTextDisplayed == L10n.noticeAssumedSrgb)
-                        precondition(moreMenu.items.count == 3 && !moreMenu.items[1].isEnabled && !moreMenu.items[2].isEnabled)
+                        precondition(hex != nil && rgb != nil && !hex!.isEnabled && !rgb!.isEnabled)
+                        precondition(moreMenu.items.contains { !$0.isEnabled && $0.title == L10n.reasonAssumedSrgbColorDisabled })
                     } else {
-                        precondition(moreMenu.items.count == 2 && moreMenu.items[0].isEnabled && moreMenu.items[1].isEnabled)
+                        precondition(hex?.isEnabled == true && rgb?.isEnabled == true)
                     }
                     narrowView.reset()
 
@@ -473,12 +490,465 @@ private func testEditorStyleStripAndUndoStability() throws {
     precondition(sem.wait(timeout: .now() + 5) == .success && capture_budget_used() == 0)
 }
 
+// MARK: - UX03 inline annotation test host
+
+private final class FakeInlineHost {
+    private(set) var version: UInt64 = 0
+    private(set) var states: [[InlineAnnotation]] = [[]]
+    private var cursor = 0
+    private var size: PixelSize?
+    private var source = Data()
+    private var pendingOpen: (() -> Void)?
+    private(set) var openRequests = 0
+    private(set) var editDrawings: [Drawing] = []
+    var autoCompleteOpen = true
+
+    var annotations: [InlineAnnotation] { states[cursor] }
+
+    private func snapshot() -> InlineSnapshot {
+        let current = states[cursor]
+        let frame = EditorFrame(
+            size: size!, version: version, pixels: source,
+            layers: current.map { UInt8($0.kind.rawValue) }, assumedSRGB: false
+        )
+        return InlineSnapshot(frame: frame, annotations: current)
+    }
+
+    private func reindexed(_ items: [InlineAnnotation]) -> [InlineAnnotation] {
+        items.enumerated().map { i, a in
+            InlineAnnotation(index: i, kind: a.kind, rgba: a.rgba, width16: a.width16,
+                             start: a.start, end: a.end, points: a.points)
+        }
+    }
+
+    private func record(_ next: [InlineAnnotation]) {
+        if cursor + 1 < states.count { states.removeSubrange((cursor + 1)...) }
+        states.append(reindexed(next))
+        cursor = states.count - 1
+        version += 1
+    }
+
+    private func annotation(_ drawing: Drawing, kind: InlineTool, index: Int,
+                            rgba: UInt32, width16: UInt32) -> InlineAnnotation? {
+        let pts = drawing.points.map { InlinePoint($0) }
+        switch kind {
+        case .rectangle:
+            guard pts.count == 2 else { return nil }
+            let minX = min(pts[0].x16, pts[1].x16), maxX = max(pts[0].x16, pts[1].x16)
+            let minY = min(pts[0].y16, pts[1].y16), maxY = max(pts[0].y16, pts[1].y16)
+            guard maxX > minX, maxY > minY else { return nil }
+            return InlineAnnotation(index: index, kind: .rectangle, rgba: rgba, width16: width16,
+                                    start: InlinePoint(x16: minX, y16: minY),
+                                    end: InlinePoint(x16: maxX, y16: maxY), points: [])
+        case .line, .arrow:
+            guard pts.count == 2, pts[0] != pts[1] else { return nil }
+            return InlineAnnotation(index: index, kind: kind, rgba: rgba, width16: width16,
+                                    start: pts[0], end: pts[1], points: [])
+        case .pen:
+            guard pts.count >= 2, zip(pts, pts.dropFirst()).allSatisfy({ $0 != $1 }) else { return nil }
+            return InlineAnnotation(index: index, kind: .pen, rgba: rgba, width16: width16,
+                                    start: pts.first!, end: pts.last!, points: pts)
+        }
+    }
+
+    func open(rect: CGRect, completion: @escaping (Result<InlineSnapshot, Error>) -> Void) {
+        openRequests += 1
+        do {
+            let pixelSize = try PixelSize(Int(rect.width), Int(rect.height))
+            size = pixelSize
+            var data = Data(count: pixelSize.bytes)
+            data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                let pattern: [UInt8] = [90, 140, 190, 255]
+                for i in 0..<raw.count { raw[i] = pattern[i % 4] }
+            }
+            source = data
+            version = 0
+            states = [[]]
+            cursor = 0
+            let ready = snapshot()
+            if autoCompleteOpen {
+                completion(.success(ready))
+            } else {
+                pendingOpen = { completion(.success(ready)) }
+            }
+        } catch {
+            completion(.failure(error))
+        }
+    }
+
+    func completeOpen() {
+        let run = pendingOpen
+        pendingOpen = nil
+        run?()
+    }
+
+    func edit(version expected: UInt64, drawing: Drawing,
+              completion: @escaping (Result<InlineSnapshot, Error>) -> Void) {
+        editDrawings.append(drawing)
+        guard expected == version else {
+            completion(.failure(CaptureFailure(Int32(SP_STALE))))
+            return
+        }
+        switch drawing.command {
+        case UInt32(SP_UNDO):
+            guard cursor > 0 else {
+                completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+                return
+            }
+            cursor -= 1
+            version += 1
+        case UInt32(SP_REDO):
+            guard cursor + 1 < states.count else {
+                completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+                return
+            }
+            cursor += 1
+            version += 1
+        case UInt32(SP_REMOVE):
+            var next = states[cursor]
+            guard Int(drawing.index) < next.count else {
+                completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+                return
+            }
+            next.remove(at: Int(drawing.index))
+            record(next)
+        default:
+            guard let kind = InlineTool(rawValue: drawing.command) else {
+                completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+                return
+            }
+            if drawing.index == UInt32.max {
+                guard let item = annotation(drawing, kind: kind, index: states[cursor].count,
+                                            rgba: drawing.rgba, width16: drawing.width16) else {
+                    completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+                    return
+                }
+                record(states[cursor] + [item])
+            } else {
+                var next = states[cursor]
+                let idx = Int(drawing.index)
+                guard idx < next.count, next[idx].kind == kind,
+                      let item = annotation(drawing, kind: kind, index: idx,
+                                            rgba: drawing.rgba, width16: drawing.width16) else {
+                    completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+                    return
+                }
+                next[idx] = item
+                record(next)
+            }
+        }
+        completion(.success(snapshot()))
+    }
+}
+
+private func inlineMouse(_ type: NSEvent.EventType, at pt: CGPoint,
+                         flags: NSEvent.ModifierFlags = []) -> NSEvent {
+    NSEvent.mouseEvent(
+        with: type, location: pt, modifierFlags: flags,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+        context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+    )!
+}
+
+private func inlineDrag(_ view: SelectionView, from a: CGPoint, to b: CGPoint,
+                        flags: NSEvent.ModifierFlags = [], steps: Int = 2) {
+    view.mouseDown(with: inlineMouse(.leftMouseDown, at: a, flags: flags))
+    for i in 1...max(1, steps) {
+        let t = CGFloat(i) / CGFloat(max(1, steps))
+        let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+        view.mouseDragged(with: inlineMouse(.leftMouseDragged, at: p, flags: flags))
+    }
+    view.mouseUp(with: inlineMouse(.leftMouseUp, at: b, flags: flags))
+}
+
+private func makeInlineView(assumed: Bool = false) throws -> (SelectionView, FakeInlineHost, Display) {
+    let viewSize = CGSize(width: 1280, height: 720)
+    let frozen = try makeSyntheticUX02Frame(width: 2560, height: 1440, assumedSRGB: assumed)
+    let spec = try DesktopLayout.normalize([
+        DesktopLayout.RawScreen(id: 1, appKitFrame: CGRect(origin: .zero, size: viewSize),
+                                uprightWidth: 2560, uprightHeight: 1440, rotationDegrees: 0)
+    ])[0]
+    let display = Display(id: 1, size: spec.nativePixels, frame: spec.appKitFrame, spec: spec, totalDisplays: 1)
+    let view = SelectionView(frame: CGRect(origin: .zero, size: viewSize))
+    let host = FakeInlineHost()
+    view.install(frozen, scale: 2, scrollPrecheck: { px in
+        if case .rejected(let msg) = ScrollCapturePrecheck.validate(
+            selectionPixels: px, display: display, usableFrame: CGRect(origin: .zero, size: viewSize)
+        ) { return msg }
+        return nil
+    })
+    view.inlineOpen = { rect, completion in host.open(rect: rect, completion: completion) }
+    view.inlineEdit = { version, drawing, completion in
+        host.edit(version: version, drawing: drawing, completion: completion)
+    }
+    return (view, host, display)
+}
+
+private func expectedInlinePoint(_ p: CGPoint, in sel: CGRect, cropW: Int, cropH: Int) -> InlinePoint {
+    let fx = Double((p.x - sel.minX) / sel.width)
+    let fy = Double((sel.maxY - p.y) / sel.height)
+    return InlinePoint(x16: Int64((fx * Double(cropW) * 16).rounded()),
+                       y16: Int64((fy * Double(cropH) * 16).rounded()))
+}
+
+private func viewPoint(of p: InlinePoint, in sel: CGRect, cropW: Int, cropH: Int) -> CGPoint {
+    CGPoint(
+        x: sel.minX + CGFloat(Double(p.x16) / 16.0) / CGFloat(cropW) * sel.width,
+        y: sel.maxY - CGFloat(Double(p.y16) / 16.0) / CGFloat(cropH) * sel.height
+    )
+}
+
+private func testInlineToolbarAndFirstStroke() throws {
+    let light = NSAppearance(named: .aqua)!
+    for lang in AppLanguage.allCases {
+        try L10n.withLanguage(lang) {
+            try autoreleasepool {
+                let (view, _, _) = try makeInlineView()
+                view.appearance = light
+                var picks = [(CGRect, Destination)]()
+                view.confirmInline = { picks.append(($0, $1)) }
+                view.confirm = { picks.append(($0, $1)) }
+                ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+                let sel = view.selectedViewRect!
+                let px = view.selectedPixels!
+                precondition(px == CGRect(x: 840, y: 624, width: 434, height: 296))
+                precondition(view.toolbarColorBar == nil && view.toolbarWidthBar == nil)
+
+                // Selecting a tool shows its properties and keeps selection handles adjustable before the first stroke.
+                view.keyDown(with: ux02Key(20, chars: "3"))
+                precondition(view.activeToolForTest == .arrow)
+                precondition(view.toolbarColorBar != nil && view.toolbarWidthBar != nil)
+                precondition(view.toolbarButton(id: "toolArrow")!.buttonRole == .toolToggle(selected: true))
+                precondition(view.selectedViewRect == sel)
+                let se = CGPoint(x: sel.maxX, y: sel.minY)
+                inlineDrag(view, from: se, to: CGPoint(x: se.x + 10, y: se.y + 10), steps: 1)
+                precondition(view.selectedPixels != px)
+                precondition(view.activeToolForTest == .arrow)
+                view.reset()
+
+                // First stroke: waiting for the async worker handoff keeps the frozen frame until the snapshot arrives.
+                let (view2, host2, _) = try makeInlineView(assumed: true)
+                var picks2 = [(CGRect, Destination)]()
+                view2.confirmInline = { picks2.append(($0, $1)) }
+                host2.autoCompleteOpen = false
+                ux02Drag(view2, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+                let sel2 = view2.selectedViewRect!
+                precondition(view2.selectedPixels == px)
+                view2.keyDown(with: ux02Key(20, chars: "3"))
+                let bar2 = view2.toolbarFrame!
+                let start = CGPoint(x: 470, y: 370)
+                let end = CGPoint(x: 600, y: 320)
+                view2.mouseDown(with: inlineMouse(.leftMouseDown, at: start))
+                view2.mouseDragged(with: inlineMouse(.leftMouseDragged, at: CGPoint(x: 520, y: 350)))
+                view2.mouseDragged(with: inlineMouse(.leftMouseDragged, at: end))
+                view2.mouseUp(with: inlineMouse(.leftMouseUp, at: end))
+                precondition(host2.openRequests == 1)
+                precondition(view2.inlineActiveForTest && !view2.inlineReadyForTest)
+                precondition(view2.hasFrozenReferenceForTest, "Frozen frame must live until the compact handoff succeeds")
+                // Return before completion is deferred until the pending stroke commits.
+                view2.keyDown(with: ux02Key(36, chars: "\r"))
+                precondition(picks2.isEmpty)
+
+                host2.completeOpen()
+                precondition(view2.inlineReadyForTest)
+                precondition(!view2.hasFrozenReferenceForTest, "Full-screen frozen reference must be released on entering inline annotation")
+                precondition(view2.inlinePreviewImageForTest != nil && view2.inlineBaseImageForTest != nil)
+                precondition(view2.inlineAnnotationsForTest.count == 1)
+                let arrow = view2.inlineAnnotationsForTest[0]
+                precondition(arrow.kind == .arrow && arrow.index == 0)
+                // No first-stroke jump: pointer coordinates map exactly to crop-local 1/16 px and geometry/selection stay put.
+                precondition(arrow.start == expectedInlinePoint(start, in: sel2, cropW: 434, cropH: 296))
+                precondition(arrow.end == expectedInlinePoint(end, in: sel2, cropW: 434, cropH: 296))
+                precondition(view2.selectedViewRect == sel2)
+                precondition(view2.toolbarFrame == bar2, "Toolbar position must stay stable through the first stroke")
+                precondition(view2.inlineSelectedIndexForTest == 0)
+                precondition(view2.inlineHistoryCounts.undo == 1 && view2.inlineHistoryCounts.redo == 0)
+                precondition(picks2.count == 1 && picks2[0].1 == .copy && picks2[0].0 == px)
+                // Simulate a copy failure: objects stay and editing resumes for retry.
+                view2.inlineOutputFailed(L10n.inlineCopyFailed("simulated-copy"))
+                precondition(view2.inlineAnnotationsForTest.count == 1)
+                // Undo/redo reuse the shared history and keep buttons enabled in place.
+                let undoBtn = view2.toolbarButton(id: "undo")!
+                let redoBtn = view2.toolbarButton(id: "redo")!
+                precondition(undoBtn.isEnabled && !redoBtn.isEnabled)
+                undoBtn.performClick(nil)
+                precondition(view2.inlineAnnotationsForTest.isEmpty)
+                precondition(view2.inlineHistoryCounts == (0, 1))
+                precondition(!view2.toolbarButton(id: "undo")!.isEnabled && view2.toolbarButton(id: "redo")!.isEnabled)
+                view2.toolbarButton(id: "redo")!.performClick(nil)
+                precondition(view2.inlineAnnotationsForTest.count == 1)
+                precondition(view2.inlineHistoryCounts == (1, 0))
+
+                // After locking, selection resize/move gestures no longer alter the crop.
+                view2.keyDown(with: ux02Key(53)) // deselect object
+                view2.keyDown(with: ux02Key(53)) // deactivate tool -> pointer mode
+                precondition(view2.activeToolForTest == nil)
+                let beforePx = view2.selectedPixels!
+                inlineDrag(view2, from: CGPoint(x: 540, y: 290), to: CGPoint(x: 500, y: 340), steps: 1)
+                precondition(view2.selectedPixels == beforePx)
+                precondition(view2.inlineAnnotationsForTest.count == 1)
+
+                // Assumed-sRGB notice is never hidden, including retry notices.
+                view2.inlineOutputFailed(L10n.inlineCopyFailed("simulated"))
+                let notice = view2.noticeTextDisplayed ?? ""
+                assertSingleLanguage(notice, language: lang, context: "inlineFailureNotice")
+                precondition(notice.contains(L10n.noticeAssumedSrgb))
+                precondition(notice.contains("simulated"))
+                precondition(view2.inlineAnnotationsForTest.count == 1)
+                // Failure resets confirmation so Return retries with preserved objects.
+                view2.keyDown(with: ux02Key(36, chars: "\r"))
+                precondition(picks2.count == 2 && picks2[1].1 == .copy)
+                view2.reset()
+            }
+        }
+    }
+    precondition(capture_budget_used() == 0)
+}
+
+private func testInlineObjectEditingAndConstraints() throws {
+    let (view, host, _) = try makeInlineView()
+    var picks = [(CGRect, Destination)]()
+    view.confirmInline = { picks.append(($0, $1)) }
+    ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+    let sel = view.selectedViewRect!
+    view.keyDown(with: ux02Key(20, chars: "3"))
+    let a = CGPoint(x: 470, y: 370), b = CGPoint(x: 600, y: 330)
+    inlineDrag(view, from: a, to: b)
+    precondition(view.inlineAnnotationsForTest.count == 1)
+    let arrow0 = view.inlineAnnotationsForTest[0]
+    precondition(host.annotations.count == 1)
+
+    // Endpoint drag with Shift snaps the arrow to a horizontal direction and fixes the opposite endpoint.
+    let endView = viewPoint(of: arrow0.end, in: sel, cropW: 434, cropH: 296)
+    let endTarget = CGPoint(x: endView.x + 60, y: endView.y + 18)
+    inlineDrag(view, from: endView, to: endTarget, flags: .shift)
+    precondition(view.inlineAnnotationsForTest.count == 1)
+    let arrow1 = view.inlineAnnotationsForTest[0]
+    precondition(arrow1.start == arrow0.start)
+    precondition(arrow1.end != arrow0.end)
+    precondition(arrow1.end.y16 == arrow1.start.y16, "Shift endpoint drag must snap to 45-degree increments")
+    precondition(view.inlineHistoryCounts.undo == 2)
+
+    // Undo restores the endpoint; redo reapplies it (button and keyboard paths).
+    view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+    precondition(view.inlineAnnotationsForTest[0].end == arrow0.end)
+    precondition(view.inlineHistoryCounts == (1, 1))
+    view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+    precondition(view.inlineAnnotationsForTest[0].end == arrow1.end)
+
+    // Moving the start endpoint keeps the end fixed.
+    let startView = viewPoint(of: arrow1.start, in: sel, cropW: 434, cropH: 296)
+    inlineDrag(view, from: startView, to: CGPoint(x: startView.x + 18, y: startView.y - 12))
+    let arrow2 = view.inlineAnnotationsForTest[0]
+    precondition(arrow2.start != arrow1.start && arrow2.end == arrow1.end)
+
+    // Dragging the body with Shift constrains movement to one axis.
+    let mid0 = CGPoint(x: (viewPoint(of: arrow2.start, in: sel, cropW: 434, cropH: 296).x
+                         + viewPoint(of: arrow2.end, in: sel, cropW: 434, cropH: 296).x) / 2,
+                       y: (viewPoint(of: arrow2.start, in: sel, cropW: 434, cropH: 296).y
+                         + viewPoint(of: arrow2.end, in: sel, cropW: 434, cropH: 296).y) / 2)
+    inlineDrag(view, from: mid0, to: CGPoint(x: mid0.x - 24, y: mid0.y + 12), flags: .shift)
+    let arrow3 = view.inlineAnnotationsForTest[0]
+    let dx = arrow3.start.x16 - arrow2.start.x16
+    let dy = arrow3.start.y16 - arrow2.start.y16
+    precondition((dx == 0) != (dy == 0), "Shift body drag must constrain to a single axis")
+    precondition(arrow3.end.x16 - arrow2.end.x16 == dx && arrow3.end.y16 - arrow2.end.y16 == dy)
+
+    // Switching tools still lets clicks select existing objects instead of creating new ones.
+    view.keyDown(with: ux02Key(19, chars: "2")) // line tool
+    precondition(view.activeToolForTest == .line)
+    let mid3 = CGPoint(x: (viewPoint(of: arrow3.start, in: sel, cropW: 434, cropH: 296).x
+                         + viewPoint(of: arrow3.end, in: sel, cropW: 434, cropH: 296).x) / 2,
+                       y: (viewPoint(of: arrow3.start, in: sel, cropW: 434, cropH: 296).y
+                         + viewPoint(of: arrow3.end, in: sel, cropW: 434, cropH: 296).y) / 2)
+    view.mouseDown(with: inlineMouse(.leftMouseDown, at: mid3))
+    view.mouseUp(with: inlineMouse(.leftMouseUp, at: mid3))
+    precondition(view.inlineAnnotationsForTest.count == 1 && view.inlineSelectedIndexForTest == 0)
+
+    // Blank area with an active tool creates a new object.
+    inlineDrag(view, from: CGPoint(x: 445, y: 285), to: CGPoint(x: 500, y: 285))
+    precondition(view.inlineAnnotationsForTest.count == 2)
+    precondition(view.inlineAnnotationsForTest[1].kind == .line && view.inlineSelectedIndexForTest == 1)
+
+    // Rectangle corner resize with Shift creates a square; Delete removes; undo restores.
+    view.keyDown(with: ux02Key(18, chars: "1"))
+    inlineDrag(view, from: CGPoint(x: 450, y: 330), to: CGPoint(x: 520, y: 380))
+    precondition(view.inlineAnnotationsForTest.count == 3)
+    let rectIndex = view.inlineSelectedIndexForTest!
+    let rect = view.inlineAnnotationsForTest.first { $0.index == rectIndex }!
+    precondition(rect.kind == .rectangle)
+    let tl = viewPoint(of: InlinePoint(x16: rect.bounds.minX, y16: rect.bounds.minY),
+                       in: sel, cropW: 434, cropH: 296)
+    let beforeRect = host.annotations.first { $0.index == rectIndex }!
+    inlineDrag(view, from: tl, to: CGPoint(x: tl.x + 24, y: tl.y - 10), flags: .shift)
+    let resized = view.inlineAnnotationsForTest.first { $0.index == rectIndex }!
+    precondition(resized.end.x16 - resized.start.x16 == resized.end.y16 - resized.start.y16)
+    precondition(resized != beforeRect)
+    view.keyDown(with: ux02Key(51)) // delete
+    precondition(view.inlineAnnotationsForTest.count == 2)
+    precondition(view.inlineSelectedIndexForTest == nil)
+    precondition(view.toolbarButton(id: "delete")!.isEnabled == false)
+    view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+    precondition(view.inlineAnnotationsForTest.count == 3)
+    precondition(view.inlineAnnotationsForTest.first { $0.index == rectIndex }!.end == resized.end)
+
+    // reset releases all inline state and a fresh capture never inherits old objects.
+    view.reset()
+    precondition(!view.inlineActiveForTest && view.inlineAnnotationsForTest.isEmpty)
+    precondition(view.inlineBaseImageForTest == nil && view.inlinePreviewImageForTest == nil)
+    precondition(view.activeToolForTest == nil)
+
+    let (view2, host2, _) = try makeInlineView()
+    ux02Drag(view2, from: CGPoint(x: 500, y: 260), to: CGPoint(x: 717, y: 408))
+    view2.keyDown(with: ux02Key(20, chars: "3"))
+    inlineDrag(view2, from: CGPoint(x: 540, y: 360), to: CGPoint(x: 650, y: 330))
+    precondition(view2.inlineAnnotationsForTest.count == 1)
+    precondition(host2.annotations.count == 1 && host2.annotations[0].kind == .arrow)
+    // Old fake host state was not touched by the fresh capture.
+    view2.reset()
+    precondition(capture_budget_used() == 0)
+}
+
+private func testInlineFoldedToolbarAndMenus() throws {
+    let viewH: CGFloat = 240, viewW: CGFloat = 320
+    var frozen: Frozen? = try makeSyntheticUX02Frame(width: 640, height: 480, assumedSRGB: false)
+    let view = SelectionView(frame: CGRect(x: 0, y: 0, width: viewW, height: viewH))
+    view.install(frozen!, scale: 2)
+    frozen = nil
+    ux02Drag(view, from: CGPoint(x: 50, y: 70), to: CGPoint(x: 267, y: 200))
+    view.keyDown(with: ux02Key(20, chars: "3"))
+    precondition(view.toolbarDensity == .folded)
+    precondition(view.toolbarIsFolded && view.toolbarColorBar == nil && view.toolbarWidthBar == nil)
+    precondition(view.toolbarButton(id: "more") != nil)
+    precondition(view.toolbarButton(id: "toolArrow")!.buttonRole == .toolToggle(selected: true))
+    precondition(view.toolbarFrame!.width <= 304)
+    let menu = view.overflowMenu()
+    let lineItem = menu.items.first { $0.title == L10n.toolLine }!
+    precondition(lineItem.state == .off)
+    precondition(menu.items.contains { $0.title == L10n.editorColorGroupLabel })
+    precondition(menu.items.contains { $0.title == L10n.editorWidthGroupLabel })
+    let deleteItem = menu.items.first { $0.title == L10n.actionDeleteAnnotation }!
+    precondition(!deleteItem.isEnabled && (deleteItem.toolTip ?? "").contains(L10n.reasonNoSelectedObject))
+    _ = lineItem.target?.perform(lineItem.action, with: lineItem)
+    precondition(view.activeToolForTest == .line)
+    precondition(view.overflowMenu().items.first { $0.title == L10n.toolLine }!.state == .on)
+    let colorItems = view.overflowMenu().items.filter { L10n.colorNames.contains($0.title) }
+    precondition(colorItems.count == 6)
+    _ = colorItems[2].target?.perform(colorItems[2].action, with: colorItems[2])
+    precondition(view.overflowMenu().items.first { $0.title == L10n.colorNames[2] }!.state == .on)
+    view.reset()
+    precondition(capture_budget_used() == 0)
+}
+
 func menuToolbarTests() throws {
     _ = NSApplication.shared
     testLanguageResolutionAndCatalog()
     testStatusMenuStateMatrix()
     try testSelectionToolbarLayoutGroupsAppearanceAndAccessibility()
     try testEditorStyleStripAndUndoStability()
+    try testInlineToolbarAndFirstStroke()
+    try testInlineObjectEditingAndConstraints()
+    try testInlineFoldedToolbarAndMenus()
     precondition(capture_budget_used() == 0)
-    print("Swift UX02 status menu, adaptive toolbar, L10n (zh-Hans/en), Light/Dark and accessibility checks passed")
+    print("Swift UX02/UX03 status menu, adaptive toolbar, inline annotation, L10n (zh-Hans/en), Light/Dark and accessibility checks passed")
 }

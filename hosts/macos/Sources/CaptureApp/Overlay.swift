@@ -22,13 +22,52 @@ enum SelectionToolbarDensity: Equatable {
     case compactDraggable
 }
 
+enum InlineHandle: Equatable {
+    case start
+    case end
+    case corner(Int) // 0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left
+}
+
+enum InlineDragMode: Equatable {
+    case move
+    case handle(InlineHandle)
+}
+
+private struct PendingInlineDraft {
+    let id: Int
+    let annotation: InlineAnnotation
+    let replacesIndex: Int?
+}
+
+private enum PendingInlineOp {
+    case append(kind: InlineTool, rgba: UInt32, width16: UInt32, start: InlinePoint, end: InlinePoint, points: [InlinePoint], draftID: Int)
+    case replace(index: Int, kind: InlineTool, rgba: UInt32, width16: UInt32, start: InlinePoint, end: InlinePoint, points: [InlinePoint], draftID: Int)
+    case remove(index: Int)
+    case undo
+    case redo
+
+    var draftID: Int? {
+        switch self {
+        case .append(_, _, _, _, _, _, let id), .replace(_, _, _, _, _, _, _, let id): return id
+        case .remove, .undo, .redo: return nil
+        }
+    }
+}
+
 // Toolbar wrapper that lets buttons handle clicks normally while forwarding
 // background/grip drags directly to SelectionView's non-modal drag state machine.
 private final class SelectionToolbarContainer: AdaptiveSurfaceView {
     private(set) var actionButtons: [ToolbarActionButton] = []
+    private(set) var colorBar: ColorSwatchBar?
+    private(set) var widthBar: StrokeWidthBar?
 
     func registerButtons(_ buttons: [ToolbarActionButton]) {
         actionButtons = buttons
+    }
+
+    func registerProperties(color: ColorSwatchBar?, width: StrokeWidthBar?) {
+        colorBar = color
+        widthBar = width
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -57,7 +96,10 @@ final class Overlay: NSPanel {
         frozen: Frozen,
         restorablePixels: CGRect? = nil,
         scrollPrecheck: ((CGRect) -> String?)? = nil,
+        openInline: ((CGRect, @escaping (Result<InlineSnapshot, Error>) -> Void) -> Void)? = nil,
+        editInline: ((UInt64, Drawing, @escaping (Result<InlineSnapshot, Error>) -> Void) -> Void)? = nil,
         confirm: @escaping (CGRect, Destination) -> Void,
+        confirmInline: ((CGRect, Destination) -> Void)? = nil,
         cancel: @escaping () -> Void
     ) {
         canvas = SelectionView(frame: CGRect(origin: .zero, size: display.frame.size))
@@ -81,6 +123,9 @@ final class Overlay: NSPanel {
             scrollPrecheck: scrollPrecheck
         )
         canvas.confirm = confirm
+        canvas.confirmInline = confirmInline
+        canvas.inlineOpen = openInline
+        canvas.inlineEdit = editInline
         canvas.cancel = cancel
         contentView = canvas
         #if DEVICE_TRIALS
@@ -99,6 +144,14 @@ final class Overlay: NSPanel {
         canvas.showScrollNotice(message)
     }
 
+    func inlineOutputFailed(_ message: String) {
+        canvas.inlineOutputFailed(message)
+    }
+
+    func inlineOutputCancelled() {
+        canvas.inlineOutputCancelled()
+    }
+
     func detach() {
         orderOut(nil)
         canvas.reset()
@@ -114,6 +167,8 @@ final class SelectionView: NSView {
         case moving(down: CGPoint, anchor: CGRect, moved: Bool)
         case pressingPin(inside: Bool)
         case draggingToolbar(down: CGPoint, origin: CGPoint, previousManual: CGPoint?)
+        case drawing(tool: InlineTool, start: InlinePoint, current: InlinePoint, points: [InlinePoint], opened: Bool)
+        case draggingObject(index: Int, mode: InlineDragMode, original: InlineAnnotation, start: InlinePoint, current: InlinePoint)
     }
 
     private static let accentBlue = CGColor(srgbRed: 0.07, green: 0.48, blue: 0.95, alpha: 1.0)
@@ -127,17 +182,25 @@ final class SelectionView: NSView {
     private static let loupePatchSide = 15
     private static let loupeCellSize: CGFloat = 8
     private static let loupeFooterHeight: CGFloat = 22
+    private static let inlinePalette: [UInt32] = [
+        0xff453aff, 0x007affff, 0x20b86bff, 0xffcc00ff, 0xffffffff, 0x16161aff
+    ]
+    private static let inlineBackground = CGColor(srgbRed: 0.09, green: 0.10, blue: 0.12, alpha: 1.0)
 
     private static let nwseCursor: NSCursor = makeDiagonalCursor(nwse: true)
     private static let neswCursor: NSCursor = makeDiagonalCursor(nwse: false)
 
     private var frozen: Frozen?
+    private var framePixelSize: PixelSize?
+    private var frameAssumedSRGB = false
     private var viewScale: CGFloat = 1
     private var multiDisplayNote = false
     private var directPreview = false
     private var restorablePixels: CGRect?
     private var scrollPrecheck: ((CGRect) -> String?)?
     private var hasConfirmed = false
+    private var inlineOutputInFlight = false
+    private var deferredInlineOutput: Destination?
     #if DEVICE_TRIALS
     private(set) var hasDrawn = false
     #endif
@@ -158,9 +221,38 @@ final class SelectionView: NSView {
     private let loupeFooterLayer = CATextLayer()
     private let noticeBgLayer = CALayer()
     private let noticeTextLayer = CATextLayer()
+    private let inlinePreviewLayer = CALayer()
+    private let inlineVectorLayer = CALayer()
+    private let inlineHandlesLayer = CAShapeLayer()
 
     var confirm: ((CGRect, Destination) -> Void)?
+    var confirmInline: ((CGRect, Destination) -> Void)?
+    var inlineOpen: ((CGRect, @escaping (Result<InlineSnapshot, Error>) -> Void) -> Void)?
+    var inlineEdit: ((UInt64, Drawing, @escaping (Result<InlineSnapshot, Error>) -> Void) -> Void)?
     var cancel: (() -> Void)?
+
+    private var activeTool: InlineTool?
+    private var colorIndex = 0
+    private var widthIndex = 1
+    private var inlineActive = false
+    private var inlineOpening = false
+    private var inlineReady = false
+    private var inlineVersion: UInt64 = 0
+    private var inlineAnnotations: [InlineAnnotation] = []
+    private var inlineBaseImage: CGImage?
+    private var inlinePreviewImage: CGImage?
+    private var inlineCropWidth = 0
+    private var inlineCropHeight = 0
+    private var inlineUndoCount = 0
+    private var inlineRedoCount = 0
+    private var inlineBusy = false
+    private var inlinePendingOps: [PendingInlineOp] = []
+    private var pendingDrafts: [PendingInlineDraft] = []
+    private var nextDraftID = 0
+    private var liveDraft: InlineAnnotation?
+    private var liveDraftReplacesIndex: Int?
+    private var selectedAnnotationIndex: Int?
+    private var inlineNoticeText: String?
 
     private var interaction: Interaction?
     private var hoverPoint: CGPoint?
@@ -181,8 +273,8 @@ final class SelectionView: NSView {
     private(set) var scrollNoticeText: String?
 
     var selectedViewRect: CGRect? {
-        guard let frozen, let selectedPixels else { return nil }
-        return frozen.size.viewRect(forPixels: selectedPixels, in: bounds.size)
+        guard let framePixelSize, let selectedPixels else { return nil }
+        return framePixelSize.viewRect(forPixels: selectedPixels, in: bounds.size)
     }
 
     var toolbarFrame: CGRect? { toolbarContainer?.frame }
@@ -190,6 +282,18 @@ final class SelectionView: NSView {
     var toolbarIsDraggable: Bool { toolbarDensity == .compactDraggable }
     var toolbarIsFolded: Bool { toolbarDensity == .folded }
     var toolbarActionIdentifiers: [String] { toolbarContainer?.actionButtons.map(\.actionIdentifier) ?? [] }
+    var toolbarColorBar: ColorSwatchBar? { toolbarContainer?.colorBar }
+    var toolbarWidthBar: StrokeWidthBar? { toolbarContainer?.widthBar }
+    var inlineActiveForTest: Bool { inlineActive }
+    var inlineReadyForTest: Bool { inlineReady }
+    var inlineAnnotationsForTest: [InlineAnnotation] { inlineAnnotations }
+    var inlineSelectedIndexForTest: Int? { selectedAnnotationIndex }
+    var inlineNoticeForTest: String? { inlineNoticeText }
+    var inlineHistoryCounts: (undo: Int, redo: Int) { (inlineUndoCount, inlineRedoCount) }
+    var inlinePreviewImageForTest: CGImage? { inlinePreviewImage }
+    var inlineBaseImageForTest: CGImage? { inlineBaseImage }
+    var activeToolForTest: InlineTool? { activeTool }
+    var hasFrozenReferenceForTest: Bool { frozen != nil }
 
     func toolbarButton(id: String) -> ToolbarActionButton? {
         toolbarContainer?.actionButtons.first(where: { $0.actionIdentifier == id })
@@ -204,32 +308,103 @@ final class SelectionView: NSView {
         if let buttons = toolbarContainer?.actionButtons {
             list.append(contentsOf: buttons.filter(\.isEnabled))
         }
+        if let bar = toolbarContainer?.colorBar, bar.isControlEnabled {
+            list.append(contentsOf: bar.swatchButtons.filter(\.isEnabled))
+        }
+        if let bar = toolbarContainer?.widthBar, bar.isControlEnabled {
+            list.append(contentsOf: bar.widthButtons.filter(\.isEnabled))
+        }
         return list
     }
 
-    func moreColorMenu() -> NSMenu {
+    func overflowMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let assumed = frozen?.assumedSRGB ?? true
-        if assumed {
-            let reason = NSMenuItem(title: L10n.reasonAssumedSrgbColorDisabled, action: nil, keyEquivalent: "")
-            reason.isEnabled = false
-            menu.addItem(reason)
+        let editable = !hasConfirmed && !inlineOutputInFlight
+        for tool in InlineTool.allCases {
+            let item = NSMenuItem(title: tool.title, action: #selector(menuSelectTool(_:)), keyEquivalent: tool.shortcut)
+            item.keyEquivalentModifierMask = []
+            item.target = self
+            item.tag = Int(tool.rawValue)
+            item.state = activeTool == tool ? .on : .off
+            item.image = tool.icon.image(pointSize: 12.5, description: tool.title)
+            item.toolTip = L10n.tooltip(tool.title, shortcut: tool.shortcut)
+            item.isEnabled = editable
+            menu.addItem(item)
         }
-        let hex = NSMenuItem(title: L10n.actionCopyHex, action: #selector(copyHexColor), keyEquivalent: "c")
-        hex.target = self
-        hex.image = ActionIcon.colorHex.image(pointSize: 12.5, description: L10n.actionCopyHex)
-        hex.isEnabled = !assumed
-        hex.toolTip = L10n.tooltip(L10n.actionCopyHex, shortcut: "C", reason: assumed ? L10n.reasonAssumedSrgbColorDisabled : nil)
-        menu.addItem(hex)
-
-        let rgb = NSMenuItem(title: L10n.actionCopyRgb, action: #selector(copyRgbColor), keyEquivalent: "C")
-        rgb.keyEquivalentModifierMask = [.shift]
-        rgb.target = self
-        rgb.image = ActionIcon.colorRgb.image(pointSize: 12.5, description: L10n.actionCopyRgb)
-        rgb.isEnabled = !assumed
-        rgb.toolTip = L10n.tooltip(L10n.actionCopyRgb, shortcut: "⇧C", reason: assumed ? L10n.reasonAssumedSrgbColorDisabled : nil)
-        menu.addItem(rgb)
+        menu.addItem(.separator())
+        if annotationToolbarMode {
+            let colorHeading = NSMenuItem(title: L10n.editorColorGroupLabel, action: nil, keyEquivalent: "")
+            colorHeading.isEnabled = false
+            menu.addItem(colorHeading)
+            for (i, name) in L10n.colorNames.enumerated() where i < Self.inlinePalette.count {
+                let item = NSMenuItem(title: name, action: #selector(menuSelectColor(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = i
+                item.state = colorIndex == i ? .on : .off
+                item.isEnabled = editable
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            let widthHeading = NSMenuItem(title: L10n.editorWidthGroupLabel, action: nil, keyEquivalent: "")
+            widthHeading.isEnabled = false
+            menu.addItem(widthHeading)
+            for (i, option) in StrokeWidthBar.defaultOptions.enumerated() {
+                let item = NSMenuItem(title: option.label, action: #selector(menuSelectWidth(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = i
+                item.state = widthIndex == i ? .on : .off
+                item.isEnabled = editable
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            let deleteItem = NSMenuItem(title: L10n.actionDeleteAnnotation, action: #selector(menuDeleteAnnotation), keyEquivalent: "")
+            deleteItem.target = self
+            deleteItem.image = ActionIcon.delete.image(pointSize: 12.5, description: L10n.actionDeleteAnnotation)
+            let canDelete = inlineReady && selectedAnnotationIndex != nil && editable
+            deleteItem.isEnabled = canDelete
+            deleteItem.toolTip = L10n.tooltip(L10n.actionDeleteAnnotation, reason: canDelete ? nil : L10n.reasonNoSelectedObject)
+            menu.addItem(deleteItem)
+            let editorItem = NSMenuItem(title: L10n.actionAnnotate, action: #selector(editSelection), keyEquivalent: "e")
+            editorItem.target = self
+            editorItem.image = ActionIcon.annotate.image(pointSize: 12.5, description: L10n.actionAnnotate)
+            editorItem.toolTip = L10n.tooltip(L10n.actionAnnotate, shortcut: "E")
+            editorItem.isEnabled = editable
+            menu.addItem(editorItem)
+        } else {
+            let scrollProblem = currentScrollProblem()
+            let scrollItem = NSMenuItem(title: L10n.actionScroll, action: #selector(scrollSelection), keyEquivalent: "s")
+            scrollItem.target = self
+            scrollItem.image = ActionIcon.scroll.image(pointSize: 12.5, description: L10n.actionScroll)
+            scrollItem.isEnabled = scrollProblem == nil && editable
+            scrollItem.toolTip = L10n.tooltip(L10n.actionScroll, shortcut: "S", reason: scrollProblem)
+            menu.addItem(scrollItem)
+            let editorItem = NSMenuItem(title: L10n.actionAnnotate, action: #selector(editSelection), keyEquivalent: "e")
+            editorItem.target = self
+            editorItem.image = ActionIcon.annotate.image(pointSize: 12.5, description: L10n.actionAnnotate)
+            editorItem.toolTip = L10n.tooltip(L10n.actionAnnotate, shortcut: "E")
+            editorItem.isEnabled = editable
+            menu.addItem(editorItem)
+            let assumed = frameAssumedSRGB
+            if assumed {
+                let reason = NSMenuItem(title: L10n.reasonAssumedSrgbColorDisabled, action: nil, keyEquivalent: "")
+                reason.isEnabled = false
+                menu.addItem(reason)
+            }
+            let hex = NSMenuItem(title: L10n.actionCopyHex, action: #selector(copyHexColor), keyEquivalent: "c")
+            hex.target = self
+            hex.image = ActionIcon.colorHex.image(pointSize: 12.5, description: L10n.actionCopyHex)
+            hex.isEnabled = !assumed && editable
+            hex.toolTip = L10n.tooltip(L10n.actionCopyHex, shortcut: "C", reason: assumed ? L10n.reasonAssumedSrgbColorDisabled : nil)
+            menu.addItem(hex)
+            let rgb = NSMenuItem(title: L10n.actionCopyRgb, action: #selector(copyRgbColor), keyEquivalent: "C")
+            rgb.keyEquivalentModifierMask = [.shift]
+            rgb.target = self
+            rgb.image = ActionIcon.colorRgb.image(pointSize: 12.5, description: L10n.actionCopyRgb)
+            rgb.isEnabled = !assumed && editable
+            rgb.toolTip = L10n.tooltip(L10n.actionCopyRgb, shortcut: "⇧C", reason: assumed ? L10n.reasonAssumedSrgbColorDisabled : nil)
+            menu.addItem(rgb)
+        }
         return menu
     }
 
@@ -263,11 +438,15 @@ final class SelectionView: NSView {
         scrollPrecheck: ((CGRect) -> String?)? = nil
     ) {
         frozen = frame
+        framePixelSize = frame.size
+        frameAssumedSRGB = frame.assumedSRGB
         viewScale = max(1, scale)
         self.multiDisplayNote = multiDisplayNote
         self.restorablePixels = restorablePixels.flatMap { frame.size.clampPixels($0) }
         self.scrollPrecheck = scrollPrecheck
         hasConfirmed = false
+        inlineOutputInFlight = false
+        deferredInlineOutput = nil
         selectedPixels = nil
         interaction = nil
         hoverPoint = nil
@@ -275,6 +454,25 @@ final class SelectionView: NSView {
         hoveringPin = false
         manualToolbarOrigin = nil
         scrollNoticeText = nil
+        inlineNoticeText = nil
+        activeTool = nil
+        colorIndex = 0
+        widthIndex = 1
+        inlineActive = false
+        inlineOpening = false
+        inlineReady = false
+        inlineVersion = 0
+        inlineAnnotations = []
+        inlineBaseImage = nil
+        inlinePreviewImage = nil
+        inlineUndoCount = 0
+        inlineRedoCount = 0
+        inlineBusy = false
+        inlinePendingOps = []
+        pendingDrafts = []
+        liveDraft = nil
+        liveDraftReplacesIndex = nil
+        selectedAnnotationIndex = nil
 
         directPreview = frame.image.colorSpace?.name == CGColorSpace.sRGB
             && (frame.color == .verifiedSrgb || frame.color == .assumedSrgb)
@@ -365,7 +563,27 @@ final class SelectionView: NSView {
             noticeBgLayer.addSublayer(noticeTextLayer)
         }
 
-        for part in [shade, border, handlesLayer, hoverHandleLayer, badgeBgLayer, pinControlLayer, loupeContainer, noticeBgLayer] {
+        inlinePreviewLayer.contentsScale = scale
+        inlinePreviewLayer.magnificationFilter = .nearest
+        inlinePreviewLayer.minificationFilter = .nearest
+        inlinePreviewLayer.isHidden = true
+        inlinePreviewLayer.backgroundColor = nil
+        inlineVectorLayer.contentsScale = scale
+        inlineVectorLayer.masksToBounds = true
+        inlineVectorLayer.isHidden = true
+        inlineVectorLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        inlineHandlesLayer.contentsScale = scale
+        inlineHandlesLayer.fillColor = CGColor(gray: 1, alpha: 1)
+        inlineHandlesLayer.strokeColor = Self.accentBlue
+        inlineHandlesLayer.lineWidth = 1.5
+        inlineHandlesLayer.lineCap = .round
+        inlineHandlesLayer.lineJoin = .round
+        inlineHandlesLayer.isHidden = true
+        inlineHandlesLayer.path = nil
+
+        layer?.addSublayer(inlinePreviewLayer)
+        layer?.addSublayer(inlineVectorLayer)
+        for part in [shade, border, handlesLayer, hoverHandleLayer, inlineHandlesLayer, badgeBgLayer, pinControlLayer, loupeContainer, noticeBgLayer] {
             part.contentsScale = scale
             layer?.addSublayer(part)
         }
@@ -387,11 +605,20 @@ final class SelectionView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if directPreview { layer?.contents = nil }
+        layer?.backgroundColor = nil
         loupeImageLayer.contents = nil
+        inlinePreviewLayer.contents = nil
+        inlineVectorLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        inlineHandlesLayer.path = nil
         frozen = nil
+        framePixelSize = nil
+        frameAssumedSRGB = false
         restorablePixels = nil
         scrollPrecheck = nil
         confirm = nil
+        confirmInline = nil
+        inlineOpen = nil
+        inlineEdit = nil
         cancel = nil
         interaction = nil
         hoverPoint = nil
@@ -405,9 +632,30 @@ final class SelectionView: NSView {
         noticeFrame = .zero
         noticeTextDisplayed = nil
         scrollNoticeText = nil
+        inlineNoticeText = nil
         manualToolbarOrigin = nil
+        activeTool = nil
+        inlineActive = false
+        inlineOpening = false
+        inlineReady = false
+        inlineVersion = 0
+        inlineAnnotations = []
+        inlineBaseImage = nil
+        inlinePreviewImage = nil
+        inlineCropWidth = 0
+        inlineCropHeight = 0
+        inlineUndoCount = 0
+        inlineRedoCount = 0
+        inlineBusy = false
+        inlinePendingOps = []
+        pendingDrafts = []
+        liveDraft = nil
+        liveDraftReplacesIndex = nil
+        selectedAnnotationIndex = nil
+        deferredInlineOutput = nil
+        inlineOutputInFlight = false
         removeToolbar()
-        for part in [shade, border, handlesLayer, hoverHandleLayer, badgeBgLayer, pinControlLayer, loupeContainer, noticeBgLayer] {
+        for part in [inlinePreviewLayer, inlineVectorLayer, shade, border, handlesLayer, hoverHandleLayer, inlineHandlesLayer, badgeBgLayer, pinControlLayer, loupeContainer, noticeBgLayer] {
             part.removeFromSuperlayer()
         }
         CATransaction.commit()
@@ -422,22 +670,29 @@ final class SelectionView: NSView {
     override var wantsUpdateLayer: Bool { directPreview }
 
     override func updateLayer() {
-        guard let layer, let frozen else { return }
+        guard let layer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.contents = frozen.image
+        layer.contents = frozen?.image
         CATransaction.commit()
         #if DEVICE_TRIALS
-        hasDrawn = (layer.contents as AnyObject?) === frozen.image
-        DeviceProbe.mark("attached")
+        if let frozen {
+            hasDrawn = (layer.contents as AnyObject?) === frozen.image
+            DeviceProbe.mark("attached")
+        }
         #endif
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext, let frozen else { return }
-        ctx.interpolationQuality = .none
-        ctx.setBlendMode(.copy)
-        ctx.draw(frozen.image, in: bounds)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        if let frozen {
+            ctx.interpolationQuality = .none
+            ctx.setBlendMode(.copy)
+            ctx.draw(frozen.image, in: bounds)
+        } else if inlineActive {
+            ctx.setFillColor(Self.inlineBackground)
+            ctx.fill(bounds)
+        } else { return }
         #if DEVICE_TRIALS
         hasDrawn = true
         DeviceProbe.mark("drawn")
@@ -490,10 +745,26 @@ final class SelectionView: NSView {
             case .pressingPin: return .pointing
             case .draggingToolbar: return .moveActive
             case .resizing(let h, _, _): return cursorRole(for: h)
+            case .drawing: return .crosshair
+            case .draggingObject(_, let mode, _, _, _):
+                if case .move = mode { return .moveActive }
+                return .pointing
             }
         }
         if let bar = toolbarContainer, !bar.isHidden, bar.frame.contains(point) {
             return toolbarIsDraggable ? .move : .pointing
+        }
+        if inlineActive {
+            if let sel = selectedViewRect, sel.insetBy(dx: -10, dy: -10).contains(point) {
+                if let idx = selectedAnnotationIndex,
+                   let a = inlineAnnotations.first(where: { $0.index == idx }),
+                   annotationHandle(at: point, of: a) != nil {
+                    return .pointing
+                }
+                if hitAnnotation(at: point) != nil { return .move }
+                if activeTool != nil { return .crosshair }
+            }
+            return .crosshair
         }
         if let pinRect = pinButtonFrame, pinRect.contains(point) {
             return .pointing
@@ -502,7 +773,7 @@ final class SelectionView: NSView {
             return cursorRole(for: h)
         }
         if let sel = selectedViewRect, sel.contains(point) {
-            return .move
+            return activeTool != nil ? .crosshair : .move
         }
         return .crosshair
     }
@@ -567,7 +838,7 @@ final class SelectionView: NSView {
         switch interaction {
         case .creating, .resizing: return true
         case .moving(_, _, let moved): return moved
-        case .pressingPin, .draggingToolbar, nil: return false
+        case .drawing, .draggingObject, .pressingPin, .draggingToolbar, nil: return false
         }
     }
 
@@ -613,19 +884,119 @@ final class SelectionView: NSView {
         return scrollPrecheck?(px)
     }
 
-    private func buildToolbarView(density: SelectionToolbarDensity, includePin: Bool) -> SelectionToolbarContainer {
+    private var annotationToolbarMode: Bool { activeTool != nil || inlineActive }
+
+    private var inlineEditingEnabled: Bool {
+        !hasConfirmed && !inlineOutputInFlight && deferredInlineOutput == nil
+    }
+
+    private func toolIdentifier(_ tool: InlineTool) -> String {
+        switch tool {
+        case .rectangle: return "toolRect"
+        case .line: return "toolLine"
+        case .arrow: return "toolArrow"
+        case .pen: return "toolPen"
+        }
+    }
+
+    private func makeToolButtons(iconWidth: CGFloat) -> [ToolbarActionButton] {
+        InlineTool.allCases.map { tool in
+            let button = ToolbarActionButton(
+                id: toolIdentifier(tool), icon: tool.icon, title: tool.title,
+                shortcut: tool.shortcut, role: .toolToggle(selected: activeTool == tool),
+                iconWidth: iconWidth, target: self, action: #selector(toolButtonPressed(_:))
+            )
+            button.tag = Int(tool.rawValue)
+            return button
+        }
+    }
+
+    private func makeUndoRedoButtons(iconWidth: CGFloat) -> [ToolbarActionButton] {
+        let editing = annotationToolbarMode && inlineEditingEnabled
+        let canUndo = editing && inlineUndoCount > 0
+        let undo = ToolbarActionButton(
+            id: "undo", icon: .undo, title: L10n.actionUndo, shortcut: "⌘Z",
+            role: .standard, iconWidth: iconWidth, target: self, action: #selector(undoInlineAction)
+        )
+        undo.isEnabled = canUndo
+        undo.applyContent(title: L10n.actionUndo, shortcut: "⌘Z",
+                          reason: canUndo ? nil : L10n.reasonNoInlineUndo)
+        let canRedo = editing && inlineRedoCount > 0
+        let redo = ToolbarActionButton(
+            id: "redo", icon: .redo, title: L10n.actionRedo, shortcut: "⇧⌘Z",
+            role: .standard, iconWidth: iconWidth, target: self, action: #selector(redoInlineAction)
+        )
+        redo.isEnabled = canRedo
+        redo.applyContent(title: L10n.actionRedo, shortcut: "⇧⌘Z",
+                          reason: canRedo ? nil : L10n.reasonNoInlineRedo)
+        return [undo, redo]
+    }
+
+    private func makeCancelButton(iconWidth: CGFloat = 30) -> ToolbarActionButton {
+        ToolbarActionButton(
+            id: "cancel", icon: .cancel, title: L10n.actionCancelCapture,
+            shortcut: "Esc", role: .cancelAction, iconWidth: iconWidth,
+            target: self, action: #selector(dismiss)
+        )
+    }
+
+    private func makeSaveButton(iconWidth: CGFloat = 30) -> ToolbarActionButton {
+        ToolbarActionButton(
+            id: "save", icon: .savePng, title: L10n.actionSavePng,
+            shortcut: "⌘S", role: .standard, iconWidth: iconWidth,
+            target: self, action: #selector(saveSelection)
+        )
+    }
+
+    private func makeCopyButton(showTitle: Bool, iconWidth: CGFloat = 30) -> ToolbarActionButton {
+        ToolbarActionButton(
+            id: "copy", icon: .copy, title: L10n.actionCopy,
+            showTitle: showTitle, shortcut: "Return", role: .primaryCopy,
+            iconWidth: iconWidth, target: self, action: #selector(copySelection)
+        )
+    }
+
+    private func makeAnnotateButton(iconWidth: CGFloat = 30, enabled: Bool = true) -> ToolbarActionButton {
+        let button = ToolbarActionButton(
+            id: "annotate", icon: .annotate, title: L10n.actionAnnotate,
+            shortcut: "E", role: .standard, iconWidth: iconWidth,
+            target: self, action: #selector(editSelection)
+        )
+        button.isEnabled = enabled
+        if !enabled {
+            button.applyContent(title: L10n.actionAnnotate, shortcut: "E", reason: L10n.reasonBusyCapture)
+        }
+        return button
+    }
+
+    private func finishContainer(_ views: [NSView], _ buttons: [ToolbarActionButton],
+                                 spacing: CGFloat, insets: NSEdgeInsets,
+                                 color: ColorSwatchBar? = nil, width: StrokeWidthBar? = nil) -> SelectionToolbarContainer {
+        let stack = NSStackView(views: views)
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = spacing
+        stack.edgeInsets = insets
+        let size = stack.fittingSize
+        let container = SelectionToolbarContainer(frame: CGRect(origin: .zero, size: size))
+        container.cornerRadius = 11
+        container.setAccessibilityRole(.toolbar)
+        container.setAccessibilityLabel(L10n.accessibilitySelectionToolbar)
+        container.registerButtons(buttons)
+        container.registerProperties(color: color, width: width)
+        stack.frame = CGRect(origin: .zero, size: size)
+        container.addSubview(stack)
+        return container
+    }
+
+    private func buildCompactEssenceToolbar(density: SelectionToolbarDensity, includePin: Bool) -> SelectionToolbarContainer {
         var views = [NSView]()
         var buttons = [ToolbarActionButton]()
-        let compact = (density == .compactDraggable)
-        let folded = (density == .folded || density == .compactDraggable)
-        let assumed = frozen?.assumedSRGB ?? false
-
-        func addButton(_ b: ToolbarActionButton) {
-            views.append(b)
-            buttons.append(b)
+        func add(_ button: ToolbarActionButton) {
+            views.append(button)
+            buttons.append(button)
         }
-
-        if compact {
+        if density == .compactDraggable {
             let grip = NSImageView(image: ActionIcon.dragGrip.image(pointSize: 12, description: L10n.actionDragToolbar))
             grip.contentTintColor = .secondaryLabelColor
             grip.toolTip = L10n.actionDragToolbar
@@ -634,36 +1005,48 @@ final class SelectionView: NSView {
             grip.widthAnchor.constraint(equalToConstant: 14).isActive = true
             views.append(grip)
         }
-
-        // Group 1: Drawing / Annotate entry (full editor until UX03 inline drawing lands).
-        let annotateBtn = ToolbarActionButton(
-            id: "annotate", icon: .annotate, title: L10n.actionAnnotate,
-            shortcut: "E", role: .standard, target: self, action: #selector(editSelection)
-        )
-        addButton(annotateBtn)
-
-        // Group 2: Undo (disabled in place before annotations exist so layout never shifts).
+        makeToolButtons(iconWidth: 25).forEach(add)
         views.append(ToolbarDividerView())
-        let undoBtn = ToolbarActionButton(
-            id: "undo", icon: .undo, title: L10n.actionUndo,
-            shortcut: "⌘Z", role: .standard, target: nil, action: nil
-        )
-        undoBtn.isEnabled = false
-        undoBtn.applyContent(title: L10n.actionUndo, shortcut: "⌘Z", reason: L10n.reasonNoInlineUndo)
-        addButton(undoBtn)
-
-        // Group 3: Cancel (distinct spacing, ✕ glyph, auxiliary red tint, explicit accessibility label).
-        let cancelSpacer = NSView(frame: NSRect(x: 0, y: 0, width: compact ? 2 : 4, height: 1))
-        cancelSpacer.widthAnchor.constraint(equalToConstant: compact ? 2 : 4).isActive = true
-        views.append(cancelSpacer)
+        makeUndoRedoButtons(iconWidth: 25).forEach(add)
         views.append(ToolbarDividerView())
-        let cancelBtn = ToolbarActionButton(
-            id: "cancel", icon: .cancel, title: L10n.actionCancelCapture,
-            shortcut: "Esc", role: .cancelAction, target: self, action: #selector(dismiss)
+        add(makeCancelButton(iconWidth: 25))
+        let more = ToolbarActionButton(
+            id: "more", icon: .more, title: L10n.actionMore, shortcut: nil,
+            role: .standard, iconWidth: 25, target: self, action: #selector(openMoreMenu(_:))
         )
-        addButton(cancelBtn)
+        add(more)
+        add(makeSaveButton(iconWidth: 25))
+        add(makeCopyButton(showTitle: false, iconWidth: 25))
+        if includePin {
+            add(ToolbarActionButton(
+                id: "pin", icon: .pin, title: L10n.actionPin, shortcut: "P",
+                role: .standard, iconWidth: 25, target: self, action: #selector(pinSelection)
+            ))
+        }
+        return finishContainer(views, buttons, spacing: 2,
+                               insets: NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6))
+    }
 
-        // Group 4: Scroll, optional fallback Pin, and foldable low-frequency color sampling.
+    private func buildToolbarView(density: SelectionToolbarDensity, includePin: Bool) -> SelectionToolbarContainer {
+        if annotationToolbarMode { return buildAnnotationToolbarView(density: density) }
+        return buildSelectionToolbarView(density: density, includePin: includePin)
+    }
+
+    private func buildSelectionToolbarView(density: SelectionToolbarDensity, includePin: Bool) -> SelectionToolbarContainer {
+        if density != .regular { return buildCompactEssenceToolbar(density: density, includePin: includePin) }
+        var views = [NSView]()
+        var buttons = [ToolbarActionButton]()
+        func add(_ button: ToolbarActionButton) {
+            views.append(button)
+            buttons.append(button)
+        }
+        let assumed = frameAssumedSRGB
+        makeToolButtons(iconWidth: 30).forEach(add)
+        add(makeAnnotateButton())
+        views.append(ToolbarDividerView())
+        makeUndoRedoButtons(iconWidth: 30).forEach(add)
+        views.append(ToolbarDividerView())
+        add(makeCancelButton())
         views.append(ToolbarDividerView())
         let scrollProblem = currentScrollProblem()
         let scrollBtn = ToolbarActionButton(
@@ -674,86 +1057,97 @@ final class SelectionView: NSView {
         if let scrollProblem {
             scrollBtn.applyContent(title: L10n.actionScroll, shortcut: "S", reason: scrollProblem)
         }
-        addButton(scrollBtn)
-
+        add(scrollBtn)
         if includePin {
-            let pinBtn = ToolbarActionButton(
+            add(ToolbarActionButton(
                 id: "pin", icon: .pin, title: L10n.actionPin,
                 shortcut: "P", role: .standard, target: self, action: #selector(pinSelection)
-            )
-            addButton(pinBtn)
+            ))
         }
-
-        if folded {
-            if !compact {
-                let moreBtn = ToolbarActionButton(
-                    id: "more", icon: .more, title: L10n.actionMore,
-                    shortcut: nil, role: .standard, target: self, action: #selector(openMoreMenu(_:))
-                )
-                if assumed {
-                    moreBtn.applyContent(title: L10n.actionMore, reason: L10n.reasonAssumedSrgbColorDisabled)
-                }
-                addButton(moreBtn)
-            }
-        } else if assumed {
+        if assumed {
             let colorDisabled = ToolbarActionButton(
                 id: "colorDisabled", icon: .colorRgb, title: L10n.actionColorSampling,
                 shortcut: "C / ⇧C", role: .standard, target: nil, action: nil
             )
             colorDisabled.isEnabled = false
-            colorDisabled.applyContent(
-                title: L10n.actionColorSampling,
-                shortcut: "C / ⇧C",
-                reason: L10n.reasonAssumedSrgbColorDisabled
-            )
-            addButton(colorDisabled)
+            colorDisabled.applyContent(title: L10n.actionColorSampling, shortcut: "C / ⇧C",
+                                       reason: L10n.reasonAssumedSrgbColorDisabled)
+            add(colorDisabled)
         } else {
-            let hexBtn = ToolbarActionButton(
+            add(ToolbarActionButton(
                 id: "copyHex", icon: .colorHex, title: L10n.actionCopyHex,
                 shortcut: "C", role: .standard, target: self, action: #selector(copyHexColor)
-            )
-            let rgbBtn = ToolbarActionButton(
+            ))
+            add(ToolbarActionButton(
                 id: "copyRgb", icon: .colorRgb, title: L10n.actionCopyRgb,
                 shortcut: "⇧C", role: .standard, target: self, action: #selector(copyRgbColor)
-            )
-            addButton(hexBtn)
-            addButton(rgbBtn)
+            ))
         }
-
-        // Group 5: Output actions (Save PNG + prominent rightmost Copy).
         views.append(ToolbarDividerView())
-        let saveBtn = ToolbarActionButton(
-            id: "save", icon: .savePng, title: L10n.actionSavePng,
-            shortcut: "⌘S", role: .standard, target: self, action: #selector(saveSelection)
-        )
-        addButton(saveBtn)
+        add(makeSaveButton())
+        add(makeCopyButton(showTitle: true))
+        return finishContainer(views, buttons, spacing: 5,
+                               insets: NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8))
+    }
 
-        let copyBtn = ToolbarActionButton(
-            id: "copy", icon: .copy, title: L10n.actionCopy,
-            showTitle: !folded, shortcut: "Return", role: .primaryCopy,
-            target: self, action: #selector(copySelection)
+    private func buildAnnotationToolbarView(density: SelectionToolbarDensity) -> SelectionToolbarContainer {
+        if density != .regular { return buildCompactEssenceToolbar(density: density, includePin: false) }
+        var views = [NSView]()
+        var buttons = [ToolbarActionButton]()
+        func add(_ button: ToolbarActionButton) {
+            views.append(button)
+            buttons.append(button)
+        }
+        let editable = inlineEditingEnabled
+        makeToolButtons(iconWidth: 30).forEach(add)
+        views.append(ToolbarDividerView())
+        let entries = zip(L10n.colorNames, Self.inlinePalette).map {
+            ColorSwatchBar.Entry(name: $0.0, rgba: $0.1)
+        }
+        let colorBar = ColorSwatchBar(entries: entries, selected: colorIndex)
+        colorBar.onSelect = { [weak self] index in self?.colorIndex = index }
+        colorBar.isControlEnabled = editable
+        views.append(colorBar)
+        let widthBar = StrokeWidthBar(selected: widthIndex)
+        widthBar.onSelect = { [weak self] index in self?.widthIndex = index }
+        widthBar.isControlEnabled = editable
+        views.append(widthBar)
+        views.append(ToolbarDividerView())
+        let canDelete = inlineReady && selectedAnnotationIndex != nil && editable
+        let deleteButton = ToolbarActionButton(
+            id: "delete", icon: .delete, title: L10n.actionDeleteAnnotation,
+            shortcut: "⌫", role: .standard, target: self, action: #selector(deleteAnnotationAction)
         )
-        addButton(copyBtn)
-
-        let stack = NSStackView(views: views)
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = compact ? 3 : 5
-        stack.edgeInsets = NSEdgeInsets(top: compact ? 4 : 5, left: compact ? 6 : 8,
-                                        bottom: compact ? 4 : 5, right: compact ? 6 : 8)
-        let size = stack.fittingSize
-        let container = SelectionToolbarContainer(frame: CGRect(origin: .zero, size: size))
-        container.cornerRadius = 11
-        container.setAccessibilityRole(.toolbar)
-        container.setAccessibilityLabel(L10n.accessibilitySelectionToolbar)
-        container.registerButtons(buttons)
-        stack.frame = CGRect(origin: .zero, size: size)
-        container.addSubview(stack)
-        return container
+        deleteButton.isEnabled = canDelete
+        deleteButton.applyContent(title: L10n.actionDeleteAnnotation, shortcut: "⌫",
+                                  reason: canDelete ? nil : L10n.reasonNoSelectedObject)
+        add(deleteButton)
+        makeUndoRedoButtons(iconWidth: 30).forEach(add)
+        views.append(ToolbarDividerView())
+        add(makeCancelButton())
+        let spacer = NSView(frame: NSRect(x: 0, y: 0, width: 4, height: 1))
+        spacer.widthAnchor.constraint(equalToConstant: 4).isActive = true
+        views.append(spacer)
+        views.append(ToolbarDividerView())
+        add(makeAnnotateButton(enabled: editable))
+        views.append(ToolbarDividerView())
+        let save = makeSaveButton()
+        save.isEnabled = editable
+        save.applyContent(title: L10n.actionSavePng, shortcut: "⌘S",
+                          reason: editable ? nil : L10n.reasonBusyCapture)
+        add(save)
+        let copy = makeCopyButton(showTitle: true)
+        copy.isEnabled = editable
+        copy.applyContent(title: L10n.actionCopy, shortcut: "Return",
+                          reason: editable ? nil : L10n.reasonBusyCapture)
+        add(copy)
+        return finishContainer(views, buttons, spacing: 5,
+                               insets: NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8),
+                               color: colorBar, width: widthBar)
     }
 
     @objc private func openMoreMenu(_ sender: NSButton) {
-        let menu = moreColorMenu()
+        let menu = overflowMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
@@ -993,10 +1387,12 @@ final class SelectionView: NSView {
 
     private func updateLoupe(safe: CGRect, avoiding blocked: [CGRect]) {
         let shouldShow: Bool
-        if let active = interaction {
+        if inlineActive {
+            shouldShow = false
+        } else if let active = interaction {
             switch active {
             case .creating, .resizing: shouldShow = true
-            case .moving, .pressingPin, .draggingToolbar: shouldShow = false
+            case .moving, .pressingPin, .draggingToolbar, .drawing, .draggingObject: shouldShow = false
             }
         } else {
             shouldShow = (selectedPixels == nil) || (hoveredHandle != nil)
@@ -1127,13 +1523,14 @@ final class SelectionView: NSView {
     }
 
     private func rebuildHUD() {
-        guard let frozen else { return }
+        guard let frameSize = framePixelSize else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
         let safe = bounds.insetBy(dx: Self.edgeMargin, dy: Self.edgeMargin)
         let sel = selectedViewRect
+        let annotationMode = annotationToolbarMode
 
         // 1. Shade & selection border / L-corner handles.
         let shadePath = CGMutablePath()
@@ -1146,8 +1543,15 @@ final class SelectionView: NSView {
             border.frame = bounds
             border.path = CGPath(rect: sel, transform: nil)
             border.isHidden = false
-            handlesLayer.isHidden = false
-            updateHandlesPath(for: sel)
+            if inlineActive {
+                handlesLayer.path = nil
+                handlesLayer.isHidden = true
+                hoverHandleLayer.path = nil
+                hoverHandleLayer.isHidden = true
+            } else {
+                handlesLayer.isHidden = false
+                updateHandlesPath(for: sel)
+            }
 
             // 2. Toolbar & circular top-right Pin button (hidden during active drag).
             if isDraggingSelection {
@@ -1156,8 +1560,9 @@ final class SelectionView: NSView {
                 pinControlLayer.isHidden = true
             } else {
                 // Determine whether floating circular Pin fits outside first.
-                let wantFloatingPin = outsidePinRect(for: sel, within: safe, avoiding: []) != nil
-                let includePinInBar = !wantFloatingPin
+                let wantFloatingPin = !annotationMode
+                    && outsidePinRect(for: sel, within: safe, avoiding: []) != nil
+                let includePinInBar = !annotationMode && !wantFloatingPin
 
                 // Adaptive avoidance cascade (v1.7 §3.4 B):
                 // 1) Regular below centered (horizontally clamped) -> Regular above centered
@@ -1208,10 +1613,9 @@ final class SelectionView: NSView {
                     drawPinIcon(in: pRect)
                     pinControlLayer.isHidden = false
                 } else {
-                    // Fallback: if toolbar blocked the only pin spot, rebuild toolbar with Pin included.
                     pinButtonFrame = nil
                     pinControlLayer.isHidden = true
-                    if !includePinInBar {
+                    if !annotationMode && !includePinInBar {
                         var fallbackDensity = nextDensity
                         var barWithPin = buildToolbarView(density: fallbackDensity, includePin: true)
                         var outside = (fallbackDensity == .regular)
@@ -1272,20 +1676,23 @@ final class SelectionView: NSView {
             removeToolbar()
         }
 
-        // 4. Notice / instruction banner (wrapped cleanly inside viewport; single-language, always preserves assumed_srgb).
+        // 4. Notice / instruction banner (wrapped cleanly; single-language, always preserves assumed_srgb).
+        let assumed = frameAssumedSRGB
         let noticeText: String?
         if let scrollNoticeText {
             noticeText = scrollNoticeText
+        } else if let inlineNoticeText {
+            noticeText = assumed ? "\(inlineNoticeText)\n\(L10n.noticeAssumedSrgb)" : inlineNoticeText
         } else if selectedPixels == nil {
-            let coord = hoverPoint.flatMap { frozen.size.pixel(at: $0, in: bounds.size) }
+            let coord = hoverPoint.flatMap { frameSize.pixel(at: $0, in: bounds.size) }
                 .map { "(\($0.0), \($0.1))" }
             noticeText = L10n.noticePreSelection(
                 coord: coord,
                 canRestore: restorablePixels != nil,
                 multiDisplay: multiDisplayNote,
-                assumedSRGB: frozen.assumedSRGB
+                assumedSRGB: assumed
             )
-        } else if frozen.assumedSRGB {
+        } else if assumed {
             noticeText = L10n.noticeAssumedSrgb
         } else {
             noticeText = nil
@@ -1322,7 +1729,7 @@ final class SelectionView: NSView {
             }
             noticeFrame = chosenNotice
             noticeBgLayer.frame = chosenNotice
-            noticeBgLayer.backgroundColor = scrollNoticeText != nil
+            noticeBgLayer.backgroundColor = (scrollNoticeText != nil || inlineNoticeText != nil)
                 ? CGColor(srgbRed: 0.72, green: 0.25, blue: 0.12, alpha: 0.94)
                 : CGColor(srgbRed: 0.10, green: 0.12, blue: 0.17, alpha: 0.88)
             noticeBgLayer.isHidden = false
@@ -1340,6 +1747,890 @@ final class SelectionView: NSView {
         if let pin = pinButtonFrame { loupeAvoid.append(pin) }
         if !noticeFrame.isEmpty { loupeAvoid.append(noticeFrame) }
         updateLoupe(safe: safe, avoiding: loupeAvoid)
+        updateInlineVectorOverlay()
+    }
+
+    // MARK: - Inline Annotation
+
+    private var cropPixelWidth: Int { inlineReady ? inlineCropWidth : Int(selectedPixels?.width ?? 0) }
+    private var cropPixelHeight: Int { inlineReady ? inlineCropHeight : Int(selectedPixels?.height ?? 0) }
+    private var cropW16: Int64 { Int64(cropPixelWidth) * 16 }
+    private var cropH16: Int64 { Int64(cropPixelHeight) * 16 }
+    private var currentRGBA: UInt32 { Self.inlinePalette[min(max(0, colorIndex), Self.inlinePalette.count - 1)] }
+    private var currentWidth16: UInt32 { StrokeWidthBar.defaultOptions[min(max(0, widthIndex), StrokeWidthBar.defaultOptions.count - 1)].width16 }
+    private var inlineDragActive: Bool {
+        switch interaction {
+        case .drawing, .draggingObject: return true
+        default: return false
+        }
+    }
+
+    private func clamp64(_ value: Int64, _ low: Int64, _ high: Int64) -> Int64 {
+        min(max(value, low), high)
+    }
+
+    private func inlinePoint(from viewPoint: CGPoint) -> InlinePoint {
+        guard let sel = selectedViewRect, let px = selectedPixels, sel.width > 0, sel.height > 0 else {
+            return InlinePoint(x16: 0, y16: 0)
+        }
+        let w = Int64(px.width) * 16
+        let h = Int64(px.height) * 16
+        let fx = min(max(Double((viewPoint.x - sel.minX) / sel.width), 0), 1)
+        let fy = min(max(Double((sel.maxY - viewPoint.y) / sel.height), 0), 1)
+        return InlinePoint(
+            x16: clamp64(Int64((fx * Double(w)).rounded()), 0, w),
+            y16: clamp64(Int64((fy * Double(h)).rounded()), 0, h)
+        )
+    }
+
+    private func inlineViewPoint(_ p: InlinePoint, sel: CGRect? = nil, cropW: Int? = nil, cropH: Int? = nil) -> CGPoint {
+        guard let box = sel ?? selectedViewRect else { return .zero }
+        let w = cropW ?? cropPixelWidth
+        let h = cropH ?? cropPixelHeight
+        guard w > 0, h > 0 else { return .zero }
+        let x = box.minX + CGFloat(Double(p.x16) / 16.0) / CGFloat(w) * box.width
+        let y = box.maxY - CGFloat(Double(p.y16) / 16.0) / CGFloat(h) * box.height
+        return CGPoint(x: x, y: y)
+    }
+
+    private func inlineLocalViewPoint(_ p: InlinePoint, sel: CGRect, cropW: Int, cropH: Int) -> CGPoint {
+        let v = inlineViewPoint(p, sel: sel, cropW: cropW, cropH: cropH)
+        return CGPoint(x: v.x - sel.minX, y: v.y - sel.minY)
+    }
+
+    private func rgbaColor(_ rgba: UInt32) -> CGColor {
+        CGColor(
+            srgbRed: CGFloat((rgba >> 24) & 0xff) / 255.0,
+            green: CGFloat((rgba >> 16) & 0xff) / 255.0,
+            blue: CGFloat((rgba >> 8) & 0xff) / 255.0,
+            alpha: CGFloat(rgba & 0xff) / 255.0
+        )
+    }
+
+    private func draftAnnotation(tool: InlineTool, rgba: UInt32, width16: UInt32,
+                                 start: InlinePoint, end: InlinePoint, points: [InlinePoint]) -> InlineAnnotation {
+        switch tool {
+        case .rectangle:
+            let minX = min(start.x16, end.x16), maxX = max(start.x16, end.x16)
+            let minY = min(start.y16, end.y16), maxY = max(start.y16, end.y16)
+            return InlineAnnotation(index: -1, kind: .rectangle, rgba: rgba, width16: width16,
+                                    start: InlinePoint(x16: minX, y16: minY),
+                                    end: InlinePoint(x16: maxX, y16: maxY), points: [])
+        case .line, .arrow:
+            return InlineAnnotation(index: -1, kind: tool, rgba: rgba, width16: width16,
+                                    start: start, end: end, points: [])
+        case .pen:
+            let s = points.first ?? start
+            let e = points.last ?? end
+            return InlineAnnotation(index: -1, kind: .pen, rgba: rgba, width16: width16,
+                                    start: s, end: e, points: points)
+        }
+    }
+
+    private func makeDraft(tool: InlineTool, start: InlinePoint, end: InlinePoint, points: [InlinePoint]) -> InlineAnnotation {
+        draftAnnotation(tool: tool, rgba: currentRGBA, width16: currentWidth16,
+                        start: start, end: end, points: points)
+    }
+
+    // MARK: Inline open / snapshots
+
+    private func beginInlineOpenIfNeeded() {
+        guard !inlineActive else { return }
+        guard let px = selectedPixels, let open = inlineOpen else { return }
+        inlineActive = true
+        inlineOpening = true
+        hoveredHandle = nil
+        hoverHandleLayer.path = nil
+        hoverHandleLayer.isHidden = true
+        open(px) { [weak self] result in
+            guard let self else { return }
+            self.inlineOpening = false
+            switch result {
+            case .success(let snapshot):
+                do {
+                    try self.installInlineSnapshot(snapshot, initial: true)
+                    self.releaseFrozenForInline()
+                    self.rebuildHUD()
+                    self.dispatchNextInlineEdit()
+                    if let pt = self.hoverPoint { self.applyCursor(at: pt) }
+                } catch {
+                    self.inlineActive = false
+                    self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
+                    self.rebuildHUD()
+                }
+            case .failure(let error):
+                self.inlineActive = false
+                self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
+                self.rebuildHUD()
+            }
+        }
+    }
+
+    private func releaseFrozenForInline() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if directPreview { layer?.contents = nil }
+        layer?.backgroundColor = Self.inlineBackground
+        loupeImageLayer.contents = nil
+        loupeContainer.isHidden = true
+        loupeFrame = nil
+        frozen = nil
+        CATransaction.commit()
+        needsDisplay = true
+    }
+
+    private func installInlineSnapshot(_ snapshot: InlineSnapshot, initial: Bool) throws {
+        let image = try InlineImage.make(pixels: snapshot.frame.pixels, size: snapshot.frame.size)
+        inlineVersion = snapshot.frame.version
+        inlineAnnotations = snapshot.annotations
+        inlineCropWidth = snapshot.frame.size.width
+        inlineCropHeight = snapshot.frame.size.height
+        if initial { inlineBaseImage = image }
+        inlinePreviewImage = image
+        inlineReady = true
+        if let sel = selectedViewRect {
+            inlinePreviewLayer.frame = sel
+            inlineVectorLayer.frame = sel
+            inlineHandlesLayer.frame = sel
+        }
+        inlinePreviewLayer.contentsScale = viewScale
+        inlineVectorLayer.contentsScale = viewScale
+        inlineHandlesLayer.contentsScale = viewScale
+        inlinePreviewLayer.contents = image
+        inlinePreviewLayer.isHidden = false
+        updateInlineVectorOverlay()
+    }
+
+    private func removePendingDraft(draftID: Int?) {
+        guard let draftID else { return }
+        pendingDrafts.removeAll { $0.id == draftID }
+    }
+
+    private func validateInlineSelection() {
+        if let idx = selectedAnnotationIndex,
+           !inlineAnnotations.contains(where: { $0.index == idx }) {
+            selectedAnnotationIndex = nil
+        }
+    }
+
+    private func updateHistoryCounts(after op: PendingInlineOp) {
+        switch op {
+        case .append, .replace, .remove:
+            inlineUndoCount = min(256, inlineUndoCount + 1)
+            inlineRedoCount = 0
+        case .undo:
+            inlineUndoCount = max(0, inlineUndoCount - 1)
+            inlineRedoCount = min(256, inlineRedoCount + 1)
+        case .redo:
+            inlineUndoCount = min(256, inlineUndoCount + 1)
+            inlineRedoCount = max(0, inlineRedoCount - 1)
+        }
+    }
+
+    private func makeDrawing(for op: PendingInlineOp) -> Drawing {
+        switch op {
+        case .append(let kind, let rgba, let width16, let start, let end, let points, _):
+            var drawing = Drawing(command: kind.command, index: UInt32.max, rgba: rgba, width16: width16)
+            drawing.points = kind == .pen ? points.map(\.capturePoint) : [start.capturePoint, end.capturePoint]
+            return drawing
+        case .replace(let index, let kind, let rgba, let width16, let start, let end, let points, _):
+            var drawing = Drawing(command: kind.command, index: UInt32(index), rgba: rgba, width16: width16)
+            drawing.points = kind == .pen ? points.map(\.capturePoint) : [start.capturePoint, end.capturePoint]
+            return drawing
+        case .remove(let index):
+            return Drawing(command: UInt32(SP_REMOVE), index: UInt32(index), points: [])
+        case .undo:
+            return Drawing(command: UInt32(SP_UNDO))
+        case .redo:
+            return Drawing(command: UInt32(SP_REDO))
+        }
+    }
+
+    private func dispatchNextInlineEdit() {
+        guard inlineActive else { return }
+        guard inlineReady, !inlineBusy, !inlineOutputInFlight, !inlinePendingOps.isEmpty else {
+            maybeDispatchDeferredOutput()
+            return
+        }
+        let op = inlinePendingOps.removeFirst()
+        guard let edit = inlineEdit else {
+            removePendingDraft(draftID: op.draftID)
+            inlineNoticeText = L10n.inlineEditFailed(CaptureFailure(Int32(SP_BUSY)).localizedDescription)
+            validateInlineSelection()
+            rebuildHUD()
+            return
+        }
+        let drawing = makeDrawing(for: op)
+        let version = inlineVersion
+        inlineBusy = true
+        edit(version, drawing) { [weak self] result in
+            guard let self else { return }
+            self.inlineBusy = false
+            guard self.inlineActive else { return }
+            switch result {
+            case .success(let snapshot):
+                self.removePendingDraft(draftID: op.draftID)
+                do {
+                    try self.installInlineSnapshot(snapshot, initial: false)
+                    self.updateHistoryCounts(after: op)
+                    if case .append = op, let last = self.inlineAnnotations.last {
+                        self.selectedAnnotationIndex = last.index
+                    } else {
+                        self.validateInlineSelection()
+                    }
+                    self.inlineNoticeText = nil
+                } catch {
+                    self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
+                    self.updateInlineVectorOverlay()
+                }
+                self.rebuildHUD()
+            case .failure(let error):
+                self.removePendingDraft(draftID: op.draftID)
+                self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
+                self.validateInlineSelection()
+                self.rebuildHUD()
+            }
+            self.dispatchNextInlineEdit()
+        }
+    }
+
+    private func maybeDispatchDeferredOutput() {
+        guard let destination = deferredInlineOutput, inlineActive, inlineReady, !inlineBusy,
+              inlinePendingOps.isEmpty, !inlineOutputInFlight, !hasConfirmed else { return }
+        switch interaction {
+        case .drawing, .draggingObject: return
+        default: break
+        }
+        deferredInlineOutput = nil
+        fireInlineOutput(destination)
+    }
+
+    private func fireInlineOutput(_ destination: Destination) {
+        guard !hasConfirmed, inlineActive, let px = selectedPixels else { return }
+        guard let handler = confirmInline else {
+            inlineNoticeText = L10n.inlineEditFailed(CaptureFailure(Int32(SP_BUSY)).localizedDescription)
+            rebuildHUD()
+            return
+        }
+        hasConfirmed = true
+        inlineOutputInFlight = true
+        handler(px, destination)
+    }
+
+    func inlineOutputFailed(_ message: String) {
+        hasConfirmed = false
+        inlineOutputInFlight = false
+        inlineNoticeText = message
+        rebuildHUD()
+        if let pt = hoverPoint { applyCursor(at: pt) }
+    }
+
+    func inlineOutputCancelled() {
+        hasConfirmed = false
+        inlineOutputInFlight = false
+        rebuildHUD()
+    }
+
+    // MARK: Inline vector overlay and handles
+
+    private func effectiveAnnotations() -> [InlineAnnotation] {
+        var out: [InlineAnnotation] = []
+        let liveReplace = liveDraft != nil ? liveDraftReplacesIndex : nil
+        var pendingReplace: [Int: InlineAnnotation] = [:]
+        for draft in pendingDrafts {
+            if let index = draft.replacesIndex { pendingReplace[index] = draft.annotation }
+        }
+        for annotation in inlineAnnotations {
+            if let live = liveDraft, liveReplace == annotation.index {
+                out.append(live)
+            } else if let replacement = pendingReplace[annotation.index] {
+                out.append(replacement)
+            } else {
+                out.append(annotation)
+            }
+        }
+        for draft in pendingDrafts where draft.replacesIndex == nil {
+            out.append(draft.annotation)
+        }
+        if let live = liveDraft, liveReplace == nil {
+            out.append(live)
+        }
+        return out
+    }
+
+    private func vectorPath(for a: InlineAnnotation, cropW: Int, cropH: Int, sel: CGRect) -> CGPath {
+        func local(_ p: InlinePoint) -> CGPoint {
+            CGPoint(
+                x: CGFloat(Double(p.x16) / 16.0) / CGFloat(cropW) * sel.width,
+                y: sel.height - CGFloat(Double(p.y16) / 16.0) / CGFloat(cropH) * sel.height
+            )
+        }
+        let path = CGMutablePath()
+        switch a.kind {
+        case .rectangle:
+            let minX = min(a.start.x16, a.end.x16), maxX = max(a.start.x16, a.end.x16)
+            let minY = min(a.start.y16, a.end.y16), maxY = max(a.start.y16, a.end.y16)
+            let p0 = local(InlinePoint(x16: minX, y16: minY))
+            let p1 = local(InlinePoint(x16: maxX, y16: maxY))
+            path.addRect(CGRect(x: min(p0.x, p1.x), y: min(p0.y, p1.y),
+                                width: abs(p1.x - p0.x), height: abs(p0.y - p1.y)))
+        case .line, .arrow:
+            let s = local(a.start), e = local(a.end)
+            path.move(to: s)
+            path.addLine(to: e)
+            if a.kind == .arrow {
+                let dx = e.x - s.x, dy = e.y - s.y
+                let dist = hypot(dx, dy)
+                let strokePt = a.strokeWidthPx * sel.width / CGFloat(cropW)
+                let head = min(3 * strokePt, dist / 2)
+                if dist > 0, head >= 0.5 {
+                    let ux = dx / dist, uy = dy / dist
+                    let bx = e.x - ux * head, by = e.y - uy * head
+                    let wx = -uy * (head / 2), wy = ux * (head / 2)
+                    path.move(to: CGPoint(x: bx + wx, y: by + wy))
+                    path.addLine(to: e)
+                    path.addLine(to: CGPoint(x: bx - wx, y: by - wy))
+                }
+            }
+        case .pen:
+            if let first = a.points.first {
+                path.move(to: local(first))
+                for p in a.points.dropFirst() { path.addLine(to: local(p)) }
+            }
+        }
+        return path
+    }
+
+    private func updateInlineVectorOverlay() {
+        guard let sel = selectedViewRect, let px = selectedPixels else { return }
+        let cropW = inlineReady ? inlineCropWidth : Int(px.width)
+        let cropH = inlineReady ? inlineCropHeight : Int(px.height)
+        guard cropW > 0, cropH > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        inlinePreviewLayer.frame = sel
+        inlineVectorLayer.frame = sel
+        inlineHandlesLayer.frame = sel
+        let needsVector = liveDraft != nil || !pendingDrafts.isEmpty
+        if inlineReady {
+            inlinePreviewLayer.isHidden = false
+            inlinePreviewLayer.contents = needsVector ? inlineBaseImage : inlinePreviewImage
+        } else {
+            inlinePreviewLayer.isHidden = true
+        }
+        if needsVector {
+            inlineVectorLayer.isHidden = false
+            inlineVectorLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+            for annotation in effectiveAnnotations() {
+                let shape = CAShapeLayer()
+                shape.frame = CGRect(origin: .zero, size: sel.size)
+                shape.contentsScale = viewScale
+                shape.path = vectorPath(for: annotation, cropW: cropW, cropH: cropH, sel: sel)
+                shape.fillColor = nil
+                shape.strokeColor = rgbaColor(annotation.rgba)
+                shape.lineWidth = annotation.strokeWidthPx * sel.width / CGFloat(cropW)
+                shape.lineCap = .round
+                shape.lineJoin = .round
+                inlineVectorLayer.addSublayer(shape)
+            }
+        } else {
+            inlineVectorLayer.isHidden = true
+            inlineVectorLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        }
+        drawInlineHandles(cropW: cropW, cropH: cropH, sel: sel)
+    }
+
+    private func drawInlineHandles(cropW: Int, cropH: Int, sel: CGRect) {
+        guard let index = selectedAnnotationIndex else {
+            inlineHandlesLayer.path = nil
+            inlineHandlesLayer.isHidden = true
+            return
+        }
+        let effective = effectiveAnnotations()
+        guard let selected = effective.first(where: { $0.index == index }) else {
+            inlineHandlesLayer.path = nil
+            inlineHandlesLayer.isHidden = true
+            return
+        }
+        var handlePoints: [InlinePoint] = []
+        switch selected.kind {
+        case .rectangle:
+            let b = selected.bounds
+            handlePoints = [
+                InlinePoint(x16: b.minX, y16: b.minY),
+                InlinePoint(x16: b.maxX, y16: b.minY),
+                InlinePoint(x16: b.maxX, y16: b.maxY),
+                InlinePoint(x16: b.minX, y16: b.maxY),
+            ]
+        case .line, .arrow:
+            handlePoints = [selected.start, selected.end]
+        case .pen:
+            handlePoints = []
+        }
+        guard !handlePoints.isEmpty else {
+            inlineHandlesLayer.path = nil
+            inlineHandlesLayer.isHidden = true
+            return
+        }
+        let path = CGMutablePath()
+        let radius: CGFloat = 4.5
+        for point in handlePoints {
+            let v = inlineLocalViewPoint(point, sel: sel, cropW: cropW, cropH: cropH)
+            path.addEllipse(in: CGRect(x: v.x - radius, y: v.y - radius,
+                                       width: radius * 2, height: radius * 2))
+        }
+        inlineHandlesLayer.path = path
+        inlineHandlesLayer.isHidden = false
+    }
+
+    // MARK: Inline hit testing and geometry constraints
+
+    private func distanceToSegment(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let len2 = dx * dx + dy * dy
+        if len2 <= 0 { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2))
+        return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    }
+
+    private func annotationHandle(at point: CGPoint, of a: InlineAnnotation) -> InlineHandle? {
+        guard let sel = selectedViewRect else { return nil }
+        let cropW = cropPixelWidth, cropH = cropPixelHeight
+        guard cropW > 0, cropH > 0 else { return nil }
+        var points: [(InlineHandle, InlinePoint)] = []
+        switch a.kind {
+        case .rectangle:
+            let b = a.bounds
+            points = [
+                (.corner(0), InlinePoint(x16: b.minX, y16: b.minY)),
+                (.corner(1), InlinePoint(x16: b.maxX, y16: b.minY)),
+                (.corner(2), InlinePoint(x16: b.maxX, y16: b.maxY)),
+                (.corner(3), InlinePoint(x16: b.minX, y16: b.maxY)),
+            ]
+        case .line, .arrow:
+            points = [(.start, a.start), (.end, a.end)]
+        case .pen:
+            return nil
+        }
+        var best: (InlineHandle, CGFloat)?
+        for (handle, p) in points {
+            let v = inlineViewPoint(p, sel: sel, cropW: cropW, cropH: cropH)
+            let d = hypot(point.x - v.x, point.y - v.y)
+            if d <= 9, best == nil || d < best!.1 { best = (handle, d) }
+        }
+        return best?.0
+    }
+
+    private func hitAnnotation(at point: CGPoint) -> InlineAnnotation? {
+        guard let sel = selectedViewRect else { return nil }
+        let cropW = cropPixelWidth, cropH = cropPixelHeight
+        guard cropW > 0, cropH > 0 else { return nil }
+        let scaleFactor = sel.width / CGFloat(cropW)
+        let list = inlineAnnotations
+        for a in list.reversed() {
+            let tol = max(4.0, a.strokeWidthPx * scaleFactor / 2 + 3.0)
+            switch a.kind {
+            case .rectangle:
+                let b = a.bounds
+                let tl = inlineViewPoint(InlinePoint(x16: b.minX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
+                let tr = inlineViewPoint(InlinePoint(x16: b.maxX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
+                let br = inlineViewPoint(InlinePoint(x16: b.maxX, y16: b.maxY), sel: sel, cropW: cropW, cropH: cropH)
+                let bl = inlineViewPoint(InlinePoint(x16: b.minX, y16: b.maxY), sel: sel, cropW: cropW, cropH: cropH)
+                let d = min(min(distanceToSegment(point, tl, tr), distanceToSegment(point, tr, br)),
+                            min(distanceToSegment(point, br, bl), distanceToSegment(point, bl, tl)))
+                if d <= tol { return a }
+            case .line, .arrow:
+                let s = inlineViewPoint(a.start, sel: sel, cropW: cropW, cropH: cropH)
+                let e = inlineViewPoint(a.end, sel: sel, cropW: cropW, cropH: cropH)
+                if distanceToSegment(point, s, e) <= tol { return a }
+            case .pen:
+                if a.points.count == 1 {
+                    let v = inlineViewPoint(a.points[0], sel: sel, cropW: cropW, cropH: cropH)
+                    if hypot(point.x - v.x, point.y - v.y) <= tol { return a }
+                } else {
+                    var best = CGFloat.greatestFiniteMagnitude
+                    var previous: CGPoint?
+                    for p in a.points {
+                        let v = inlineViewPoint(p, sel: sel, cropW: cropW, cropH: cropH)
+                        if let previous { best = min(best, distanceToSegment(point, previous, v)) }
+                        previous = v
+                    }
+                    if best <= tol { return a }
+                }
+            }
+        }
+        for a in list.reversed() where a.kind == .rectangle {
+            let b = a.bounds
+            let tl = inlineViewPoint(InlinePoint(x16: b.minX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
+            let br = inlineViewPoint(InlinePoint(x16: b.maxX, y16: b.maxY), sel: sel, cropW: cropW, cropH: cropH)
+            let rect = CGRect(x: min(tl.x, br.x), y: min(tl.y, br.y),
+                              width: abs(br.x - tl.x), height: abs(tl.y - br.y))
+            if rect.contains(point) { return a }
+        }
+        return nil
+    }
+
+    private func constrainedLineEnd(from: InlinePoint, candidate: InlinePoint) -> InlinePoint {
+        let W = cropW16, H = cropH16
+        let dx = Double(candidate.x16 - from.x16)
+        let dy = Double(candidate.y16 - from.y16)
+        let length = hypot(dx, dy)
+        guard length > 0 else { return from }
+        let snapped = (atan2(dy, dx) / (Double.pi / 4)).rounded() * (Double.pi / 4)
+        var ux = cos(snapped), uy = sin(snapped)
+        if abs(ux) < 1e-9 { ux = 0 }
+        if abs(uy) < 1e-9 { uy = 0 }
+        var projection = dx * ux + dy * uy
+        guard projection > 0 else { return from }
+        var maxLength = Double.greatestFiniteMagnitude
+        if ux > 1e-9 { maxLength = min(maxLength, Double(W - from.x16) / ux) }
+        else if ux < -1e-9 { maxLength = min(maxLength, Double(-from.x16) / ux) }
+        if uy > 1e-9 { maxLength = min(maxLength, Double(H - from.y16) / uy) }
+        else if uy < -1e-9 { maxLength = min(maxLength, Double(-from.y16) / uy) }
+        projection = min(projection, max(0, maxLength))
+        var end = InlinePoint(
+            x16: clamp64(from.x16 + Int64((ux * projection).rounded()), 0, W),
+            y16: clamp64(from.y16 + Int64((uy * projection).rounded()), 0, H)
+        )
+        if end == from {
+            let sx: Int64 = ux > 0.3 ? 1 : (ux < -0.3 ? -1 : 0)
+            let sy: Int64 = uy > 0.3 ? 1 : (uy < -0.3 ? -1 : 0)
+            let alternate = InlinePoint(
+                x16: clamp64(from.x16 + sx, 0, W),
+                y16: clamp64(from.y16 + sy, 0, H)
+            )
+            if alternate != from { end = alternate }
+        }
+        return end
+    }
+
+    private func constrainedDrawingPoint(tool: InlineTool, start: InlinePoint, candidate: InlinePoint, shift: Bool) -> InlinePoint {
+        let W = cropW16, H = cropH16
+        switch tool {
+        case .rectangle:
+            var ex = candidate.x16, ey = candidate.y16
+            if shift {
+                let dx = ex - start.x16, dy = ey - start.y16
+                let sx: Int64 = dx >= 0 ? 1 : -1
+                let sy: Int64 = dy >= 0 ? 1 : -1
+                let maxX = sx > 0 ? W - start.x16 : start.x16
+                let maxY = sy > 0 ? H - start.y16 : start.y16
+                var side = min(max(abs(dx), abs(dy)), maxX, maxY)
+                side = max(0, side)
+                ex = start.x16 + sx * side
+                ey = start.y16 + sy * side
+            }
+            if ex == start.x16 { ex = clamp64(ex + (ex < W ? 1 : -1), 0, W) }
+            if ey == start.y16 { ey = clamp64(ey + (ey < H ? 1 : -1), 0, H) }
+            return InlinePoint(x16: clamp64(ex, 0, W), y16: clamp64(ey, 0, H))
+        case .line, .arrow:
+            if shift { return constrainedLineEnd(from: start, candidate: candidate) }
+            return candidate
+        case .pen:
+            return candidate
+        }
+    }
+
+    private func movedAnnotation(_ original: InlineAnnotation, delta: (Int64, Int64), shift: Bool) -> InlineAnnotation {
+        let W = cropW16, H = cropH16
+        var dx = delta.0, dy = delta.1
+        if shift {
+            if abs(dx) >= abs(dy) { dy = 0 } else { dx = 0 }
+        }
+        let b = original.bounds
+        dx = clamp64(dx, -b.minX, W - b.maxX)
+        dy = clamp64(dy, -b.minY, H - b.maxY)
+        return original.translated(dx: dx, dy: dy)
+    }
+
+    private func resizedAnnotation(_ original: InlineAnnotation, handle: InlineHandle, delta: (Int64, Int64), shift: Bool) -> InlineAnnotation {
+        let W = cropW16, H = cropH16
+        if original.kind == .rectangle {
+            guard case .corner(let idx) = handle, idx >= 0, idx < 4 else { return original }
+            let b = original.bounds
+            let corners = [
+                InlinePoint(x16: b.minX, y16: b.minY),
+                InlinePoint(x16: b.maxX, y16: b.minY),
+                InlinePoint(x16: b.maxX, y16: b.maxY),
+                InlinePoint(x16: b.minX, y16: b.maxY),
+            ]
+            let opposite = corners[(idx + 2) % 4]
+            var mx = clamp64(corners[idx].x16 + delta.0, 0, W)
+            var my = clamp64(corners[idx].y16 + delta.1, 0, H)
+            if shift {
+                let sx: Int64 = mx >= opposite.x16 ? 1 : -1
+                let sy: Int64 = my >= opposite.y16 ? 1 : -1
+                let maxX = sx > 0 ? W - opposite.x16 : opposite.x16
+                let maxY = sy > 0 ? H - opposite.y16 : opposite.y16
+                var side = max(abs(mx - opposite.x16), abs(my - opposite.y16))
+                side = min(side, maxX, maxY)
+                side = max(1, side)
+                mx = opposite.x16 + sx * side
+                my = opposite.y16 + sy * side
+            } else {
+                if mx == opposite.x16 { mx = clamp64(mx + (mx < W ? 1 : -1), 0, W) }
+                if my == opposite.y16 { my = clamp64(my + (my < H ? 1 : -1), 0, H) }
+                if mx == opposite.x16 || my == opposite.y16 { return original }
+            }
+            return InlineAnnotation(
+                index: original.index, kind: .rectangle, rgba: original.rgba, width16: original.width16,
+                start: InlinePoint(x16: min(mx, opposite.x16), y16: min(my, opposite.y16)),
+                end: InlinePoint(x16: max(mx, opposite.x16), y16: max(my, opposite.y16)),
+                points: []
+            )
+        }
+        if original.kind == .line || original.kind == .arrow {
+            let h = handle
+            let fixed: InlinePoint
+            let moving: InlinePoint
+            if h == .start { fixed = original.end; moving = original.start }
+            else if h == .end { fixed = original.start; moving = original.end }
+            else { return original }
+            var candidate = InlinePoint(
+                x16: clamp64(moving.x16 + delta.0, 0, W),
+                y16: clamp64(moving.y16 + delta.1, 0, H)
+            )
+            if shift { candidate = constrainedLineEnd(from: fixed, candidate: candidate) }
+            if candidate == fixed { return original }
+            if h == .start { return original.movingEndpoint(start: candidate) }
+            return original.movingEndpoint(end: candidate)
+        }
+        return original
+    }
+
+    // MARK: Inline actions
+
+    @objc private func toolButtonPressed(_ sender: NSButton) {
+        guard let tool = InlineTool(rawValue: UInt32(sender.tag)) else { return }
+        selectTool(tool, toggle: true)
+    }
+
+    private func selectTool(_ tool: InlineTool, toggle: Bool) {
+        guard !hasConfirmed, !inlineOutputInFlight, deferredInlineOutput == nil, !inlineDragActive else { return }
+        if toggle, activeTool == tool { activeTool = nil } else { activeTool = tool }
+        liveDraft = nil
+        liveDraftReplacesIndex = nil
+        rebuildHUD()
+        if let pt = hoverPoint { applyCursor(at: pt) }
+    }
+
+    @objc private func menuSelectTool(_ sender: NSMenuItem) {
+        guard let tool = InlineTool(rawValue: UInt32(sender.tag)) else { return }
+        selectTool(tool, toggle: false)
+    }
+
+    @objc private func menuSelectColor(_ sender: NSMenuItem) {
+        guard sender.tag >= 0, sender.tag < Self.inlinePalette.count else { return }
+        colorIndex = sender.tag
+        rebuildHUD()
+    }
+
+    @objc private func menuSelectWidth(_ sender: NSMenuItem) {
+        guard sender.tag >= 0, sender.tag < StrokeWidthBar.defaultOptions.count else { return }
+        widthIndex = sender.tag
+        rebuildHUD()
+    }
+
+    @objc private func menuDeleteAnnotation() { deleteSelectedInline() }
+    @objc private func deleteAnnotationAction() { deleteSelectedInline() }
+    @objc private func undoInlineAction() { undoInline() }
+    @objc private func redoInlineAction() { redoInline() }
+
+    private func deleteSelectedInline() {
+        guard inlineActive, inlineEditingEnabled, !inlineDragActive,
+              let index = selectedAnnotationIndex,
+              inlineAnnotations.contains(where: { $0.index == index }) else { return }
+        selectedAnnotationIndex = nil
+        liveDraft = nil
+        liveDraftReplacesIndex = nil
+        inlinePendingOps.append(.remove(index: index))
+        dispatchNextInlineEdit()
+        updateInlineVectorOverlay()
+        rebuildHUD()
+    }
+
+    private func undoInline() {
+        guard inlineActive, inlineEditingEnabled, !inlineDragActive, inlineUndoCount > 0 else { return }
+        inlinePendingOps.append(.undo)
+        dispatchNextInlineEdit()
+    }
+
+    private func redoInline() {
+        guard inlineActive, inlineEditingEnabled, !inlineDragActive, inlineRedoCount > 0 else { return }
+        inlinePendingOps.append(.redo)
+        dispatchNextInlineEdit()
+    }
+
+    // MARK: Inline pointer handling
+
+    private func mouseDownInline(at loc: CGPoint) {
+        guard let sel = selectedViewRect, let px = selectedPixels else { return }
+        let local = inlinePoint(from: loc)
+        if sel.insetBy(dx: -10, dy: -10).contains(loc),
+           let index = selectedAnnotationIndex,
+           let annotation = inlineAnnotations.first(where: { $0.index == index }),
+           let handle = annotationHandle(at: loc, of: annotation) {
+            selectedAnnotationIndex = index
+            liveDraft = nil
+            liveDraftReplacesIndex = nil
+            interaction = .draggingObject(index: index, mode: .handle(handle), original: annotation,
+                                          start: local, current: local)
+            applyCursor(at: loc)
+            updateInlineVectorOverlay()
+            return
+        }
+        if let hit = hitAnnotation(at: loc) {
+            selectedAnnotationIndex = hit.index
+            liveDraft = nil
+            liveDraftReplacesIndex = nil
+            interaction = .draggingObject(index: hit.index, mode: .move, original: hit,
+                                          start: local, current: local)
+            rebuildHUD()
+            applyCursor(at: loc)
+            return
+        }
+        if let tool = activeTool {
+            interaction = .drawing(tool: tool, start: local, current: local, points: [local], opened: true)
+            liveDraft = makeDraft(tool: tool, start: local, end: local, points: [local])
+            liveDraftReplacesIndex = nil
+            applyCursor(at: loc)
+            updateInlineVectorOverlay()
+            return
+        }
+        interaction = nil
+        selectedAnnotationIndex = nil
+        liveDraft = nil
+        liveDraftReplacesIndex = nil
+        _ = px
+        rebuildHUD()
+    }
+
+    private func updateDrawingInteraction(tool: InlineTool, start: InlinePoint, current: InlinePoint,
+                                          points: [InlinePoint], opened: Bool, endView: CGPoint, shift: Bool) {
+        var opened = opened
+        if !opened {
+            let startView = inlineViewPoint(start)
+            if hypot(endView.x - startView.x, endView.y - startView.y) < 2.0 { return }
+            beginInlineOpenIfNeeded()
+            opened = true
+        }
+        let raw = inlinePoint(from: endView)
+        var end = current
+        var nextPoints = points
+        if tool == .pen {
+            if nextPoints.isEmpty { nextPoints = [start] }
+            if raw != nextPoints.last!, nextPoints.count < 8192 {
+                nextPoints.append(raw)
+            }
+            end = nextPoints.last ?? raw
+        } else {
+            end = constrainedDrawingPoint(tool: tool, start: start, candidate: raw, shift: shift)
+        }
+        interaction = .drawing(tool: tool, start: start, current: end, points: nextPoints, opened: opened)
+        liveDraft = makeDraft(tool: tool, start: start, end: end, points: nextPoints)
+        liveDraftReplacesIndex = nil
+        updateInlineVectorOverlay()
+        applyCursor(at: endView)
+    }
+
+    private func updateDraggingObject(index: Int, mode: InlineDragMode, original: InlineAnnotation,
+                                      start: InlinePoint, endView: CGPoint, shift: Bool) {
+        let local = inlinePoint(from: endView)
+        let delta = (local.x16 - start.x16, local.y16 - start.y16)
+        let modified: InlineAnnotation
+        switch mode {
+        case .move:
+            modified = movedAnnotation(original, delta: delta, shift: shift)
+        case .handle(let handle):
+            modified = resizedAnnotation(original, handle: handle, delta: delta, shift: shift)
+        }
+        let changed = modified.start != original.start || modified.end != original.end
+            || modified.points != original.points
+        if changed {
+            liveDraft = modified
+            liveDraftReplacesIndex = index
+        } else {
+            liveDraft = nil
+            liveDraftReplacesIndex = nil
+        }
+        interaction = .draggingObject(index: index, mode: mode, original: original, start: start, current: local)
+        updateInlineVectorOverlay()
+    }
+
+    private func commitDrawing(tool: InlineTool) {
+        guard let draft = liveDraft else {
+            updateInlineVectorOverlay()
+            rebuildHUD()
+            return
+        }
+        liveDraft = nil
+        liveDraftReplacesIndex = nil
+        let valid: Bool
+        switch tool {
+        case .rectangle:
+            valid = draft.end.x16 > draft.start.x16 && draft.end.y16 > draft.start.y16
+        case .line, .arrow:
+            valid = draft.start != draft.end
+        case .pen:
+            valid = draft.points.count >= 2 && zip(draft.points, draft.points.dropFirst()).allSatisfy { $0 != $1 }
+        }
+        guard valid else {
+            updateInlineVectorOverlay()
+            rebuildHUD()
+            return
+        }
+        let id = nextDraftID
+        nextDraftID += 1
+        pendingDrafts.append(PendingInlineDraft(id: id, annotation: draft, replacesIndex: nil))
+        inlinePendingOps.append(.append(kind: tool, rgba: draft.rgba, width16: draft.width16,
+                                        start: draft.start, end: draft.end, points: draft.points, draftID: id))
+        dispatchNextInlineEdit()
+        updateInlineVectorOverlay()
+        rebuildHUD()
+    }
+
+    private func commitObjectDrag(index: Int, original: InlineAnnotation) {
+        guard let modified = liveDraft, liveDraftReplacesIndex == index else {
+            liveDraft = nil
+            liveDraftReplacesIndex = nil
+            updateInlineVectorOverlay()
+            rebuildHUD()
+            return
+        }
+        liveDraft = nil
+        liveDraftReplacesIndex = nil
+        let changed = modified.start != original.start || modified.end != original.end
+            || modified.points != original.points
+        guard changed else {
+            updateInlineVectorOverlay()
+            rebuildHUD()
+            return
+        }
+        let valid: Bool
+        switch original.kind {
+        case .rectangle:
+            valid = modified.end.x16 > modified.start.x16 && modified.end.y16 > modified.start.y16
+        case .line, .arrow:
+            valid = modified.start != modified.end
+        case .pen:
+            valid = modified.points.count >= 2
+                && zip(modified.points, modified.points.dropFirst()).allSatisfy { $0 != $1 }
+        }
+        guard valid else {
+            updateInlineVectorOverlay()
+            rebuildHUD()
+            return
+        }
+        let id = nextDraftID
+        nextDraftID += 1
+        pendingDrafts.append(PendingInlineDraft(id: id, annotation: modified, replacesIndex: index))
+        inlinePendingOps.append(.replace(index: index, kind: original.kind, rgba: original.rgba,
+                                         width16: original.width16, start: modified.start,
+                                         end: modified.end, points: modified.points, draftID: id))
+        dispatchNextInlineEdit()
+        updateInlineVectorOverlay()
+        rebuildHUD()
     }
 
     // MARK: - Mouse & Keyboard Events
@@ -1347,6 +2638,12 @@ final class SelectionView: NSView {
     override func mouseMoved(with event: NSEvent) {
         let loc = convert(event.locationInWindow, from: nil)
         hoverPoint = loc
+        if inlineActive {
+            hoveredHandle = nil
+            hoveringPin = false
+            applyCursor(at: loc)
+            return
+        }
         hoveredHandle = (interaction == nil) ? handle(at: loc) : nil
         hoveringPin = (interaction == nil) && (pinButtonFrame?.contains(loc) == true)
         applyCursor(at: loc)
@@ -1358,6 +2655,10 @@ final class SelectionView: NSView {
         let loc = convert(event.locationInWindow, from: nil)
         hoverPoint = loc
         scrollNoticeText = nil
+        if inlineNoticeText != nil {
+            inlineNoticeText = nil
+            rebuildHUD()
+        }
         #if DEVICE_TRIALS
         DeviceProbe.mark("input")
         #endif
@@ -1366,6 +2667,12 @@ final class SelectionView: NSView {
         if let bar = toolbarContainer, !bar.isHidden, bar.frame.contains(loc) {
             interaction = .draggingToolbar(down: loc, origin: bar.frame.origin, previousManual: manualToolbarOrigin)
             applyCursor(at: loc)
+            return
+        }
+
+        if inlineActive {
+            guard !inlineOutputInFlight, deferredInlineOutput == nil else { return }
+            mouseDownInline(at: loc)
             return
         }
 
@@ -1386,8 +2693,16 @@ final class SelectionView: NSView {
             return
         }
 
-        // 4. Inside existing selection: single-click retains, drag translates, double-click pins.
+        // 4. Inside existing selection: draw with active tool, otherwise click retains / drag translates / double-click pins.
         if let sel = selectedViewRect, let anchor = selectedPixels, sel.contains(loc) {
+            if let tool = activeTool {
+                let local = inlinePoint(from: loc)
+                interaction = .drawing(tool: tool, start: local, current: local, points: [local], opened: false)
+                liveDraft = nil
+                liveDraftReplacesIndex = nil
+                applyCursor(at: loc)
+                return
+            }
             interaction = .moving(down: loc, anchor: anchor, moved: false)
             applyCursor(at: loc)
             return
@@ -1400,11 +2715,25 @@ final class SelectionView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !hasConfirmed, let frozen, let active = interaction else { return }
+        guard !hasConfirmed, let active = interaction else { return }
         let end = convert(event.locationInWindow, from: nil)
         hoverPoint = end
-        let sx = CGFloat(frozen.size.width) / max(1, bounds.width)
-        let sy = CGFloat(frozen.size.height) / max(1, bounds.height)
+        let shift = event.modifierFlags.contains(.shift)
+        switch active {
+        case .drawing(let tool, let start, let current, let points, let opened):
+            updateDrawingInteraction(tool: tool, start: start, current: current, points: points,
+                                     opened: opened, endView: end, shift: shift)
+            return
+        case .draggingObject(let index, let mode, let original, let start, _):
+            updateDraggingObject(index: index, mode: mode, original: original, start: start,
+                                 endView: end, shift: shift)
+            return
+        default:
+            break
+        }
+        guard let frameSize = framePixelSize else { return }
+        let sx = CGFloat(frameSize.width) / max(1, bounds.width)
+        let sy = CGFloat(frameSize.height) / max(1, bounds.height)
 
         switch active {
         case .pressingPin:
@@ -1422,7 +2751,7 @@ final class SelectionView: NSView {
         case .resizing(let h, let down, let anchor):
             let dxPx = Int(((end.x - down.x) * sx).rounded())
             let dyPx = Int((-(end.y - down.y) * sy).rounded())
-            selectedPixels = frozen.size.resizePixels(anchor, handle: h, dx: dxPx, dy: dyPx)
+            selectedPixels = frameSize.resizePixels(anchor, handle: h, dx: dxPx, dy: dyPx)
             manualToolbarOrigin = nil
             applyCursor(at: end)
             rebuildHUD()
@@ -1431,7 +2760,7 @@ final class SelectionView: NSView {
             let dyPx = Int((-(end.y - down.y) * sy).rounded())
             if moved || dxPx != 0 || dyPx != 0 {
                 interaction = .moving(down: down, anchor: anchor, moved: true)
-                selectedPixels = frozen.size.translatePixels(anchor, dx: dxPx, dy: dyPx)
+                selectedPixels = frameSize.translatePixels(anchor, dx: dxPx, dy: dyPx)
                 manualToolbarOrigin = nil
                 applyCursor(at: end)
                 rebuildHUD()
@@ -1440,11 +2769,13 @@ final class SelectionView: NSView {
             let raw = CGRect(x: startPt.x, y: startPt.y, width: end.x - startPt.x, height: end.y - startPt.y)
                 .standardized.intersection(bounds)
             if !raw.isNull && !raw.isEmpty {
-                selectedPixels = frozen.size.selection(raw, in: bounds.size)
+                selectedPixels = frameSize.selection(raw, in: bounds.size)
                 manualToolbarOrigin = nil
             }
             applyCursor(at: end)
             rebuildHUD()
+        case .drawing, .draggingObject:
+            break
         }
     }
 
@@ -1452,6 +2783,7 @@ final class SelectionView: NSView {
         guard !hasConfirmed, let active = interaction else { return }
         let end = convert(event.locationInWindow, from: nil)
         hoverPoint = end
+        let shift = event.modifierFlags.contains(.shift)
 
         switch active {
         case .pressingPin:
@@ -1475,11 +2807,11 @@ final class SelectionView: NSView {
             rebuildHUD()
             applyCursor(at: end)
         case .creating(let startPt, _):
-            if let frozen {
+            if let frameSize = framePixelSize {
                 let raw = CGRect(x: startPt.x, y: startPt.y, width: end.x - startPt.x, height: end.y - startPt.y)
                     .standardized.intersection(bounds)
                 if !raw.isNull && !raw.isEmpty {
-                    selectedPixels = frozen.size.selection(raw, in: bounds.size)
+                    selectedPixels = frameSize.selection(raw, in: bounds.size)
                     manualToolbarOrigin = nil
                 } else {
                     selectedPixels = nil
@@ -1502,17 +2834,49 @@ final class SelectionView: NSView {
             interaction = nil
             rebuildHUD()
             applyCursor(at: end)
+        case .drawing(let tool, let start, let current, let points, let opened):
+            if opened {
+                updateDrawingInteraction(tool: tool, start: start, current: current, points: points,
+                                         opened: true, endView: end, shift: shift)
+            }
+            interaction = nil
+            if opened {
+                commitDrawing(tool: tool)
+            } else {
+                liveDraft = nil
+                liveDraftReplacesIndex = nil
+                updateInlineVectorOverlay()
+            }
+            applyCursor(at: end)
+        case .draggingObject(let index, let mode, let original, let start, _):
+            updateDraggingObject(index: index, mode: mode, original: original, start: start,
+                                 endView: end, shift: shift)
+            interaction = nil
+            commitObjectDrag(index: index, original: original)
+            applyCursor(at: end)
         }
     }
 
     private func confirmOnce(_ rect: CGRect, _ destination: Destination) {
         guard !hasConfirmed else { return }
+        if inlineActive {
+            switch interaction {
+            case .drawing, .draggingObject: return
+            default: break
+            }
+            if !inlineReady || inlineOpening || inlineBusy || !inlinePendingOps.isEmpty {
+                deferredInlineOutput = destination
+                return
+            }
+            fireInlineOutput(destination)
+            return
+        }
         hasConfirmed = true
         confirm?(rect, destination)
     }
 
     @objc private func scrollSelection() {
-        guard !hasConfirmed, let px = selectedPixels else { return }
+        guard !hasConfirmed, !inlineActive, let px = selectedPixels else { return }
         guard px.width >= 64, px.height >= 64 else {
             showScrollNotice(L10n.scrollRejectMinSize)
             return
@@ -1525,12 +2889,12 @@ final class SelectionView: NSView {
     }
 
     @objc private func editSelection() { if let px = selectedPixels { confirmOnce(px, .edit) } }
-    @objc private func pinSelection() { if let px = selectedPixels { confirmOnce(px, .pin) } }
+    @objc private func pinSelection() { if let px = selectedPixels, !inlineActive { confirmOnce(px, .pin) } }
     @objc private func dismiss() { guard !hasConfirmed else { return }; cancel?() }
     @objc private func saveSelection() { if let px = selectedPixels { confirmOnce(px, .save) } }
     @objc private func copySelection() { if let px = selectedPixels { confirmOnce(px, .copy) } }
-    @objc private func copyHexColor() { if let samplePixelRect { confirmOnce(samplePixelRect, .copyHex) } }
-    @objc private func copyRgbColor() { if let samplePixelRect { confirmOnce(samplePixelRect, .copyRgb) } }
+    @objc private func copyHexColor() { if !inlineActive, let samplePixelRect { confirmOnce(samplePixelRect, .copyHex) } }
+    @objc private func copyRgbColor() { if !inlineActive, let samplePixelRect { confirmOnce(samplePixelRect, .copyRgb) } }
 
     override func keyDown(with event: NSEvent) {
         guard !hasConfirmed else { return }
@@ -1548,8 +2912,12 @@ final class SelectionView: NSView {
                     manualToolbarOrigin = prevManual
                 case .pressingPin:
                     break
+                case .drawing, .draggingObject:
+                    liveDraft = nil
+                    liveDraftReplacesIndex = nil
+                    updateInlineVectorOverlay()
                 }
-                hoveredHandle = hoverPoint.flatMap { handle(at: $0) }
+                hoveredHandle = inlineActive ? nil : hoverPoint.flatMap { handle(at: $0) }
                 rebuildHUD()
                 if let pt = hoverPoint { applyCursor(at: pt) }
                 return
@@ -1557,6 +2925,28 @@ final class SelectionView: NSView {
             if scrollNoticeText != nil {
                 scrollNoticeText = nil
                 rebuildHUD()
+                return
+            }
+            if inlineNoticeText != nil {
+                inlineNoticeText = nil
+                rebuildHUD()
+                return
+            }
+            if deferredInlineOutput != nil {
+                deferredInlineOutput = nil
+                return
+            }
+            if inlineActive, selectedAnnotationIndex != nil {
+                selectedAnnotationIndex = nil
+                rebuildHUD()
+                return
+            }
+            if activeTool != nil {
+                activeTool = nil
+                liveDraft = nil
+                liveDraftReplacesIndex = nil
+                rebuildHUD()
+                if let pt = hoverPoint { applyCursor(at: pt) }
                 return
             }
             dismiss()
@@ -1568,8 +2958,10 @@ final class SelectionView: NSView {
             } else {
                 window?.makeFirstResponder(controls[1])
             }
+        case 51, 117: // Delete selected inline object.
+            deleteSelectedInline()
         case 123, 124, 125, 126: // Arrow keys: 1 backing pixel (Shift = 10 backing pixels).
-            guard let frozen, let px = selectedPixels else { return }
+            guard !inlineActive, let frameSize = framePixelSize, let px = selectedPixels else { return }
             let step = flags.contains(.shift) ? 10 : 1
             let (dx, dy): (Int, Int)
             switch event.keyCode {
@@ -1578,31 +2970,52 @@ final class SelectionView: NSView {
             case 126: (dx, dy) = (0, -step) // Up (smaller top-left pixel Y)
             default: (dx, dy) = (0, step)   // Down (larger top-left pixel Y)
             }
-            selectedPixels = frozen.size.translatePixels(px, dx: dx, dy: dy)
+            selectedPixels = frameSize.translatePixels(px, dx: dx, dy: dy)
             manualToolbarOrigin = nil
             scrollNoticeText = nil
             rebuildHUD()
         case 15 where !flags.contains(.command): // R: restore last confirmed selection on matching display.
-            guard let frozen, let restore = restorablePixels,
-                  let clamped = frozen.size.clampPixels(restore) else { return }
+            guard !inlineActive, let frameSize = framePixelSize, let restore = restorablePixels,
+                  let clamped = frameSize.clampPixels(restore) else { return }
             interaction = nil
             selectedPixels = clamped
             manualToolbarOrigin = nil
             scrollNoticeText = nil
             rebuildHUD()
-        case 1 where !flags.contains(.command): scrollSelection()
+        case 18, 19, 20, 21: // 1-4 drawing tools.
+            guard flags.isEmpty else { return }
+            if let tool = InlineTool(rawValue: UInt32(event.keyCode - 17)) {
+                selectTool(tool, toggle: true)
+            }
+        case 1 where !flags.contains(.command): if !inlineActive { scrollSelection() }
         case 8 where !flags.contains(.command):
-            if flags.contains(.shift) { copyRgbColor() } else { copyHexColor() }
+            if !inlineActive {
+                if flags.contains(.shift) { copyRgbColor() } else { copyHexColor() }
+            }
         case 14 where !flags.contains(.command): editSelection()
-        case 35 where !flags.contains(.command): pinSelection()
+        case 35 where !flags.contains(.command): if !inlineActive { pinSelection() }
         case 36, 76: copySelection()
+        case 6: // Z key
+            if flags == .command { undoInline() }
+            else if flags == [.command, .shift] { redoInline() }
+            else { super.keyDown(with: event) }
         default: super.keyDown(with: event)
         }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "s" {
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if flags == .command, key == "s" {
             saveSelection()
+            return true
+        }
+        if flags == .command, key == "z" {
+            undoInline()
+            return true
+        }
+        if flags == [.command, .shift], key == "z" {
+            redoInline()
             return true
         }
         return super.performKeyEquivalent(with: event)

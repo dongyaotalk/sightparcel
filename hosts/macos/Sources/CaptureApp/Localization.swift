@@ -144,7 +144,34 @@ enum L10n {
     static var actionDragToolbar: String { pick("拖动移开工具栏", "Drag toolbar to reposition") }
 
     static var reasonNoInlineUndo: String {
-        pick("尚无标注可撤销，按 E 进入标注", "Nothing to undo yet — press E to annotate")
+        pick("尚无可撤销的标注", "Nothing to undo yet")
+    }
+    static var reasonNoInlineRedo: String {
+        pick("尚无可重做的标注", "Nothing to redo yet")
+    }
+    static var reasonNoSelectedObject: String {
+        pick("请先选择画布中的标注对象", "Select an annotation object first")
+    }
+    static var actionDeleteAnnotation: String {
+        pick("删除对象", "Delete Object")
+    }
+    static func inlineEditFailed(_ detail: String) -> String {
+        language == .zhHans ? "标注失败：\(detail)" : "Annotation failed: \(detail)"
+    }
+    static func inlineCopyFailed(_ detail: String) -> String {
+        if language == .zhHans {
+            return "复制失败：\(detail) 对象已保留，按 Return 重试。"
+        }
+        return "Copy failed: \(detail) Objects kept — press Return to retry."
+    }
+    static func inlineSaveFailed(_ detail: String) -> String {
+        if language == .zhHans {
+            return "保存失败：\(detail) 对象已保留，可再次保存或重试。"
+        }
+        return "Save failed: \(detail) Objects kept — try saving again."
+    }
+    static var inlineCanvasAccessibility: String {
+        pick("原位标注画布", "Inline Annotation Canvas")
     }
     static var reasonNoUndoHistory: String {
         pick("当前没有可撤销的操作", "Nothing to undo")

@@ -107,6 +107,7 @@ final class ToolbarActionButton: NSButton {
     private(set) var disabledReason: String?
     private var iconKind: ActionIcon?
     private var showsTitleText: Bool
+    private let iconWidth: CGFloat
     private var hovered = false
     private var tracking: NSTrackingArea?
 
@@ -120,6 +121,7 @@ final class ToolbarActionButton: NSButton {
         showTitle: Bool = false,
         shortcut: String? = nil,
         role: ToolbarButtonRole = .standard,
+        iconWidth: CGFloat = 30,
         target: AnyObject?,
         action: Selector?
     ) {
@@ -127,6 +129,7 @@ final class ToolbarActionButton: NSButton {
         self.iconKind = icon
         self.baseLabel = title
         self.showsTitleText = showTitle
+        self.iconWidth = iconWidth
         self.shortcutHint = shortcut
         self.buttonRole = role
         super.init(frame: .zero)
@@ -184,7 +187,7 @@ final class ToolbarActionButton: NSButton {
             let minimumWidth: CGFloat = buttonRole == .primaryCopy ? 116 : 54
             return NSSize(width: max(minimumWidth, textW + iconW + 18), height: 28)
         }
-        return NSSize(width: 30, height: 28)
+        return NSSize(width: iconWidth, height: 28)
     }
 
     override func updateTrackingAreas() {

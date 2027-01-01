@@ -47,6 +47,32 @@ pub struct CaptureEditorInfo {
     pub layers: u32,
     pub assumed_srgb: u32,
 }
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CaptureGeometryInfo {
+    pub version: u64,
+    pub items: u64,
+    pub points: u64,
+    pub width: u32,
+    pub height: u32,
+    pub assumed_srgb: u32,
+    pub reserved: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CaptureAnnotation {
+    pub kind: u32,
+    pub stroke_width16: u32,
+    pub rgba: u32,
+    pub index: u32,
+    pub reserved: u32,
+    pub x0_16: i64,
+    pub y0_16: i64,
+    pub x1_16: i64,
+    pub y1_16: i64,
+    pub point_offset: u64,
+    pub point_count: u64,
+}
 
 const RECT: u32 = 1;
 const LINE: u32 = 2;
@@ -101,6 +127,15 @@ fn kind(a: &Annotation) -> u32 {
         Shape::Pen(_) => PEN,
         _ => 0,
     }
+}
+
+fn geometry_point_count(a: &Annotation) -> usize {
+    if kind(a) == PEN {
+        if let Shape::Pen(p) = &a.geometry {
+            return p.len();
+        }
+    }
+    0
 }
 
 // Bound temporary clones of layer data independently of the pixel buffers.
@@ -385,7 +420,7 @@ pub unsafe extern "C" fn capture_editor_apply(
         // SAFETY: caller guarantees aligned, complete inputs.
         let (s, t, d) = unsafe { (input(s)?, input(t)?, input(desc)?) };
         if d.abi_major != 1
-            || !(1..=4).contains(&d.abi_minor)
+            || !(1..=5).contains(&d.abi_minor)
             || d.struct_size as usize != size_of::<CaptureEdit>()
         {
             return Err(VERSION);
@@ -490,6 +525,182 @@ pub unsafe extern "C" fn capture_editor_layers(
             }
             // SAFETY: caller supplies independent output storage.
             unsafe { output::copy(&kinds, dst, capacity, out) }
+        })
+    })
+}
+
+/// # Safety
+/// Supply live handles and one exclusive output slot of info_size bytes.
+#[no_mangle]
+pub unsafe extern "C" fn capture_editor_geometry_info(
+    s: *mut CaptureSession,
+    t: *const CaptureToken,
+    generation: u64,
+    info_size: u32,
+    out: *mut CaptureGeometryInfo,
+) -> FfiStatus {
+    guard(|| {
+        if info_size as usize != size_of::<CaptureGeometryInfo>() {
+            return Err(VERSION);
+        }
+        // SAFETY: full independent output slot and live handles.
+        let (out, s, t) = unsafe { (initialize(out)?, input(s)?, input(t)?) };
+        s.editing(t, generation, |a, doc| {
+            let doc = doc.as_ref().ok_or(STALE)?;
+            if a.preview != Some(doc.editor.version()) {
+                return Err(STALE);
+            }
+            let items = doc.editor.annotations();
+            let points = items.iter().try_fold(0u64, |sum, a| {
+                sum.checked_add(geometry_point_count(a) as u64).ok_or(LIMIT)
+            })?;
+            *out = CaptureGeometryInfo {
+                version: doc.editor.version(),
+                items: items.len() as u64,
+                points,
+                width: doc.crop.width(),
+                height: doc.crop.height(),
+                assumed_srgb: u32::from(doc.confidence == ConversionConfidence::AssumedSrgb),
+                reserved: 0,
+            };
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// Provide live handles, distinct writable length slots and exclusive storage
+/// for the capacities reported by geometry_info.
+#[no_mangle]
+pub unsafe extern "C" fn capture_editor_geometry_copy(
+    s: *mut CaptureSession,
+    t: *const CaptureToken,
+    generation: u64,
+    items: *mut CaptureAnnotation,
+    item_capacity: u64,
+    points: *mut CapturePoint,
+    point_capacity: u64,
+    out_items: *mut u64,
+    out_points: *mut u64,
+) -> FfiStatus {
+    guard(|| {
+        // SAFETY: caller provides independent writable length slots and handles.
+        let (out_items, out_points, s, t) = unsafe {
+            (
+                initialize(out_items)?,
+                initialize(out_points)?,
+                input(s)?,
+                input(t)?,
+            )
+        };
+        s.editing(t, generation, |a, doc| {
+            let doc = doc.as_ref().ok_or(STALE)?;
+            if a.preview != Some(doc.editor.version()) {
+                return Err(STALE);
+            }
+            let list = doc.editor.annotations();
+            let count = list.len();
+            let total = list.iter().try_fold(0u64, |sum, a| {
+                sum.checked_add(geometry_point_count(a) as u64).ok_or(LIMIT)
+            })?;
+            *out_items = count as u64;
+            *out_points = total;
+            let item_cap = length(item_capacity)?;
+            let point_cap = length(point_capacity)?;
+            if item_cap < count || point_cap < total as usize {
+                return Err(CAPACITY);
+            }
+            let item_bytes = count
+                .checked_mul(size_of::<CaptureAnnotation>())
+                .ok_or(LIMIT)?;
+            let point_bytes = (total as usize)
+                .checked_mul(size_of::<CapturePoint>())
+                .ok_or(LIMIT)?;
+            if item_bytes > 0 {
+                if items.is_null() || !items.is_aligned() {
+                    return Err(INVALID);
+                }
+                // SAFETY: linear ownership is checked before any output write.
+                output::disjoint(items.cast::<u8>(), item_bytes, out_items)?;
+                output::disjoint(items.cast::<u8>(), item_bytes, out_points)?;
+            }
+            if point_bytes > 0 {
+                if points.is_null() || !points.is_aligned() {
+                    return Err(INVALID);
+                }
+                output::disjoint(points.cast::<u8>(), point_bytes, out_items)?;
+                output::disjoint(points.cast::<u8>(), point_bytes, out_points)?;
+            }
+            if item_bytes > 0 && point_bytes > 0 {
+                output::disjoint(points.cast::<u8>(), point_bytes, items)?;
+            }
+            let ox = i128::from(doc.crop.x()) * 16;
+            let oy = i128::from(doc.crop.y()) * 16;
+            let local = |v: i64, origin: i128| -> Call<i64> {
+                i64::try_from(i128::from(v) - origin).map_err(|_| LIMIT)
+            };
+            let mut written = 0usize;
+            if count > 0 {
+                // SAFETY: caller supplies capacity for `count` items and disjoint storage.
+                let dst = unsafe { std::slice::from_raw_parts_mut(items, count) };
+                for (index, a) in list.iter().enumerate() {
+                    let k = kind(a);
+                    let mut item = CaptureAnnotation {
+                        kind: k,
+                        stroke_width16: a.stroke_width_16,
+                        rgba: u32::from_be_bytes(a.color),
+                        index: index as u32,
+                        ..CaptureAnnotation::default()
+                    };
+                    if k != 0 {
+                        match &a.geometry {
+                            Shape::Rect(r) if k == RECT => {
+                                let x0 = local(r.x_16, ox)?;
+                                let y0 = local(r.y_16, oy)?;
+                                item.x0_16 = x0;
+                                item.y0_16 = y0;
+                                item.x1_16 = x0.checked_add(i64::from(r.width_16)).ok_or(LIMIT)?;
+                                item.y1_16 = y0.checked_add(i64::from(r.height_16)).ok_or(LIMIT)?;
+                            }
+                            Shape::Line { start, end } | Shape::Arrow { start, end }
+                                if k == LINE || k == ARROW =>
+                            {
+                                item.x0_16 = local(start.x_16, ox)?;
+                                item.y0_16 = local(start.y_16, oy)?;
+                                item.x1_16 = local(end.x_16, ox)?;
+                                item.y1_16 = local(end.y_16, oy)?;
+                            }
+                            Shape::Pen(p) if k == PEN => {
+                                if written + p.len() > point_cap {
+                                    return Err(CAPACITY);
+                                }
+                                item.point_offset = written as u64;
+                                item.point_count = p.len() as u64;
+                                if let (Some(first), Some(last)) = (p.first(), p.last()) {
+                                    item.x0_16 = local(first.x_16, ox)?;
+                                    item.y0_16 = local(first.y_16, oy)?;
+                                    item.x1_16 = local(last.x_16, ox)?;
+                                    item.y1_16 = local(last.y_16, oy)?;
+                                }
+                                // SAFETY: capacity checked above and storage is aligned, disjoint and writable.
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(points.add(written), p.len())
+                                };
+                                for (slot, point) in dst.iter_mut().zip(p) {
+                                    *slot = CapturePoint {
+                                        x16: local(point.x_16, ox)?,
+                                        y16: local(point.y_16, oy)?,
+                                    };
+                                }
+                                written += p.len();
+                            }
+                            _ => {}
+                        }
+                    }
+                    dst[index] = item;
+                }
+            }
+            Ok(())
         })
     })
 }

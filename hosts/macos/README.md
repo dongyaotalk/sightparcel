@@ -26,6 +26,10 @@ If the overlay says **Assuming sRGB, exact HEX/RGB unavailable**, macOS returned
 
 The OS and pasteboard owner determine the lifetime of copied data after transfer. A permission denial, stale capture or display change requires a fresh attempt.
 
+## Inline annotation
+
+With a selection active, choose **Rectangle**, **Line**, **Arrow** or **Pen** from the toolbar (or press **1–4**). The toolbar changes to inline annotation controls: six color swatches and four stroke-width samples are available before the first stroke while the selection can still be resized or moved. Dragging begins the first stroke; the selected pixels enter the shared Rust document, the full-screen frozen image is released, and the crop locks with the selection position and toolbar unchanged. Drag on blank canvas with a tool active to add an object, or click an existing object to select it (handles appear at line/arrow endpoints and rectangle corners). Drag the body to move, drag a handle to adjust endpoints/size, hold **Shift** for 45° lines/arrows, square rectangles or one-axis moves, press **Delete** to remove the selected object, and use **⌘Z** / **⇧⌘Z** or the toolbar buttons for shared Rust undo/redo. Narrow layouts move colors, widths, Delete and editor entry into the **More** menu. **Return** or **Copy** renders the annotated crop; on failure the objects stay for retry. **Edit** transfers the document to the full editor with its layers and unsaved-change protection. Copying or saving closes the inline document, so the next capture starts clean. See [Decision 0015](../../docs/decisions/0015-macos-inline-annotation.md).
+
 ## Annotate
 
 After dragging a selection, click **Edit** or press **E**. Only the selected pixels enter the editor. To work from a file, use **Open Editable Copy…** in the status menu and select an editable `.capart` folder. Opening a file needs no screen access. Only one document can be open.
@@ -107,3 +111,7 @@ With the same opt-in `SIGHTPARCEL_DEVICE_TESTS=1` build, pass `--device-test ux0
 ### UX02 verification mode
 
 With the same opt-in test build, pass `--device-test ux02-fixture <folder>` to exercise the native status menu and adaptive selection toolbar using a synthetic `2560 × 1440` sRGB frame. The fixture checks Simplified Chinese and English menu state, light and dark toolbar surfaces, disabled Undo, Cancel and Copy roles, PNG save and private-pasteboard parity. It needs no Screen Recording permission and returns the Rust buffer ledger to zero. See [acceptance](../../docs/development/acceptance.md#ux02-macos-status-menu-adaptive-toolbar-localization-and-accessibility).
+
+### UX03 verification mode
+
+With the same opt-in `SIGHTPARCEL_DEVICE_TESTS=1` test build, pass `--device-test ux03-fixture <folder>` to exercise the real `Overlay`, `SelectionView`, `CaptureWorker` and Rust ABI 1.5 inline document on a synthetic `2560 × 1440` `2×` sRGB frame (zero Screen Recording permission, private pasteboard only). It restores a `434 × 296` selection, draws an arrow as the first stroke and checks crop-local 1/16 px geometry without movement, verifies the frozen full-frame reference is released and the ledger drops from `14,745,600` bytes, drags the endpoint, verifies Undo/Redo, simulates a failed copy and retries with **Return** to verify the `434 × 296` PNG (visible red arrow) matches the private pasteboard, closes the document back to `budget 0`, and immediately performs a second capture with a pen so stale objects cannot leak. It prints `ux03_fixture_ok`, `ux03_fixture true` and `drained true` on success. See [acceptance](../../docs/development/acceptance.md#ux03-macos-inline-annotation-and-continuous-capture).
