@@ -1,7 +1,13 @@
-name: Daily macOS verification
+name: macOS verification
 on:
   schedule:
     - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full commit SHA for main at dispatch
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +30,16 @@ jobs:
       mac_ocr: ${{ steps.select.outputs.mac_ocr }}
       mac_recording: ${{ steps.select.outputs.mac_recording }}
     steps:
+      - name: Require main and exact manual candidate
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$CANDIDATE_SHA" == "$GITHUB_SHA" ]]
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}

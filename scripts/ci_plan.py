@@ -14,6 +14,7 @@ from check_scope import changes, git, literal, paths, require, revision
 REPO = "dongyaotalk/sightparcel"
 MAC_WORKFLOW = ".github/workflows/macos-compat.yml"
 MAC_STEP = "Native file tests or host build"
+MAC_EVENTS = ("schedule", "workflow_dispatch")
 PLATFORMS = ("fs_windows", "fs_macos", "win", "mac_x64", "mac_arm64", "linux")
 MAC_RUNNERS = {
     "fs_macos": "macos-15",
@@ -200,9 +201,10 @@ def api_items(endpoint, key):
     return items
 
 
-def real_mac_job(job, target, sha):
+def real_mac_job(job, target, sha, run_id):
     steps = job.get("steps")
     return (job.get("name") == f"{target} / verify"
+            and job.get("run_id") == run_id
             and job.get("head_sha") == sha
             and job.get("status") == "completed"
             and job.get("conclusion") == "success"
@@ -218,11 +220,11 @@ def real_mac_job(job, target, sha):
                     for step in steps))
 
 
-def scheduled_mac_jobs(sha):
+def mac_job_evidence(sha):
     require(bool(re.fullmatch("[0-9a-f]{40}", sha)), "invalid commit SHA")
     current_run = os.getenv("GITHUB_RUN_ID", "")
     runs = api_items(
-        f"actions/runs?branch=main&event=schedule&head_sha={sha}&per_page=100",
+        f"actions/runs?branch=main&head_sha={sha}&per_page=100",
         "workflow_runs",
     )
     eligible = []
@@ -231,26 +233,25 @@ def scheduled_mac_jobs(sha):
         if not (type(run_id) is int and run_id > 0) or str(run_id) == current_run:
             continue
         if (run.get("path") != MAC_WORKFLOW
-                or run.get("event") != "schedule"
+                or run.get("event") not in MAC_EVENTS
                 or run.get("head_branch") != "main"
                 or run.get("head_sha") != sha
                 or run.get("status") != "completed"):
             continue
-        if "head_repository" in run and not (
-                isinstance(run["head_repository"], dict)
+        if not (isinstance(run.get("head_repository"), dict)
                 and run["head_repository"].get("full_name") == REPO):
             continue
-        if "repository" in run and not (
-                isinstance(run["repository"], dict)
+        if not (isinstance(run.get("repository"), dict)
                 and run["repository"].get("full_name") == REPO):
             continue
         eligible.append(run)
     eligible.sort(key=lambda r: (str(r.get("created_at", "")), r["id"]))
-    passed = set()
+    passed = {}
     for run in eligible:
         jobs = api_items(f"actions/runs/{run['id']}/jobs?per_page=100", "jobs")
         plans = [j for j in jobs if j.get("name") == "plan"]
         if (len(plans) != 1
+                or plans[0].get("run_id") != run["id"]
                 or plans[0].get("head_sha") != sha
                 or plans[0].get("status") != "completed"
                 or plans[0].get("conclusion") != "success"):
@@ -261,33 +262,42 @@ def scheduled_mac_jobs(sha):
                 continue
             if (len(matching) == 1
                     and matching[0].get("name") == target
+                    and matching[0].get("run_id") == run["id"]
+                    and matching[0].get("head_sha") == sha
                     and matching[0].get("status") == "completed"
                     and matching[0].get("conclusion") == "skipped"):
                 continue
-            if len(matching) == 1 and real_mac_job(matching[0], target, sha):
-                passed.add(target)
+            if len(matching) == 1 and real_mac_job(matching[0], target, sha, run["id"]):
+                passed[target] = (run["id"], run["event"])
             else:
-                passed.discard(target)
+                passed.pop(target, None)
     return passed
 
 
 def macos_plan():
     require(os.environ.get("GITHUB_REPOSITORY") == REPO, "unexpected repository")
-    require(os.environ.get("GITHUB_EVENT_NAME") == "schedule"
-            and os.environ.get("GITHUB_REF") == "refs/heads/main",
-            "scheduled main run required")
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    require(event in MAC_EVENTS and os.environ.get("GITHUB_REF") == "refs/heads/main",
+            "scheduled or manual main run required")
     sha = revision("HEAD")
     require(bool(re.fullmatch("[0-9a-f]{40}", sha)) and sha == os.environ.get("GITHUB_SHA"),
             "incorrect checkout")
+    if event == "workflow_dispatch":
+        require(bool(os.environ.get("GITHUB_EVENT_PATH")), "missing dispatch payload")
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+            payload = json.load(stream)
+        inputs = payload.get("inputs") if isinstance(payload, dict) else None
+        require(isinstance(inputs, dict) and inputs.get("candidate") == sha,
+                "manual candidate must be the full checkout SHA")
     files = git_files()
     scope = mac_scope(files, tree_features(files))
-    passed = scheduled_mac_jobs(sha) if any(scope[job] for job in MAC_PLATFORMS) else set()
+    passed = mac_job_evidence(sha) if any(scope[job] for job in MAC_PLATFORMS) else {}
     result = {
         **{job: scope[job] and job not in passed for job in MAC_PLATFORMS},
         "mac_ocr": scope["mac_ocr"],
         "mac_recording": scope["mac_recording"],
     }
-    print(f"event=schedule ref=refs/heads/main tested={sha} reused={sorted(passed)}")
+    print(f"event={event} ref=refs/heads/main tested={sha} reused={passed}")
     write_outputs(result)
 
 
@@ -304,10 +314,11 @@ def mac_evidence():
     files = git_files(root)
     scope = mac_scope(files, tree_features(files, root))
     required = {job for job in MAC_PLATFORMS if scope[job]}
-    passed = scheduled_mac_jobs(sha) if required else set()
-    missing = sorted(required - passed)
-    require(not missing, "missing scheduled Mac evidence: " + ", ".join(missing))
-    print(f"Scheduled Mac evidence verified at {sha}: {sorted(required)}")
+    passed = mac_job_evidence(sha) if required else {}
+    missing = sorted(required - set(passed))
+    require(not missing, "missing Mac evidence: " + ", ".join(missing))
+    print(f"Mac evidence verified at {sha}: "
+          + ", ".join(f"{job}={passed[job][1]} run {passed[job][0]}" for job in sorted(required)))
 
 
 def run(*args):
