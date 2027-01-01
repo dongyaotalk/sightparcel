@@ -45,9 +45,15 @@ Press **P** or click **Pin** after dragging a selection, press **⌘P** in the e
 - **Status menu**: View open/hidden pin counts, run **Show Hidden Pins**, **Hide All Pins**, **Close All Pins**, or choose **Double-Click Pin** (**Close Pin** default, **Re-edit…**, or **Reset 1:1**). Quitting SightParcel disposes of all pins with no background recall history.
 - **Spaces & full-screen limits**: Pins use `NSPanel` at `NSFloatingWindowLevel` with `.canJoinAllSpaces` and `.fullScreenAuxiliary` so they float above normal apps without blocking capture overlays or system security dialogs. macOS WindowServer still governs exclusive non-auxiliary full-screen spaces, Mission Control and OS modal sheets.
 
+## Bounded downward capture
+
+Choose **Scroll** or press **S** on a selection of at least 64 × 64 backing pixels after inward alignment to whole display points. Leave a free strip for the control bar. Keep the document stationary until the preview appears, then scroll down slowly. Content beneath the border receives clicks and wheel events. Progress and preview appear outside the selected area. No global input access is required.
+
+After a verified movement, choose **Copy**, **Save PNG…**, **Save .capart…**, **Edit** or **Pin**. **Stop** cancels. For multiple parts the two save actions write new numbered destinations. Adjacent parts can overlap. [Limits and refusal behavior](../../docs/decisions/0012-bounded-stitch.md) apply.
+
 ## Device verification
 
-For an explicitly authorized local run only, prefix a native build with `SIGHTPARCEL_DEVICE_TESTS=1`. This additionally produces `Device/SightParcel.app` with the test driver linked. Keep the adjacent `BridgeHarness` available in the target directory. The ordinary application contains no trial entry point. Use only the [synthetic inputs and test protocol](../../docs/development/macos-first-capture.md). These opt-in runs take over the screen and replace the general pasteboard. Never run them on personal content or a shared session.
+For an explicitly authorized local run only, prefix a native build with `SIGHTPARCEL_DEVICE_TESTS=1`. This additionally produces `Device/SightParcel-DeviceTest.app` with the test driver linked. Keep the adjacent `BridgeHarness` available in the target directory. The ordinary application contains no trial entry point. Use only the [synthetic inputs and test protocol](../../docs/development/macos-first-capture.md). These opt-in runs take over the screen and replace the general pasteboard. Never run them on personal content or a shared session.
 
 ### T06 verification modes
 
@@ -85,3 +91,11 @@ The opt-in Device build also accepts `--device-test paired <folder>` with both T
 The previous Core Graphics draw is A. The production path is B. Pair 0 warms both paths on static and changing content. Pairs 1–30 alternate BA and AB for each condition. Verify all 124 handoffs and keep the four warm-up trials separate. Look for `drawn` or `attached` on each trial. On a profile or scale requiring conversion both arms can draw, so verify the events before reporting a direct-image comparison. Keep the 100-operation `retention` mode and `faults` checks separate.
 
 Use the [measurement protocol](../../docs/development/benchmark.md#macos-selection-preview). The first simulated mouse-down completes after the responder check. These measurements use menu actions and injected input. Keep physical hotkey and hardware display timing claims separate.
+
+### T10 verification modes
+
+The test-only executable is `Device/SightParcel-DeviceTest.app/Contents/MacOS/SightParcel-DeviceTest` under the native build directory. Pass `--device-test MODE FOLDER` with a fresh private folder for each run. The test bundle uses a separate identifier. Use `preflight` to check its own permission.
+
+- `scroll-fixture` exercises AppKit panels, stitching, editable save, reopening and PNG export without screen access.
+- `scroll` includes only the test application's synthetic page, scrolls that view locally in five steps, saves and reopens a stitched document, copies one synthetic PNG to the system clipboard and verifies external paste. It checks cancellation, repeated stripes and post-stop inactivity.
+- `scroll-manual` displays the same private page. Click once inside the colored document, scroll slowly downward and use **Stop** after the success prompt. Only events received by the test document are counted. No clipboard write is expected.

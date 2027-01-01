@@ -19,7 +19,7 @@ The formal Draft-07 schema is [capture-artifact-0.1.json](schema/capture-artifac
 - `format`: `"capture-artifact"`, `format_version`: `"0.1"`.
 - `artifact_id` and `revision_id`: distinct lowercase canonical UUIDv4 strings; `revision`: integer `>= 1`.
 - `kind`: `"editable"` or `"flattened_share"`.
-- `required_features`: unique lowercase feature slugs (`<= 32`). Use `annotations-1` exactly when the annotation array is nonempty. Use `composite-1` exactly when `source.composite` exists. The two features are independent. Unknown required features return `UnsupportedFeature` **only after** all structural, cryptographic, PNG, derivation and geometry checks succeed.
+- `required_features`: unique lowercase feature slugs (`<= 32`). Use `annotations-1` exactly when the annotation array is nonempty. Use `composite-1` exactly when `source.composite` exists. Use `scroll-1` exactly when `source.scroll` exists (`source.composite` and `source.scroll` are mutually exclusive). Unknown required features return `UnsupportedFeature` **only after** all structural, cryptographic, PNG, derivation and geometry checks succeed.
 - `source`: required object in `editable` mode (`resource_id`, `bounds`, `color_space: "srgb_straight_rgba8"`, `conversion_confidence: "verified" | "assumed_srgb" | "converted"`); MUST be `null` in `flattened_share` mode.
 - `crop`: pixel rectangle (`x`, `y`, `width`, `height`) contained in `source.bounds` for `editable`, or `(0, 0, width, height)` matching the sole rendered resource for `flattened_share`.
 - `annotations`: ordered array (`order == 0..N-1`) with unique IDs, visibility flag, straight RGBA8 `color` (RGB cleared at zero alpha), `stroke_width_p16` and 1/16-pixel geometry inside `source.bounds`. A flattened share has an empty list.
@@ -35,6 +35,17 @@ An editable source spanning 2–32 displays adds a closed `composite` object. Si
 - `mapping` is `same_density_composite` when all segments have canvas density. It is `resampled_composite` when any segment has lower density. Canvas-density segments require `none` and equal oriented dimensions. Lower densities require `nearest`. See the [rounding and pixel-center rules](../decisions/0010-mixed-display-contract.md#geometry).
 - The rectangles use half-open, nonnegative pixel coordinates. Native rectangles must fit within image limits even when measured from the native origin. Destination rectangles must fit the source canvas and never overlap. For each upright axis there must be a common positive integral logical length within the rounding bounds of both extents. For pixel length P and scale N/D, the allowed product of logical length and N lies between `P*D - 2*(D-1)` and `P*D` inclusive. The destination upper bound also allows `D-1` for rounding shared edges.
 - The directory reader checks every uncovered source pixel for transparent black while verifying PNG rows. The manifest checker alone cannot inspect pixel coverage. The weakest conversion confidence applies to the whole source. Any `assumed_srgb` input excludes exact sampling.
+
+## Bounded scroll sources (`scroll-1`)
+
+An editable source produced by bounded unidirectional downward vertical scrolling adds a closed `scroll` object under `source` and declares `"scroll-1"` in `required_features`. Only the single stitched canonical RGBA8 sRGB PNG is stored as the `source` resource; intermediate input frames, window titles, desktop coordinates and timestamps are never stored.
+
+- `method` is `"scroll"`, `mapping` is `"stitched"`, and `direction` is `"down"`.
+- `source.bounds` uses local origin `(0, 0)` with `viewport_width == source.bounds.width()` (`32..=32,768`) and `32 <= viewport_height <= source.bounds.height()` (`<= 32,768`, total pixels `<= 32 MiPixels`).
+- `frames_merged` (`1..=4,096`) equals `1` only when `source.bounds.height() == viewport_height`, and `>= 2` only when `source.bounds.height() > viewport_height`. Each shift adds at least one row and leaves at least eight rows of overlap.
+- `segment_index` (`0..=4,095`) identifies the segment order when a long scroll splits at the bounded canvas limit. Each new segment starts with a complete viewport and can overlap the previous segment.
+- `sticky_top_px` and `sticky_bottom_px` are each `<= viewport_height / 3` with `sticky_top_px + sticky_bottom_px < viewport_height`; `min_confidence_bp` (`1..=10,000`) records the minimum verified overlap confidence across merged frames.
+- Revisions and branches preserve `source.scroll` and `"scroll-1"`. A `flattened_share` strips `source` (including `source.scroll`) and removes `"scroll-1"`.
 
 ## Editable layers
 

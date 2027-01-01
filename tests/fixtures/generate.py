@@ -48,6 +48,23 @@ def rows(pattern, config):
             # Exact repeats with unique breaks to expose ambiguous overlaps.
             key = y if y % 509 == 0 else y % period
             yield bytes((key >> 8, key % 256, seed % 256, 255)) * width
+    elif kind == "document":
+        band_h = pattern["band_height"]
+        for y in range(height):
+            band = y // band_h
+            local = y % band_h
+            if local == 0:
+                yield WHITE * width
+            else:
+                yield b"".join(
+                    WHITE if x % 32 == 0 else bytes((
+                        (y * 13 + x * 3 + seed) % 256,
+                        ((band * 41) ^ (local * 7) ^ (x * 5)) % 256,
+                        (band * 29 + local * 5 + (x // 16) * 11) % 256,
+                        255,
+                    ))
+                    for x in range(width)
+                )
     else:
         raise ValueError("unknown pattern")
 

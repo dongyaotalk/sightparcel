@@ -735,3 +735,122 @@ fn composite_rejects_bad_declarations_and_pixels_in_claimed_gap() {
     ));
     assert_eq!(b.used(), 0);
 }
+
+#[test]
+fn scroll_directory_roundtrip_revision_and_validation_rejections() {
+    use sightparcel_artifact::{prepare_revision, Revision, ScrollMetadata};
+    use sightparcel_core::{StitchConfig, Stitcher};
+
+    let root = TempRoot::new("scroll");
+    let b = Budget::default();
+    let cancel = Cancellation::default();
+    let (w, view_h, doc_h) = (96usize, 80usize, 180usize);
+    let mut doc = vec![0u8; w * doc_h * 4];
+    for y in 0..doc_h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            doc[i..i + 4].copy_from_slice(&[
+                ((y * 13 + x) & 0xFF) as u8,
+                ((y * 7) ^ (x * 5)) as u8,
+                ((y / 16) * 29) as u8,
+                255,
+            ]);
+        }
+    }
+    let cfg = StitchConfig::for_viewport(w as u32, view_h as u32).unwrap();
+    let mut st = Stitcher::new(b.clone(), w as u32, view_h as u32, cfg).unwrap();
+    for &off in &[0usize, 40, 80, 100] {
+        let slice = &doc[off * w * 4..(off + view_h) * w * 4];
+        st.feed_rgba(w * 4, slice, &cancel).unwrap();
+    }
+    let segs = st.finish(&cancel).unwrap();
+    assert_eq!(segs.len(), 1);
+    let seg = &segs[0];
+
+    let mut session = Session::default();
+    let cap = session.acquire().unwrap();
+    session.acquired(&cap).unwrap();
+    let op = session.prepare(&cap).unwrap();
+    let scroll_meta = ScrollMetadata::from_segment(seg);
+    let dir = root.path().join("stitched.capart");
+    let prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::Scroll {
+            artifact_id: UuidV4::from_random_bytes([0x61; 16]),
+            revision_id: UuidV4::from_random_bytes([0x62; 16]),
+            source_pixels: &seg.pixels,
+            conversion_confidence: ConversionConfidence::Verified,
+            scroll: scroll_meta,
+            crop: seg.pixels.bounds(),
+            annotations: vec![],
+        },
+    )
+    .unwrap();
+    commit_directory(&mut session, &prepared, &dir).unwrap();
+    assert!(dir.join("COMMITTED").is_file());
+
+    let (manifest, decoded) = read_resource_pixels(&dir, "source", &b, &cancel).unwrap();
+    assert_eq!(manifest.required_features, vec!["scroll-1"]);
+    assert_eq!(manifest.resources.len(), 1);
+    assert_eq!(manifest.source.as_ref().unwrap().scroll, Some(scroll_meta));
+    assert_eq!(decoded.bytes(), doc.as_slice());
+
+    // Revision preserves scroll-1 metadata and exact source resource digest.
+    let mut rev_session = Session::default();
+    let rev_cap = rev_session.acquire().unwrap();
+    rev_session.acquired(&rev_cap).unwrap();
+    let rev_op = rev_session.prepare(&rev_cap).unwrap();
+    let rev_prepared = prepare_revision(
+        &mut rev_session,
+        &rev_op,
+        &dir,
+        &manifest,
+        Revision {
+            id: UuidV4::from_random_bytes([0x63; 16]),
+            branch: None,
+            crop: Rect::new(0, 10, 96, 120).unwrap(),
+            annotations: vec![],
+        },
+        &b,
+    )
+    .unwrap();
+    let rev_dir = root.path().join("stitched-rev2.capart");
+    commit_directory(&mut rev_session, &rev_prepared, &rev_dir).unwrap();
+    let rev_manifest = validate_directory(&rev_dir, &b, &cancel).unwrap();
+    assert_eq!(rev_manifest.required_features, vec!["scroll-1"]);
+    assert_eq!(rev_manifest.source, manifest.source);
+    assert_eq!(
+        rev_manifest.resources[0].sha256,
+        manifest.resources[0].sha256
+    );
+
+    // Invalid scroll declarations must fail InvalidManifest before UnsupportedFeature.
+    let json = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    for (before, after) in [
+        ("\"scroll-1\"", ""),
+        ("\"method\":\"scroll\"", "\"method\":\"region\""),
+        ("\"mapping\":\"stitched\"", "\"mapping\":\"native_single\""),
+        ("\"direction\":\"down\"", "\"direction\":\"up\""),
+        ("\"viewport_width\":96", "\"viewport_width\":64"),
+        ("\"frames_merged\":4", "\"frames_merged\":1"),
+        ("\"sticky_top_px\":0", "\"sticky_top_px\":30"),
+        ("\"min_confidence_bp\":10000", "\"min_confidence_bp\":0"),
+    ] {
+        let bad = json.replacen(before, after, 1);
+        assert_ne!(bad, json);
+        assert!(
+            matches!(
+                Manifest::parse_and_validate(bad.as_bytes(), &b),
+                Err(Error::InvalidManifest(_))
+            ),
+            "{before} -> {after}"
+        );
+    }
+
+    drop(decoded);
+    drop(prepared);
+    drop(rev_prepared);
+    drop(segs);
+    assert_eq!(b.used(), 0);
+}

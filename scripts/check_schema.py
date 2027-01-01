@@ -19,7 +19,7 @@ MAX_RESOURCES = 128
 MAX_RESOURCE_BYTES = 160 * 1024 * 1024
 MAX_TOTAL_RESOURCE_BYTES = 512 * 1024 * 1024
 SUBPIXEL_SCALE = 16
-SUPPORTED_FEATURES = frozenset({"annotations-1", "composite-1"})
+SUPPORTED_FEATURES = frozenset({"annotations-1", "composite-1", "scroll-1"})
 
 
 class InvalidManifestError(ValueError):
@@ -183,6 +183,21 @@ def _check_composite(canvas, mapping):
             raise InvalidManifestError("mixed density requires explicit resampling")
 
 
+def _check_scroll(canvas, scroll):
+    if canvas["x"] or canvas["y"]:
+        raise InvalidManifestError("stitched scroll sources require local (0,0) canvas origin")
+    vw, vh = scroll["viewport_width"], scroll["viewport_height"]
+    if vw != canvas["width"] or vh > canvas["height"]:
+        raise InvalidManifestError("invalid scroll viewport dimensions")
+    frames = scroll["frames_merged"]
+    if not vh + frames - 1 <= canvas["height"] <= vh + (frames - 1) * (vh - 8):
+        raise InvalidManifestError("scroll frames_merged inconsistent with canvas height")
+    max_sticky = vh // 3
+    if (scroll["sticky_top_px"] > max_sticky or scroll["sticky_bottom_px"] > max_sticky
+            or scroll["sticky_top_px"] + scroll["sticky_bottom_px"] >= vh):
+        raise InvalidManifestError("scroll sticky bands exceed viewport bounds")
+
+
 def validate_manifest_semantics(manifest):
     if manifest["artifact_id"] == manifest["revision_id"]:
         raise InvalidManifestError("artifact_id and revision_id must differ")
@@ -256,8 +271,13 @@ def validate_manifest_semantics(manifest):
         visit(rid)
 
     composite = (manifest["source"] or {}).get("composite")
+    scroll = (manifest["source"] or {}).get("scroll")
+    if composite is not None and scroll is not None:
+        raise InvalidManifestError("source cannot combine composite and scroll metadata")
     if ("composite-1" in manifest["required_features"]) != (composite is not None):
         raise InvalidManifestError("composite-1 must match source mapping")
+    if ("scroll-1" in manifest["required_features"]) != (scroll is not None):
+        raise InvalidManifestError("scroll-1 must match source scroll metadata")
     _check_rect_bounds(manifest["crop"])
     if kind == "editable":
         src = manifest["source"]
@@ -269,6 +289,8 @@ def validate_manifest_semantics(manifest):
         _check_rect_bounds(src["bounds"])
         if composite is not None:
             _check_composite(src["bounds"], composite)
+        if scroll is not None:
+            _check_scroll(src["bounds"], scroll)
         if src["bounds"]["width"] != sources[0]["width"] or src["bounds"]["height"] != sources[0]["height"]:
             raise InvalidManifestError("source bounds must match source resource dimensions")
         if not _rect_contains(src["bounds"], manifest["crop"]):

@@ -206,3 +206,40 @@ At baseline `5032ff470a658969bb15170153e63a2d0bc84993` on Intel macOS 15.8.5 (`2
 - Local DEFLATE level-9 archive of `SightParcel.app` (including app and menu bar icons, unsigned development bundle): `2,734,746` bytes (`2.61 MiB`, within the `12 MiB` candidate Lite target).
 - `BridgeHarness` 100-cycle `64 × 48` pin open/zoom/opacity/close loop: `rss 319,836,160 → 321,359,872` bytes, `phys_footprint 145,002,496 → 146,210,816` bytes (`+1.15 MiB`), ending at `capture_budget_used() == 0`.
 - R01 offscreen/CLI synthetic rehearsal ([user-flow.md](user-flow.md)): Scenario A (`rev 1` crop, ABI 1.3 compose, 2 annotations, editable `.capart`, everyday PNG, floating pin + zero-copy shared duplicate) completed in `137.64 ms`; Scenario B (`reopen`, redraw arrow, `rev 2` `.capart`, PNG, flattened share, 2 divergent branches, and `composite-1` `.capart`) completed in `413.08 ms`; total `756.13 ms` with `0` errors. See [preview-report.md](../release/preview-report.md) for the consolidated R01 timing and resource envelope.
+
+## T10 bounded scrolling
+
+Intel Mac, macOS 15.8.5, 8 GiB, Swift 6.2.4 and Rust 1.100.1. All input came from original synthetic pages. The physical panel is 3840 × 2160 with 2560 × 1440 points rendered at 2×. No personal desktop content was sampled.
+
+### Full-canvas stress test
+
+Run `cargo test --release --locked -p sightparcel-core --test stitch full_canvas_rollover -- --ignored --nocapture` separately. Each of 22 feeds uses a 2048 × 1024 generated viewport with a 768-row advance. The first segment reaches exactly 2048 × 16384. The next viewport becomes a second, overlapping 2048 × 1024 segment. Every pixel in both segments was compared to the generated row colors.
+
+| Local implementation | Whole test, s | Feed p50 / p95, ms | Peak ledger, bytes | Final ledger, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Initial T10 draft, full reallocation on append | 5.63 | 264.680 / 386.486 | 293814272 | 0 |
+| 128-row blocks | 1.90 | 68.240 / 72.342 | 293836224 | 0 |
+| Blocks with final per-feed deadline | 2.55 | 86.281 / 155.896 | 293836224 | 0 |
+
+Raw feed times in microseconds, in input order, including the split on feed 22. Percentiles use nearest rank. These are individual observations during development under varying system load. The last feed includes the cost of flattening the first segment. Neither capture nor file I/O is timed here.
+
+```text
+initial  [26473, 97078, 115197, 129010, 159361, 191281, 180082, 285789, 196935, 221365, 220014, 264680, 328188, 270345, 302268, 315557, 390909, 367102, 302503, 325493, 347379, 386486]
+blocks   [28695, 71610, 70618, 70894, 72001, 64314, 63970, 55393, 68160, 68240, 66700, 69935, 68691, 65132, 64841, 67294, 69508, 70372, 69908, 61311, 72342, 325770]
+deadline [43783, 115283, 117462, 90619, 95705, 86281, 99528, 82491, 77792, 81500, 75724, 82937, 117435, 106649, 134286, 89100, 155896, 79860, 78082, 79116, 76652, 361736]
+```
+
+### Synthetic window on the device
+
+Use the [macOS device procedure](../../hosts/macos/README.md#t10-verification-modes). The optimized device build requests 1280 × 960 directly from the region stream. A 28-point fixed header and five 100-point downward steps give a 1280 × 1960 image. The test waits 180 ms after each scripted movement of its own view. The time series starts with the request for a queued surface and ends at the worker callback. It includes conversion, stitching and preview preparation. It excludes the time the surface was waiting, the user's gesture and final publication.
+
+```text
+sample_us [63582, 26789, 20046, 28933, 22949, 19526]
+process_seconds 5.64 real         0.85 user         0.40 sys
+peak_rss_bytes 155824128
+peak_physical_footprint_bytes 53661696
+rss_footprint_ledger_bytes (launch, before finish, idle) [('23158784', '6602752', '0'), ('110137344', '43491328', '38259144'), ('34086912', '24018944', '277687')]
+device-wide gpu% before 85 elapsed_s,percent [(0.0, 43), (0.47, 75), (0.94, 46), (1.35, 11), (1.77, 16), (2.24, 5), (2.65, 2), (3.07, 1), (3.49, 6), (3.9, 12), (4.36, 16), (4.78, 9), (5.25, 32)] after 61
+```
+
+The GPU readings are machine-wide IOAccelerator observations. They cannot isolate SightParcel or WindowServer. A pasteboard may retain the last PNG (277687 bytes). No sample was requested during the one-second post-stop observation. This is a functional trial, with no throughput or system idle guarantee.

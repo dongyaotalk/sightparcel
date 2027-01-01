@@ -13,6 +13,8 @@ mod json;
 #[cfg(feature = "directory")]
 mod manifest;
 mod png_io;
+#[cfg(feature = "directory")]
+mod scroll;
 
 pub use commit::save_new;
 #[cfg(feature = "directory")]
@@ -33,6 +35,8 @@ pub use manifest::{
     SUBPIXEL_SCALE,
 };
 pub use png_io::{encode_png, EncodedPng};
+#[cfg(feature = "directory")]
+pub use scroll::ScrollMetadata;
 
 use sightparcel_core::{Operation, Session};
 use std::{fmt, io};

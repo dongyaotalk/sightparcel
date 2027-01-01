@@ -72,6 +72,18 @@
       }
     }
   },
+  "if": {
+    "properties": { "required_features": { "contains": { "const": "scroll-1" } } }
+  },
+  "then": {
+    "properties": {
+      "kind": { "const": "editable" },
+      "source": { "required": ["scroll"], "not": { "anyOf": [{ "type": "null" }, { "required": ["composite"] }] } }
+    }
+  },
+  "else": {
+    "properties": { "source": { "anyOf": [{ "type": "null" }, { "not": { "required": ["scroll"] } }] } }
+  },
   "definitions": {
     "uuid_v4": {
       "type": "string",
@@ -147,6 +159,34 @@
         }
       }
     },
+    "scroll": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "mapping",
+        "direction",
+        "viewport_width",
+        "viewport_height",
+        "frames_merged",
+        "segment_index",
+        "sticky_top_px",
+        "sticky_bottom_px",
+        "min_confidence_bp"
+      ],
+      "properties": {
+        "method": { "const": "scroll" },
+        "mapping": { "const": "stitched" },
+        "direction": { "const": "down" },
+        "viewport_width": { "type": "integer", "minimum": 32, "maximum": 32768 },
+        "viewport_height": { "type": "integer", "minimum": 32, "maximum": 32768 },
+        "frames_merged": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "segment_index": { "type": "integer", "minimum": 0, "maximum": 4095 },
+        "sticky_top_px": { "type": "integer", "minimum": 0, "maximum": 10922 },
+        "sticky_bottom_px": { "type": "integer", "minimum": 0, "maximum": 10922 },
+        "min_confidence_bp": { "type": "integer", "minimum": 1, "maximum": 10000 }
+      }
+    },
     "source": {
       "type": "object",
       "additionalProperties": false,
@@ -167,6 +207,7 @@
           "const": "srgb_straight_rgba8"
         },
         "composite": { "$ref": "#/definitions/composite" },
+        "scroll": { "$ref": "#/definitions/scroll" },
         "conversion_confidence": {
           "type": "string",
           "enum": ["verified", "assumed_srgb", "converted"]

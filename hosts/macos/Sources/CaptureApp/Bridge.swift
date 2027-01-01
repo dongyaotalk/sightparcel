@@ -19,6 +19,11 @@ struct CaptureFailure: LocalizedError {
         case SP_COLOR: return "Exact HEX/RGB sampling requires an opaque, verified sRGB or converted SDR pixel."
         case SP_RESAMPLE: return "Mixed-scale displays require explicit nearest-neighbor resampling."
         case SP_TIMING: return "Cross-display timestamps could not prove a synchronized snapshot. Select within one display."
+        case SP_STITCH_NO_OVERLAP: return "Scrolling stopped: no valid vertical overlap found (scroll more slowly)."
+        case SP_STITCH_AMBIGUOUS: return "Scrolling stopped: repeated pattern produced ambiguous overlap."
+        case SP_STITCH_REVERSE: return "Scrolling stopped: upward scrolling is unsupported; scroll downward only."
+        case SP_STITCH_LOW_CONFIDENCE: return "Scrolling stopped: overlap pixels changed (animation or tearing detected)."
+        case SP_STITCH_FLAT: return "Scrolling stopped: region lacks enough distinct rows to verify offset."
         default: return "The capture could not be processed (code \(code))."
         }
     }

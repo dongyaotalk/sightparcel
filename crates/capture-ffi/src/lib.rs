@@ -7,9 +7,11 @@ pub use display::*;
 pub use editor::*;
 mod output;
 mod pin;
+mod scroll;
 mod session;
 pub use output::*;
 pub use pin::*;
+pub use scroll::*;
 pub use session::*;
 use sightparcel_core::{Budget, Error, Reservation};
 use std::{
@@ -36,6 +38,11 @@ pub const CLEARED: FfiStatus = 14;
 pub const COLOR: FfiStatus = 15;
 pub const RESAMPLE: FfiStatus = 16;
 pub const TIMING: FfiStatus = 17;
+pub const STITCH_NO_OVERLAP: FfiStatus = 18;
+pub const STITCH_AMBIGUOUS: FfiStatus = 19;
+pub const STITCH_REVERSE: FfiStatus = 20;
+pub const STITCH_LOW_CONFIDENCE: FfiStatus = 21;
+pub const STITCH_FLAT: FfiStatus = 22;
 
 type Call<T = ()> = Result<T, FfiStatus>;
 static BUDGET: LazyLock<Budget> = LazyLock::new(Budget::default);
@@ -56,11 +63,11 @@ pub struct CaptureInput {
 
 #[no_mangle]
 pub extern "C" fn capture_api_version() -> u32 {
-    (1 << 16) | 3
+    (1 << 16) | 4
 }
 
 fn version(major: u32, minor: u32, size: u32) -> Call {
-    if major != 1 || minor > 3 || size as usize != size_of::<CaptureInput>() {
+    if major != 1 || minor > 4 || size as usize != size_of::<CaptureInput>() {
         Err(VERSION)
     } else {
         Ok(())

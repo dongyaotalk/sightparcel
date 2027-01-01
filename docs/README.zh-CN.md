@@ -8,6 +8,12 @@
 
 > **发布范围说明（Phase A 仅源码）**：`0.1.0-preview.1`（[R03 Phase A 报告](release/approved-version.md)、[决策 0019](decisions/0019-approved-version.md)）承接 [R01 开发者预览](release/preview-report.md)（[决策 0011](decisions/0011-preview-gates.md)），仅获批作为**无头 Rust/CLI 与 macOS Intel（`x86_64`）单平台源码版本**（无头 Rust/CLI 与 macOS Intel 源码检出结论为 `GO`；全平台发行、签名/打包二进制、Apple Silicon 真机界面、Windows 与 Linux 均为 `NO-GO`）。Phase A 不打 Git 标签、不发布签名下载、安装包或公开 GitHub Release。详见[支持矩阵](platform-support.md)。
 
+## 开发版 macOS 长截图
+
+选好区域后按 **S** 或点击 **Scroll**。在选区上方或下方给控制条留出空间。点击目标文档，缓慢向下滚动，观察缩略图和高度变化。完成后选 **Copy** 复制、**Save PNG…** 保存图片、**Save .capart…** 保存可编辑文件，或选 **Edit** 标注、**Pin** 贴图。点 **Stop** 取消。
+
+[长截图](decisions/0012-bounded-stitch.md) 是 Phase A 之后新增的开发功能，适用于单屏静态文档。重复纹理、内容变化、反向滚动或跨度太大时可能停止。分段后请按编号保存，各段从完整视口开始，相邻段可能重叠。已保存的部分会保留。详见 [Intel Mac 实测记录](development/acceptance.md#t10-macos-scrolling-capture)。
+
 ## 原版合成 macOS 预览画面
 
 以下两张截图严格由视笺真实 macOS AppKit 视图与 Rust PNG 编码器在原创合成几何题卡上渲染生成（零真实桌面像素、零元数据块，详见[截图来源说明](screenshots/README.md)）：
@@ -16,7 +22,7 @@
 
 ![视笺 macOS 原生标注编辑器与悬浮贴图在原创合成几何题卡上的渲染结果](screenshots/macos-pin.png)
 
-## 能力与验证状态
+## Phase A 能力与验证状态
 
 | 模块 / 平台 | `0.1.0-preview.1` 当前状态 | 说明 |
 | --- | --- | --- |

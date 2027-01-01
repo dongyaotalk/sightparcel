@@ -36,6 +36,54 @@ _Static_assert(sizeof(CaptureComposeOp) == 64 && _Alignof(CaptureComposeOp) == 8
 _Static_assert(offsetof(CaptureComposeOp, select_x) == 24 && offsetof(CaptureComposeOp, tolerance_us) == 56, "compose op fields");
 _Static_assert(sizeof(CaptureComposeInfo) == 40 && _Alignof(CaptureComposeInfo) == 8, "compose info");
 _Static_assert(offsetof(CaptureComposeInfo, width) == 16 && offsetof(CaptureComposeInfo, evidence) == 36, "compose info fields");
+_Static_assert(sizeof(CaptureScrollConfig) == 56 && _Alignof(CaptureScrollConfig) == 8, "scroll config");
+_Static_assert(offsetof(CaptureScrollConfig, generation) == 40 && offsetof(CaptureScrollConfig, frame_work_limit) == 48, "scroll config fields");
+_Static_assert(sizeof(CaptureScrollFrame) == 48 && _Alignof(CaptureScrollFrame) == 8, "scroll frame");
+_Static_assert(offsetof(CaptureScrollFrame, generation) == 24 && offsetof(CaptureScrollFrame, len) == 40, "scroll frame fields");
+_Static_assert(sizeof(CaptureScrollInfo) == 48 && _Alignof(CaptureScrollInfo) == 8, "scroll info");
+_Static_assert(offsetof(CaptureScrollInfo, step_kind) == 8 && offsetof(CaptureScrollInfo, min_confidence_bp) == 44, "scroll info fields");
+
+static void scroll_stitch(CaptureSession *s) {
+    enum { W = 64, VH = 48, DH = 80 };
+    uint8_t doc[W * DH * 4];
+    for (int y = 0; y < DH; ++y) {
+        for (int x = 0; x < W; ++x) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            doc[i + 0] = (uint8_t)((y * 17 + x * 3) & 0xFF);
+            doc[i + 1] = (uint8_t)(((y * 9) ^ (x * 13)) & 0xFF);
+            doc[i + 2] = (uint8_t)(((y / 12) * 31) & 0xFF);
+            doc[i + 3] = 255;
+        }
+    }
+    CaptureToken *t = NULL;
+    assert(capture_cancel_token_new(s, 11, 5, &t) == SP_OK);
+    CaptureScrollConfig cfg = {1, 4, sizeof cfg, W, VH, SP_COLOR_VERIFIED_SRGB, 16, 0, 9800, 0, 11, 0};
+    assert(capture_scroll_start(s, t, &cfg) == SP_OK);
+    CaptureScrollFrame f = {1, 4, sizeof f, W, VH, 0, 11, W * 4, W * VH * 4};
+    CaptureScrollInfo info = {0};
+    assert(capture_scroll_feed(s, t, &f, doc, sizeof info, &info) == SP_OK);
+    assert(info.step_kind == SP_SCROLL_STARTED && info.active_height == VH);
+    assert(capture_scroll_feed(s, t, &f, doc + (32 * W * 4), sizeof info, &info) == SP_OK);
+    assert(info.step_kind == SP_SCROLL_APPENDED && info.delta_rows == 32 && info.active_height == DH);
+    uint8_t preview[64 * 48 * 4];
+    assert(capture_scroll_thumbnail(s, t, 11, preview, sizeof preview) == SP_OK);
+    assert(preview[0] == 0 && preview[3] == 0 && preview[(24*64 + 32)*4 + 3] == 255);
+    assert(capture_scroll_finish(s, t, 11, sizeof info, &info) == SP_OK);
+    assert(info.completed_segments == 1 && info.active_height == DH);
+    assert(capture_session_end(s, t, 11) == SP_OK);
+    assert(capture_cancel_token_release(t) == SP_OK);
+
+    assert(capture_cancel_token_new(s, 12, 5, &t) == SP_OK);
+    assert(capture_scroll_pop_segment(s, t, 12, sizeof info, &info) == SP_OK);
+    assert(info.active_width == W && info.active_height == DH && info.completed_segments == 0);
+    uint8_t out[W * DH * 4];
+    uint64_t n = 0;
+    assert(capture_result_copy_rgba(s, t, 12, out, sizeof out, &n) == SP_OK && n == sizeof out);
+    assert(!memcmp(out, doc, sizeof out));
+    assert(capture_session_end(s, t, 12) == SP_OK);
+    assert(capture_cancel_token_release(t) == SP_OK);
+    assert(capture_scroll_close(s) == SP_OK);
+}
 
 static void displays(CaptureSession *s) {
     CaptureToken *t = NULL;
@@ -181,9 +229,9 @@ static void editor(CaptureSession *s) {
 }
 
 int main(void) {
-    assert(capture_api_version() == 65539);
+    assert(capture_api_version() == 65540);
     CaptureSession *s = NULL;
-    assert(capture_session_new(1, 4, 48, &s) == SP_VERSION && !s);
+    assert(capture_session_new(1, 5, 48, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 47, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 48, &s) == SP_OK && s);
     CaptureToken *t = NULL;
@@ -242,6 +290,7 @@ int main(void) {
     editor(s);
     pins(s);
     displays(s);
+    scroll_stitch(s);
     assert(capture_session_close(s) == SP_OK);
     assert(capture_session_free(s) == SP_OK);
     assert(capture_budget_used() == 0);

@@ -27,7 +27,7 @@ T02 implements [bounded pixels and cancellation](decisions/0003-core-pixel-contr
 | T09b | macos-display-color | T09a and T08b, Mac displays | [macOS display mapping, color clipboard and single-display fallback](decisions/0010b-macos-display.md) |
 | T09c | windows-display-color | T09a and T08c, Windows displays | Verify seams, sampling and limitations |
 | R01 | developer-preview | T09b and T09c by default | [macOS Intel single-platform source preview report](release/preview-report.md), [Decision 0011](decisions/0011-preview-gates.md), [user flow](development/user-flow.md), [interoperability](development/interoperability.md) and P3 checker (`full-platform` and binaries remain `NO-GO`) |
-| T10 | bounded-scroll-stitch | R01 and T09b or T09c for the chosen host | Bounded vertical scrolling on one platform |
+| T10 | bounded-scroll-stitch | R01 and T09b or T09c for the chosen host | [macOS manual downward capture](decisions/0012-bounded-stitch.md) with [Intel device evidence](development/acceptance.md#t10-macos-scrolling-capture). Windows remains unimplemented |
 | T11 | portable-exchange | R01, T03, T04 and demonstrated need | Constrained ZIP and independent reader extension |
 | T12 | offline-ocr | T11 and T07b or T07c for the chosen host, deployable provider | Offline recognition, input snapshot and revision checks on one platform |
 | T13 | optional-recording | R01 and T09b or T09c for the chosen host, explicit approval | Visible silent clip and cancellable save on one platform |
