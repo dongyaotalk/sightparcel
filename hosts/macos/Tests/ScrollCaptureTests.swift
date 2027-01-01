@@ -82,9 +82,51 @@ func scrollCaptureTests() throws {
 
     let placed = ScrollControlPanel.placement(for: selection, within: screen)
     precondition(placed != nil && !placed!.intersects(selection) && screen.contains(placed!))
-    // Full-screen selection leaving zero outside margin for Stop bar must be refused.
+    // Full-screen selection leaving zero outside margin for cancel bar must be refused.
     let tooLarge = ScrollControlPanel.placement(for: screen, within: screen)
     precondition(tooLarge == nil)
+
+    // UX01: Verify explicit cancel button wording & unsaved-discard disclosure on ScrollControlPanel.
+    let controlPanel = ScrollControlPanel(
+        selectionScreenRect: selection,
+        screenFrame: screen,
+        onAction: { _ in },
+        onCancel: {}
+    )!
+    precondition(controlPanel.cancelButtonTitle == "取消长截图")
+    precondition(controlPanel.statusText.contains("放弃未保存"))
+    controlPanel.update(frames: 3, width: 640, height: 720, segments: 0, assumed: false)
+    precondition(controlPanel.statusText.contains("放弃未保存"))
+    controlPanel.detach()
+
+    // UX01 §2.2 C #4: ScrollCapturePrecheck validates minimum size, rotation, and real control-bar room.
+    let spec1280 = try DesktopLayout.normalize([
+        DesktopLayout.RawScreen(
+            id: 10,
+            appKitFrame: CGRect(x: 0, y: 0, width: 1280, height: 720),
+            uprightWidth: 2560,
+            uprightHeight: 1440,
+            rotationDegrees: 0
+        )
+    ])[0]
+    let disp1280 = Display(id: 10, size: spec1280.nativePixels, frame: spec1280.appKitFrame, spec: spec1280, totalDisplays: 1)
+    let tooBigPx = disp1280.size.selection(CGRect(x: 40, y: 30, width: 1200, height: 660), in: CGSize(width: 1280, height: 720))!
+    if case .rejected(let msg) = ScrollCapturePrecheck.validate(selectionPixels: tooBigPx, display: disp1280, usableFrame: disp1280.frame) {
+        precondition(msg.contains("76 pt"))
+    } else {
+        preconditionFailure("Expected ScrollCapturePrecheck failure for (40,30,1200,660)")
+    }
+    let okPx = disp1280.size.selection(CGRect(x: 120, y: 100, width: 1000, height: 500), in: CGSize(width: 1280, height: 720))!
+    if case .ok(let validTarget) = ScrollCapturePrecheck.validate(selectionPixels: okPx, display: disp1280, usableFrame: disp1280.frame) {
+        precondition(validTarget.appKitScreenRect == CGRect(x: 120, y: 100, width: 1000, height: 500))
+    } else {
+        preconditionFailure("Expected ScrollCapturePrecheck pass for (120,100,1000,500)")
+    }
+    if case .rejected = ScrollCapturePrecheck.validate(selectionPixels: CGRect(x: 100, y: 100, width: 32, height: 32), display: disp1280, usableFrame: disp1280.frame) {
+        // Expected < 64 px refusal.
+    } else {
+        preconditionFailure("Expected ScrollCapturePrecheck failure for < 64 px selection")
+    }
 
     // 3. Verify RegionTarget alignment on a 2x Retina display.
     let spec = try DesktopLayout.normalize([

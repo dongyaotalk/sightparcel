@@ -8,11 +8,13 @@ SightParcel is a lightweight, local-first desktop capture tool in development, c
 
 > **Release scope (Phase A — source only):** `0.1.0-preview.1` ([R03 Phase A report](docs/release/approved-version.md), [Decision 0019](docs/decisions/0019-approved-version.md)) builds on the [R01 developer preview](docs/release/preview-report.md) ([Decision 0011](docs/decisions/0011-preview-gates.md)) as an approved **macOS Intel (`x86_64`) single-platform and headless Rust/CLI source version only** (`GO` for headless Rust/CLI and macOS Intel source checkouts; `NO-GO` for full multi-platform release, signed/packaged binaries, physical Apple Silicon GUI, Windows, and Linux). No git tag, signed download, installer, or public GitHub Release is published in Phase A. See the [platform matrix](docs/platform-support.md).
 
-## Scrolling capture on the development branch
+## Scrolling capture and selection controls on the development branch
 
-After selecting a region, press **S** or choose **Scroll**. Leave room above or below for the controls. Click the document and scroll down slowly. Watch the preview grow, then choose **Copy**, **Save PNG…**, **Save .capart…**, **Edit** or **Pin**. **Stop** cancels. When a capture splits, save the numbered parts separately. Each part starts with a full viewport and may overlap the previous part.
+On the post-Phase-A development branch, the macOS selection overlay also adds [adjustable 8-handle resizing, zero-drift interior drag, circular top-right and double-click quick Pin, a `15 × 15` local pixel magnifier, a read-only `px`/`pt` dimension pill, `1 px` / `Shift` `10 px` arrow nudges, `R` last-selection restore, outside-first/draggable toolbar placement, and inline scroll precheck](docs/decisions/0013-macos-selection-controls.md).
 
-This [macOS extension](docs/decisions/0012-bounded-stitch.md) follows the Phase A snapshot. It supports one static document on one display. Repeated patterns, animated overlaps, upward movement or a large jump can stop the capture without output. [Intel verification](docs/development/acceptance.md#t10-macos-scrolling-capture) covers a synthetic window.
+After selecting a region, press **S** or choose **Scroll**. If there is not enough free space for the scroll controls, the frozen overlay stays open so you can shrink the box and press **S** again without re-capturing. Click the document and scroll down slowly. Watch the preview grow, then choose **Copy**, **Save PNG…**, **Save .capart…**, **Edit** or **Pin**. **取消长截图** cancels and discards unsaved stitched content. When a capture splits, save the numbered parts separately. Each part starts with a full viewport and may overlap the previous part.
+
+This [macOS extension](docs/decisions/0012-bounded-stitch.md) follows the Phase A snapshot. It supports one static document on one display. Repeated patterns, animated overlaps, upward movement or a large jump can stop the capture without output. [Intel verification](docs/development/acceptance.md#t10-macos-scrolling-capture) covers a synthetic window (and [UX01 verification](docs/development/acceptance.md#ux01-macos-selection-controls-quick-pin-and-scroll-precheck) covers synthetic selection controls and fixture readbacks).
 
 ## Synthetic macOS preview
 

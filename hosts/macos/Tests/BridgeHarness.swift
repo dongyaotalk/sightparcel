@@ -298,6 +298,14 @@ final class DeviceProbe: NSObject {
             } catch { record("display_receiver_failed"); quit() }
             return
         }
+        if mode == "ux01-fixture" {
+            guard let worker, let nextTicket, let pinManager else {
+                record("ux01_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            runUX01Fixture(worker: worker, nextTicket: nextTicket, pinManager: pinManager)
+            return
+        }
         if mode == "scroll-fixture" {
             guard let worker, let nextTicket else {
                 record("scroll_setup_failed"); quit(); return
@@ -682,6 +690,201 @@ final class DeviceProbe: NSObject {
         index += 1
         let settled = (mode == "retention" && index == sequence.count) ? 3.0 : delay
         DispatchQueue.main.asyncAfter(deadline: .now() + settled) { [weak self] in self?.next() }
+    }
+
+    private func runUX01Fixture(
+        worker: CaptureWorker,
+        nextTicket: @escaping () -> (UInt64, UInt64)?,
+        pinManager: PinManager
+    ) {
+        sample()
+        do {
+            let viewSize = CGSize(width: 1280, height: 720)
+            let w = 2560, h = 1440
+            let size = try PixelSize(w, h)
+            var rgba = Data(count: size.bytes)
+            rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                for y in 0..<h {
+                    let rule = (y % 32 == 0)
+                    for x in 0..<w {
+                        let i = (y * w + x) * 4
+                        if rule || (x % 32 == 0) {
+                            raw[i] = 235; raw[i + 1] = 240; raw[i + 2] = 245; raw[i + 3] = 255
+                        } else {
+                            raw[i] = UInt8(((x * 3 + y * 5) & 0x7F) + 70)
+                            raw[i + 1] = UInt8(((x * 5 + y * 2) & 0x7F) + 50)
+                            raw[i + 2] = UInt8((((x ^ y) * 7) & 0x5F) + 25)
+                            raw[i + 3] = 255
+                        }
+                    }
+                }
+            }
+            let bmp = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            let img = CGImage(
+                width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size.stride,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: bmp),
+                provider: CGDataProvider(data: rgba as CFData)!, decode: nil, shouldInterpolate: false,
+                intent: .defaultIntent
+            )!
+            let frozen = try Frozen(img, size: size, lease: Lease(size.bytes))
+            let spec = try DesktopLayout.normalize([
+                DesktopLayout.RawScreen(id: 1, appKitFrame: CGRect(origin: .zero, size: viewSize),
+                                        uprightWidth: w, uprightHeight: h, rotationDegrees: 0)
+            ])[0]
+            let disp = Display(id: 1, size: size, frame: spec.appKitFrame, spec: spec, totalDisplays: 1)
+
+            var picked: (CGRect, Destination)?
+            let panel = Overlay(
+                display: disp,
+                frozen: frozen,
+                restorablePixels: CGRect(x: 420, y: 520, width: 434, height: 296),
+                scrollPrecheck: { px in
+                    if case .rejected(let msg) = ScrollCapturePrecheck.validate(
+                        selectionPixels: px, display: disp, usableFrame: disp.frame
+                    ) { return msg }
+                    return nil
+                },
+                confirm: { picked = ($0, $1) },
+                cancel: {}
+            )
+            guard let sv = panel.contentView as? SelectionView else {
+                panel.detach(); record("ux01_fixture false"); quit(); return
+            }
+            // Restore 217 x 148 pt (434 x 296 px), verify badge & pin, nudge +1 px, click Pin button.
+            let rEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, characters: "r", charactersIgnoringModifiers: "r", isARepeat: false, keyCode: 15)!
+            sv.keyDown(with: rEvent)
+            let rightArrow = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 124)!
+            sv.keyDown(with: rightArrow)
+            guard sv.selectedPixels == CGRect(x: 421, y: 520, width: 434, height: 296),
+                  sv.dimensionBadgeText == "434 × 296 px · 217 × 148 pt",
+                  let pinRect = sv.pinButtonFrame else {
+                panel.detach(); record("ux01_fixture false"); quit(); return
+            }
+            let pinPt = CGPoint(x: pinRect.midX, y: pinRect.midY)
+            sv.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: pinPt, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!)
+            sv.mouseUp(with: NSEvent.mouseEvent(with: .leftMouseUp, location: pinPt, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!)
+            panel.detach()
+            guard let (selPx, dest) = picked, dest == .pin else {
+                record("ux01_fixture false"); quit(); return
+            }
+
+            var expected = Data(capacity: 434 * 296 * 4)
+            for row in 0..<296 {
+                let st = ((520 + row) * w + 421) * 4
+                expected.append(rgba[st..<(st + 434 * 4)])
+            }
+            let pngURL = directory.appendingPathComponent("ux01-fixture.png")
+            guard let (g1, e1) = nextTicket(),
+                  let (g2, e2) = nextTicket(),
+                  let (g3, e3) = nextTicket() else {
+                record("ux01_fixture false"); quit(); return
+            }
+            var handoff: Frozen? = frozen
+            let desc = CaptureDisplay(logical_x: 0, logical_y: 0, logical_w: 434, logical_h: 296,
+                                      scale_num: 1, scale_den: 1, rotation: UInt32(SP_ROTATE_0), reserved: 0)
+            let localRect = try LogicalRect(x: 0, y: 0, width: 434, height: 296)
+            worker.enqueue({ bridge -> (Data, Data, Ticket) in
+                guard let src = handoff else { throw ScreenError.frame }
+
+                let t1 = try bridge.begin(g1, epoch: e1)
+                let compact = try src.compact(selPx, ticket: t1)
+                guard compact == expected else { throw ScreenError.frame }
+                try bridge.stageDisplayFrame(
+                    t1, index: 0, rgba: compact, width: 434, height: 296, color: .verifiedSrgb,
+                    startUs: 1, endUs: 2, update: .staticContent, stampKind: .none, stampUs: 0
+                )
+                _ = try bridge.composeDisplays(
+                    t1, displays: [desc], selection: localRect,
+                    filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+                )
+                try bridge.prepare(t1)
+                try bridge.save(t1, to: pngURL)
+                try bridge.end(t1)
+                let png = try Data(contentsOf: pngURL)
+
+                let tClip = try bridge.begin(g2, epoch: e2)
+                let compactClip = try src.compact(selPx, ticket: tClip)
+                try bridge.stageDisplayFrame(
+                    tClip, index: 0, rgba: compactClip, width: 434, height: 296, color: .verifiedSrgb,
+                    startUs: 1, endUs: 2, update: .staticContent, stampKind: .none, stampUs: 0
+                )
+                _ = try bridge.composeDisplays(
+                    tClip, displays: [desc], selection: localRect,
+                    filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+                )
+                try bridge.prepare(tClip)
+                let clipBytes = try bridge.png(tClip)
+                return (png, clipBytes, tClip)
+            }) { [weak self] res in
+                guard let self else { return }
+                switch res {
+                case .success(let (png, clipBytes, clipTicket)):
+                    let board = NSPasteboard(name: NSPasteboard.Name("sightparcel.ux01.fixture.\(UUID().uuidString)"))
+                    defer { board.releaseGlobally() }
+                    let fileOk = clipBytes == png && (try? Data(contentsOf: pngURL)) == png
+                    let clipOk = (try? Clipboard.publish(clipBytes, ticket: clipTicket, to: board)) != nil
+                        && board.data(forType: .png) == png
+                    worker.enqueue({ bridge -> Ticket in
+                        try bridge.end(clipTicket)
+                        guard let src = handoff else { throw ScreenError.frame }
+                        let tPin = try bridge.begin(g3, epoch: e3)
+                        let compactPin = try src.compact(selPx, ticket: tPin)
+                        handoff = nil
+                        try bridge.stageDisplayFrame(
+                            tPin, index: 0, rgba: compactPin, width: 434, height: 296, color: .verifiedSrgb,
+                            startUs: 1, endUs: 2, update: .staticContent, stampKind: .none, stampUs: 0
+                        )
+                        _ = try bridge.composeDisplays(
+                            tPin, displays: [desc], selection: localRect,
+                            filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+                        )
+                        return tPin
+                    }) { [weak self] pinPrepRes in
+                        guard let self else { return }
+                        switch pinPrepRes {
+                        case .success(let pinTicket):
+                            pinManager.createFromIngest(pinTicket, screenOrigin: CGPoint(x: 200, y: 200),
+                                                        backingScale: 2, assumed: false) { pinRes in
+                                let pinOk: Bool
+                                if case .success(let snap) = pinRes {
+                                    pinOk = snap.size.width == 434 && snap.size.height == 296 && pinManager.openCount == 1
+                                } else {
+                                    pinOk = false
+                                }
+                                pinManager.closeAll()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    self.sample()
+                                    let ok = fileOk && clipOk && pinOk && capture_budget_used() == 0
+                                    record("ux01_fixture_ok file \(fileOk) clip \(clipOk) pin \(pinOk) bytes \(png.count) budget \(capture_budget_used())")
+                                    record("ux01_fixture \(ok)")
+                                    self.quit()
+                                }
+                            }
+                        case .failure(let err):
+                            record("ux01_fixture_error \(err.localizedDescription)")
+                            record("ux01_fixture false")
+                            self.quit()
+                        }
+                    }
+                case .failure(let err):
+                    record("ux01_fixture_error \(err.localizedDescription)")
+                    record("ux01_fixture false")
+                    self.quit()
+                }
+            }
+        } catch {
+            record("ux01_fixture_error \(error.localizedDescription)")
+            record("ux01_fixture false")
+            quit()
+        }
     }
 
     private func quit() {

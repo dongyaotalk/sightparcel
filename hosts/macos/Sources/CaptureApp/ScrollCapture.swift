@@ -6,6 +6,41 @@ enum ScrollOutputAction {
     case copy, savePng, saveCapart, edit, pin
 }
 
+enum ScrollPrecheckResult {
+    case ok(ScreenCapture.RegionTarget)
+    case rejected(String)
+}
+
+enum ScrollCapturePrecheck {
+    static func usableScreenFrame(for display: Display) -> CGRect {
+        NSScreen.screens.first(where: { $0.frame == display.frame })?.visibleFrame ?? display.frame
+    }
+
+    static func validate(
+        selectionPixels: CGRect,
+        display: Display,
+        usableFrame: CGRect? = nil
+    ) -> ScrollPrecheckResult {
+        guard display.spec.rotation == .r0 else {
+            return .rejected("Use an unrotated display for scrolling capture · 长截图仅支持未旋转显示器")
+        }
+        guard let target = try? ScreenCapture.RegionTarget.make(
+            display: display,
+            selectionPixels: selectionPixels
+        ) else {
+            return .rejected("Enlarge selection to at least 64 × 64 px (whole points) for scrolling · 请将选区调大至至少 64 × 64 像素后再按 S")
+        }
+        let screen = usableFrame ?? usableScreenFrame(for: display)
+        let panel = ScrollControlPanel.panelSize
+        let needV = Int(ceil(panel.height + 20))
+        let needH = Int(ceil(panel.width + 20))
+        guard ScrollControlPanel.placement(for: target.appKitScreenRect, within: screen) != nil else {
+            return .rejected("Leave at least \(needV) pt above/below (or \(needH) pt left/right) outside the selection for scroll controls, then retry S · 请在选区上下留出至少 \(needV) pt（或左右留出 \(needH) pt）空间安放控制条，调小选框后再按 S")
+        }
+        return .ok(target)
+    }
+}
+
 // High-contrast selection guide strictly outside the captured rectangle.
 // Mouse and scroll-wheel events pass straight through to the underlying window.
 final class ScrollBorderPanel: NSPanel {
@@ -71,7 +106,10 @@ final class ScrollControlPanel: NSPanel {
     private var onAction: ((ScrollOutputAction) -> Void)?
     private var onCancel: (() -> Void)?
 
-    static let panelSize = CGSize(width: 708, height: 56)
+    static let panelSize = CGSize(width: 748, height: 56)
+
+    var cancelButtonTitle: String { stopButton.title }
+    var statusText: String { indicator.stringValue }
 
     // Choose a placement strictly disjoint from selectionScreenRect inside screenFrame.
     static func placement(
@@ -121,7 +159,7 @@ final class ScrollControlPanel: NSPanel {
         saveCapartButton = NSButton(title: "Save .capart…", target: nil, action: nil)
         editButton = NSButton(title: "Edit", target: nil, action: nil)
         pinButton = NSButton(title: "Pin", target: nil, action: nil)
-        stopButton = NSButton(title: "Stop", target: nil, action: nil)
+        stopButton = NSButton(title: "取消长截图", target: nil, action: nil)
         super.init(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         isFloatingPanel = true
@@ -145,6 +183,8 @@ final class ScrollControlPanel: NSPanel {
         pinButton.action = #selector(pinClicked)
         stopButton.target = self
         stopButton.action = #selector(stopClicked)
+        stopButton.toolTip = "取消长截图并放弃本次尚未保存的拼接内容 · Cancel scrolling capture and discard unsaved content"
+        stopButton.setAccessibilityLabel("取消长截图，放弃未保存内容")
 
         indicator.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         indicator.textColor = .labelColor
@@ -152,7 +192,7 @@ final class ScrollControlPanel: NSPanel {
         indicator.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         indicator.setContentHuggingPriority(.defaultLow, for: .horizontal)
         indicator.maximumNumberOfLines = 2
-        indicator.stringValue = "● Scroll · Starting…"
+        indicator.stringValue = "● Scroll · Starting…\n取消长截图会放弃未保存内容"
 
         preview.imageScaling = .scaleProportionallyUpOrDown
         preview.widthAnchor.constraint(equalToConstant: 52).isActive = true
@@ -192,7 +232,8 @@ final class ScrollControlPanel: NSPanel {
 
     func update(frames: Int, width: Int, height: Int, segments: Int, assumed: Bool) {
         let segText = segments > 0 ? " · +\(segments) seg" : ""
-        indicator.stringValue = "● Scroll down · \(width)×\(height)\n" + (assumed ? "Assuming sRGB" : "\(frames) frames") + segText
+        indicator.stringValue = "● Scroll down · \(width)×\(height)\n"
+            + (assumed ? "Assuming sRGB" : "\(frames)f") + segText + " · 取消放弃未保存内容"
     }
 
     func showSaving() {
@@ -298,7 +339,7 @@ final class ScrollCaptureController {
         let border = ScrollBorderPanel(selectionScreenRect: target.appKitScreenRect)
         guard let control = ScrollControlPanel(
             selectionScreenRect: target.appKitScreenRect,
-            screenFrame: NSScreen.screens.first(where: { $0.frame == target.display.frame })?.visibleFrame ?? target.display.frame,
+            screenFrame: ScrollCapturePrecheck.usableScreenFrame(for: target.display),
             onAction: { [weak self] action in self?.requestFinish(action) },
             onCancel: { [weak self] in self?.cancel() }
         ) else {
