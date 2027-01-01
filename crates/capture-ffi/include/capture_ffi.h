@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 #define CAPTURE_MAJOR 1u
-#define CAPTURE_MINOR 4u
+#define CAPTURE_MINOR 5u
 typedef int32_t FfiStatus;
 enum {
     SP_OK = 0, SP_INVALID = 1, SP_VERSION = 2, SP_THREAD = 3, SP_CLOSED = 4,
@@ -72,6 +72,26 @@ typedef struct {
     uint64_t version, rgba_len;
     uint32_t width, height, layers, assumed_srgb;
 } CaptureEditorInfo;
+/* 1.5 read-only annotation geometry for inline hit-testing. Coordinates are
+   crop-local top-left units of 1/16 source px. Hidden or unsupported items
+   keep kind = 0 and their original index. Pen points are packed in order. */
+typedef struct {
+    uint64_t version, items, points;
+    uint32_t width, height, assumed_srgb, reserved;
+} CaptureGeometryInfo;
+typedef struct {
+    uint32_t kind, stroke_width16, rgba, index, reserved;
+    int64_t x0_16, y0_16, x1_16, y1_16;
+    uint64_t point_offset, point_count;
+} CaptureAnnotation;
+FfiStatus capture_editor_geometry_info(CaptureSession *, const CaptureToken *,
+                                       uint64_t generation, uint32_t info_size,
+                                       CaptureGeometryInfo *out);
+FfiStatus capture_editor_geometry_copy(CaptureSession *, const CaptureToken *,
+                                       uint64_t generation, CaptureAnnotation *items,
+                                       uint64_t item_capacity, CapturePoint *points,
+                                       uint64_t point_capacity, uint64_t *out_items,
+                                       uint64_t *out_points);
 FfiStatus capture_editor_start(CaptureSession *, const CaptureToken *, uint64_t generation,
                                uint32_t assumed_srgb);
 FfiStatus capture_editor_load(CaptureSession *, const CaptureToken *, uint64_t generation,

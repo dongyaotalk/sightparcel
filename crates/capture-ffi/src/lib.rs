@@ -63,11 +63,11 @@ pub struct CaptureInput {
 
 #[no_mangle]
 pub extern "C" fn capture_api_version() -> u32 {
-    (1 << 16) | 4
+    (1 << 16) | 5
 }
 
 fn version(major: u32, minor: u32, size: u32) -> Call {
-    if major != 1 || minor > 4 || size as usize != size_of::<CaptureInput>() {
+    if major != 1 || minor > 5 || size as usize != size_of::<CaptureInput>() {
         Err(VERSION)
     } else {
         Ok(())

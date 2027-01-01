@@ -88,7 +88,7 @@ link=(-L "$libdir" -lsightparcel_ffi "${native[@]}")
 header=crates/capture-ffi/include/capture_ffi.h
 src=hosts/macos/Sources/CaptureApp
 testdir=hosts/macos/Tests
-shared=("$src/Localization.swift" "$src/ToolbarControls.swift" "$src/StatusMenu.swift" "$src/Bridge.swift" "$src/DisplayBridge.swift" "$src/EditorBridge.swift" "$src/EditorCanvas.swift" "$src/Editor.swift" "$src/PinBridge.swift" "$src/Pin.swift" "$src/ScrollBridge.swift" "$src/ScrollCapture.swift" "$src/CaptureWorker.swift" "$src/Coordinates.swift"
+shared=("$src/Localization.swift" "$src/ToolbarControls.swift" "$src/StatusMenu.swift" "$src/Bridge.swift" "$src/DisplayBridge.swift" "$src/EditorBridge.swift" "$src/InlineAnnotation.swift" "$src/EditorCanvas.swift" "$src/Editor.swift" "$src/PinBridge.swift" "$src/Pin.swift" "$src/ScrollBridge.swift" "$src/ScrollCapture.swift" "$src/CaptureWorker.swift" "$src/Coordinates.swift"
         "$src/ScreenCapture.swift" "$src/Clipboard.swift")
 ui=("$src/AppDelegate.swift" "$src/Permissions.swift" "$src/Hotkey.swift" "$src/Overlay.swift")
 swift=(xcrun --sdk macosx swiftc -swift-version 5 -j 1 -O -whole-module-optimization -target "$triple" -sdk "$sdk"

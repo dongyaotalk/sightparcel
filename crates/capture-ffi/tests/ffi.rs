@@ -35,7 +35,7 @@ fn descriptor(generation: u64) -> CaptureInput {
 fn layout_bad_version_null_and_wrong_thread() {
     assert_eq!(
         (SIZE, align_of::<CaptureInput>(), capture_api_version()),
-        (48, 8, 65540)
+        (48, 8, 65541)
     );
     let mut out = ptr::dangling_mut();
     // SAFETY: bad values are scalars or null. Handles stay live until thread join.
@@ -208,7 +208,7 @@ fn descriptor_bounds_and_transfer_are_checked_before_copy() {
     // Malformed scalar lengths are rejected before any slice is formed.
     unsafe {
         for (bad, code) in [
-            (CaptureInput { abi_minor: 5, ..d }, VERSION),
+            (CaptureInput { abi_minor: 6, ..d }, VERSION),
             (
                 CaptureInput {
                     struct_size: 0,

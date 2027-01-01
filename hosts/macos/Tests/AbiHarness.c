@@ -229,9 +229,9 @@ static void editor(CaptureSession *s) {
 }
 
 int main(void) {
-    assert(capture_api_version() == 65540);
+    assert(capture_api_version() == 65541);
     CaptureSession *s = NULL;
-    assert(capture_session_new(1, 5, 48, &s) == SP_VERSION && !s);
+    assert(capture_session_new(1, 6, 48, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 47, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 48, &s) == SP_OK && s);
     CaptureToken *t = NULL;

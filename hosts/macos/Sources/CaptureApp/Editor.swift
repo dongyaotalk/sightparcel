@@ -343,6 +343,13 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         }, done: loaded)
     }
 
+    // Continue an inline annotation document that already lives on the worker.
+    func startExisting(undoCount: Int, redoCount: Int) {
+        self.undoCount = max(0, min(256, undoCount))
+        self.redoCount = max(0, min(256, redoCount))
+        run(nil, { bridge, t in try bridge.preview(t) }, done: loaded)
+    }
+
     func open(_ url: URL) {
         replacePinId = nil
         pinButton.applyContent(title: L10n.actionPin, shortcut: "⌘P")
