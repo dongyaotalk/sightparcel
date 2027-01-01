@@ -10,13 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let worker = CaptureWorker()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let menu = NSMenu()
-    private let status = NSMenuItem(title: "Ready", action: nil, keyEquivalent: "")
-    private let pinsSummary = NSMenuItem(title: "Pins: 0 open", action: nil, keyEquivalent: "")
-    private let showPinsItem = NSMenuItem(title: "Show Hidden Pins", action: nil, keyEquivalent: "")
-    private let hidePinsItem = NSMenuItem(title: "Hide All Pins", action: nil, keyEquivalent: "")
-    private let closePinsItem = NSMenuItem(title: "Close All Pins", action: nil, keyEquivalent: "")
-    private var doubleClickItems: [PinDoubleClickAction: NSMenuItem] = [:]
+    private let statusMenu = StatusMenuController()
     private var pinManager: PinManager!
     private var hotkey: Hotkey?
     private var monitor: Any?
@@ -44,19 +38,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             worker: worker,
             nextTicket: { [weak self] in self?.nextGeneration() },
             onStatus: { [weak self] text in
-                self?.status.title = text
-                self?.item.button?.toolTip = "SightParcel · \(text)"
+                self?.updateTooltip(text)
             },
             onError: { [weak self] error in
                 guard let self else { return }
-                self.status.title = error.localizedDescription
-                self.item.button?.toolTip = "SightParcel · \(self.status.title)"
+                self.statusMenu.setTransientIssue(error.localizedDescription)
+                self.updateTooltip(error.localizedDescription)
                 #if DEVICE_TRIALS
                 if self.probe != nil { return }
                 #endif
                 if !self.quitting {
                     let alert = NSAlert()
-                    alert.messageText = "SightParcel"
+                    alert.messageText = L10n.appName
                     alert.informativeText = error.localizedDescription
                     alert.runModal()
                 }
@@ -64,62 +57,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onReedit: { [weak self] pinId, closePin in
                 self?.reeditPin(pinId, closePin: closePin)
             },
-            onCountChanged: { [weak self] in self?.refreshPinMenu() })
+            onCountChanged: { [weak self] in self?.refreshPinMenu() }
+        )
+
         if let url = Bundle.main.url(forResource: "SightParcelTemplate", withExtension: "svg"),
            let icon = NSImage(contentsOf: url), icon.isValid {
             icon.isTemplate = true
-            icon.accessibilityDescription = "SightParcel"
+            icon.accessibilityDescription = L10n.appName
             item.button?.image = icon
         } else {
-            item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "SightParcel")
+            item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: L10n.appName)
         }
-        item.button?.toolTip = "SightParcel"
-        menu.addItem(status)
-        menu.addItem(.separator())
-        let capture = menu.addItem(withTitle: "Capture Selection", action: #selector(fromMenu), keyEquivalent: "")
-        capture.target = self
-        menu.addItem(withTitle: "Open Editable Copy…", action: #selector(openCopy), keyEquivalent: "o").target = self
-        menu.addItem(withTitle: "Pin from Clipboard", action: #selector(pinClipboard), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Cancel Capture", action: #selector(cancel), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        pinsSummary.isEnabled = false
-        menu.addItem(pinsSummary)
-        showPinsItem.target = self
-        showPinsItem.action = #selector(showHiddenPins)
-        hidePinsItem.target = self
-        hidePinsItem.action = #selector(hideAllPins)
-        closePinsItem.target = self
-        closePinsItem.action = #selector(closeAllPins)
-        menu.addItem(showPinsItem)
-        menu.addItem(hidePinsItem)
-        menu.addItem(closePinsItem)
-        let dcParent = NSMenuItem(title: "Double-Click Pin", action: nil, keyEquivalent: "")
-        let dcMenu = NSMenu()
-        for (action, title) in [(PinDoubleClickAction.close, "Close Pin"),
-                                (.reEdit, "Re-edit…"),
-                                (.resetZoom, "Reset 1:1")] {
-            let entry = NSMenuItem(title: title, action: #selector(selectDoubleClick(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = action.rawValue
-            dcMenu.addItem(entry)
-            doubleClickItems[action] = entry
+        item.button?.toolTip = L10n.appName
+
+        statusMenu.onStartCapture = { [weak self] in self?.trigger(hotkey: false) }
+        statusMenu.onCancelCapture = { [weak self] in self?.cancel() }
+        statusMenu.onReturnToEditor = { [weak self] in self?.bringEditorToFront() }
+        statusMenu.onOpenEditableCopy = { [weak self] in self?.openCopy() }
+        statusMenu.onPinClipboard = { [weak self] in self?.pinClipboard() }
+        statusMenu.onShowAllPins = { [weak self] in self?.showHiddenPins() }
+        statusMenu.onHideAllPins = { [weak self] in self?.hideAllPins() }
+        statusMenu.onCloseAllPins = { [weak self] in self?.closeAllPins() }
+        statusMenu.onSelectDoubleClick = { [weak self] action in
+            self?.pinManager.doubleClickAction = action
+            self?.refreshPinMenu()
         }
-        dcParent.submenu = dcMenu
-        menu.addItem(dcParent)
+        statusMenu.onAbout = { [weak self] in self?.showAbout() }
+        statusMenu.onQuit = { NSApp.terminate(nil) }
+        statusMenu.onWillOpenRefresh = { [weak self] in
+            guard let self else { return }
+            if self.statusMenu.permissionIssue && Permissions.allowed {
+                self.statusMenu.setPermissionIssue(false)
+            }
+            if let editor = self.editor {
+                self.statusMenu.setPhase(.editing(unsaved: editor.isDocumentEdited))
+            }
+        }
+
         refreshPinMenu()
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit SightParcel", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        item.menu = menu
+        item.menu = statusMenu.menu
+
         hotkey = Hotkey { [weak self] in self?.trigger(hotkey: true) }
-        if hotkey == nil { status.title = "Shortcut unavailable · use the menu" }
-        else { capture.title += "     ⌃⌥S" }
+        statusMenu.setHotkeyActive(hotkey != nil)
+        if hotkey == nil {
+            updateTooltip(L10n.issueHotkeyUnavailable)
+        }
+
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, busy, editor == nil, overlay == nil, event.keyCode == 53 else { return event }
             cancel()
             return nil
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(topologyChanged),
-            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(topologyChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil
+        )
         #if DEVICE_TRIALS
         probe = DeviceProbe(hotkey: hotkey != nil)
         probe?.openEditor = { [weak self] url in
@@ -134,8 +126,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         probe?.worker = worker
         probe?.nextTicket = { [weak self] in self?.nextGeneration() }
         probe?.bumpEpoch = { [weak self] in self?.topologyChanged() }
-        probe?.start(menu: menu, cancel: { [weak self] in self?.cancel() })
+        probe?.start(menu: statusMenu.menu, cancel: { [weak self] in self?.cancel() })
         #endif
+    }
+
+    private func updateTooltip(_ detail: String?) {
+        if let detail, !detail.isEmpty, detail != L10n.statusReady {
+            item.button?.toolTip = "\(L10n.appName) · \(detail)"
+        } else {
+            item.button?.toolTip = L10n.appName
+        }
     }
 
     private func nextGeneration() -> (UInt64, UInt64)? {
@@ -145,35 +145,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshPinMenu() {
-        let open = pinManager.openCount
-        let hidden = pinManager.hiddenCount
-        pinsSummary.title = hidden > 0 ? "Pins: \(open) open (\(hidden) hidden)" : "Pins: \(open) open"
-        showPinsItem.isEnabled = hidden > 0
-        hidePinsItem.isEnabled = open > hidden
-        closePinsItem.isEnabled = open > 0
-        for (action, item) in doubleClickItems {
-            item.state = pinManager.doubleClickAction == action ? .on : .off
-        }
+        statusMenu.setPinCounts(PinMenuCounts(open: pinManager.openCount, hidden: pinManager.hiddenCount))
+        statusMenu.setDoubleClickAction(pinManager.doubleClickAction)
     }
 
-    @objc private func pinClipboard() {
+    private func bringEditorToFront() {
+        guard let editor else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        editor.makeKeyAndOrderFront(nil)
+    }
+
+    private func showAbout() {
+        NSApp.activate(ignoringOtherApps: true)
+        let version = (Bundle.main.object(forInfoDictionaryKey: "SightParcelVersion") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            ?? "0.1.0-preview.1"
+        let alert = NSAlert()
+        alert.messageText = L10n.appName
+        alert.informativeText = L10n.aboutBody(version: version)
+        alert.alertStyle = .informational
+        alert.runModal()
+    }
+
+    private func pinClipboard() {
         guard !quitting, let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        statusMenu.setTransientIssue(nil)
         pinManager.pinFromClipboard(on: screen)
     }
 
-    @objc private func showHiddenPins() { pinManager.showAll() }
-    @objc private func hideAllPins() { pinManager.hideAll() }
-    @objc private func closeAllPins() { pinManager.closeAll() }
-
-    @objc private func selectDoubleClick(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let action = PinDoubleClickAction(rawValue: raw) else { return }
-        pinManager.doubleClickAction = action
-        refreshPinMenu()
-    }
+    private func showHiddenPins() { pinManager.showAll() }
+    private func hideAllPins() { pinManager.hideAll() }
+    private func closeAllPins() { pinManager.closeAll() }
 
     private func reeditPin(_ pinId: UInt64, closePin: Bool) {
-        if let editor { editor.makeKeyAndOrderFront(nil); return }
+        if editor != nil { bringEditorToFront(); return }
         guard !busy, !starting, !quitting else { return }
         busy = true
         NSApp.activate(ignoringOtherApps: true)
@@ -186,11 +191,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if editor == nil { cancel() }
     }
 
-    @objc private func fromMenu() {
-        // Let the menu close before starting the snapshot.
-        DispatchQueue.main.async { self.trigger() }
-    }
-
     private func trigger(hotkey: Bool = false) {
         guard !busy, !starting, !quitting, generation < .max, epoch < .max else { return }
         #if DEVICE_TRIALS
@@ -199,10 +199,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         generation += 1
         let id = generation
         busy = true
+        statusMenu.clearIssues()
+        statusMenu.setPhase(.capturing(L10n.statusWaitingCapture))
+        updateTooltip(L10n.statusWaitingCapture)
         #if DEVICE_TRIALS
         probe.triggered(hotkey: hotkey)
         #endif
-        status.title = "Waiting for capture…"
         NSApp.activate(ignoringOtherApps: true)
         // A modal permission request can run a nested event loop. An Esc,
         // topology change or quit must also invalidate this pending attempt.
@@ -210,7 +212,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let granted = Permissions.requestIfNeeded { self.busy && !self.quitting && self.generation == id }
         starting = false
         guard busy, !quitting, generation == id else { return }
-        guard granted else { finish(ScreenError.permission); return }
+        guard granted else {
+            statusMenu.setPermissionIssue(true)
+            finish(ScreenError.permission)
+            return
+        }
+        statusMenu.setPermissionIssue(false)
         do {
             let currentTopology = try DisplayTopology.current()
             let source = try currentTopology.activeSingleDisplay(at: NSEvent.mouseLocation)
@@ -248,14 +255,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard busy, token === ticket, generation == token.generation,
               epoch == token.epoch, !quitting else { throw CaptureFailure(5) }
         try token.check()
-        guard Permissions.allowed else { throw ScreenError.permission }
+        guard Permissions.allowed else {
+            statusMenu.setPermissionIssue(true)
+            throw ScreenError.permission
+        }
         let currentTopology = try DisplayTopology.current()
         guard currentTopology == topology,
               let display,
               currentTopology.displays.contains(display.spec) else { throw ScreenError.display }
     }
 
-    private func show(_ result: Result<Frozen,Error>, _ source: Display, _ token: Ticket) {
+    private func show(_ result: Result<Frozen, Error>, _ source: Display, _ token: Ticket) {
         guard ticket === token, waitingForFrame else {
             #if DEVICE_TRIALS
             probe?.discarded()
@@ -270,7 +280,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             probe?.received(frozen)
             #endif
             frame = frozen
-            status.title = "Select a region"
+            statusMenu.setPhase(.capturing(L10n.statusSelecting))
+            updateTooltip(L10n.statusSelecting)
             let restorable: CGRect?
             if let saved = lastSelection, saved.topology == topology, saved.displaySpec == source.spec {
                 restorable = saved.pixels
@@ -316,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .rejected(let message):
                 // Keep frozen overlay and selection alive so the user can adjust margins and retry.
                 overlay?.showScrollNotice(message)
-                status.title = message
+                updateTooltip(message)
                 return
             case .ok(let validTarget):
                 regionTarget = validTarget
@@ -341,8 +352,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 isPermissionAllowed: { Permissions.allowed },
                 nextTicket: { [weak self] in self?.nextGeneration() },
                 onStatus: { [weak self] text in
-                    self?.status.title = text
-                    self?.item.button?.toolTip = "SightParcel · \(text)"
+                    self?.statusMenu.setPhase(.capturing(text))
+                    self?.updateTooltip(text)
                 },
                 onEdit: { [weak self] segTicket, assumed in
                     guard let self else { return }
@@ -353,6 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self else { return }
                     self.scrollController = nil
                     self.busy = false
+                    self.statusMenu.setPhase(.idle)
                     self.pinManager.createFromIngest(
                         segTicket,
                         screenOrigin: origin,
@@ -366,8 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.finish(err, message: msg)
                 }
             ) else {
-                finish(CaptureFailure(Int32(SP_INVALID)),
-                       message: "Leave margin outside the selection for scroll controls")
+                finish(CaptureFailure(Int32(SP_INVALID)), message: L10n.scrollLeaveMarginError)
                 return
             }
             scrollController = controller
@@ -384,7 +395,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay?.detach()
         overlay = nil
         frame = nil
-        status.title = "Preparing selection…"
+        statusMenu.setPhase(.capturing(L10n.statusPreparing))
+        updateTooltip(L10n.statusPreparing)
         // Empty the one-shot handoff before scheduling the UI callback. The
         // queue can still hold the completed job when the UI observes it.
         let assumed = frozen.assumedSRGB
@@ -454,8 +466,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 #endif
                 if let sampledText {
+                    self.statusMenu.setPhase(.committing)
                     try Clipboard.publishText(sampledText, ticket: token)
-                    self.finish(nil, message: "Copied \(sampledText)")
+                    self.finish(nil, message: L10n.statusCopiedColor(sampledText))
                     return
                 }
                 if destination == .edit {
@@ -469,6 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.topology = nil
                     self.display = nil
                     self.busy = false
+                    self.statusMenu.setPhase(.idle)
                     let scale = currentDisplay.map { CGFloat($0.size.width) / max(1, $0.frame.width) }
                         ?? (NSScreen.main?.backingScaleFactor ?? 2)
                     let origin: CGPoint
@@ -480,20 +494,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     } else {
                         origin = CGPoint(x: 80, y: 80)
                     }
-                    self.pinManager.createFromIngest(token, screenOrigin: origin,
-                                                     backingScale: scale, assumed: assumed) { pinResult in
+                    self.pinManager.createFromIngest(
+                        token, screenOrigin: origin,
+                        backingScale: scale, assumed: assumed
+                    ) { pinResult in
                         #if DEVICE_TRIALS
                         self.probe?.pinned(pinResult)
                         #endif
                     }
-                } else if destination == .save { self.choosePath(token) }
-                else { self.prepare(token, path: nil) }
+                } else if destination == .save {
+                    self.choosePath(token)
+                } else {
+                    self.prepare(token, path: nil)
+                }
             } catch { self.finish(error) }
         }
     }
 
-    @objc private func openCopy() {
-        if let editor { editor.makeKeyAndOrderFront(nil); return }
+    private func openCopy() {
+        if editor != nil { bringEditorToFront(); return }
         guard !busy, !starting, !quitting else { return }
         busy = true
         NSApp.activate(ignoringOtherApps: true)
@@ -503,7 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.canCreateDirectories = false
         panel.resolvesAliases = false
         panel.allowsMultipleSelection = false
-        panel.message = "Select a local, editable .capart folder."
+        panel.message = L10n.openEditableMessage
         picker = panel
         panel.begin { [weak self, weak panel] response in
             guard let self, let panel, self.picker === panel else { return }
@@ -514,18 +533,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentEditor() -> EditorWindow {
-        status.title = "Editing selection"
+        statusMenu.setPhase(.editing(unsaved: false))
+        updateTooltip(L10n.statusEditing)
         let window = EditorWindow(worker: worker, next: { [weak self] in
             self?.nextGeneration()
         }, finished: { [weak self] error in
             guard let self else { return }
             self.editor = nil
             self.busy = false
-            self.status.title = error?.localizedDescription ?? "Ready"
+            self.statusMenu.setPhase(.idle)
+            if let error {
+                self.statusMenu.setTransientIssue(error.localizedDescription)
+                self.updateTooltip(error.localizedDescription)
+            } else {
+                self.updateTooltip(nil)
+            }
             #if DEVICE_TRIALS
             self.probe?.editorClosed(error)
             #endif
         })
+        window.onEditedChanged = { [weak self] unsaved in
+            self?.statusMenu.setPhase(.editing(unsaved: unsaved))
+        }
         window.onPinned = { [weak self, weak window] snap, image, replaced in
             let scale = window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
             self?.pinManager.installFromEditor(snapshot: snap, image: image,
@@ -543,7 +572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "Selection.png"
         panel.canCreateDirectories = false
-        panel.message = "Choose a new name in a local folder. Existing files will not be replaced."
+        panel.message = L10n.savePngMessage
         picker = panel
         panel.begin { [weak self, weak panel] response in
             guard let self, self.ticket === token else { return }
@@ -570,20 +599,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 #endif
                 if let path {
+                    self.statusMenu.setPhase(.committing)
+                    self.updateTooltip(L10n.statusFinishing)
                     self.worker.enqueue({ try $0.save(token, to: path) }) { saved in
                         guard self.ticket === token else { return }
-                        do { try saved.get(); self.finish(nil, message: "Saved PNG") }
+                        do { try saved.get(); self.finish(nil, message: L10n.statusSavedPng) }
                         catch { self.finish(error) }
                     }
                 } else if let data {
+                    self.statusMenu.setPhase(.committing)
+                    self.updateTooltip(L10n.statusFinishing)
                     try Clipboard.publish(data, ticket: token)
-                    self.finish(nil, message: "Copied PNG")
+                    self.finish(nil, message: L10n.statusCopiedPng)
                 }
             } catch { self.finish(error) }
         }
     }
 
-    @objc private func cancel() {
+    private func cancel() {
         guard busy else { return }
         if let scrollController {
             scrollController.cancel()
@@ -594,18 +627,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         Permissions.cancelPrompt()
-        if let ticket, !ticket.cancel() { status.title = "Finishing…"; return }
-        finish(nil, message: "Cancelled")
+        if let ticket, !ticket.cancel() {
+            statusMenu.setPhase(.committing)
+            updateTooltip(L10n.statusFinishing)
+            return
+        }
+        finish(nil, message: L10n.statusCancelled)
     }
 
     private func retire(_ token: Ticket) {
         worker.submit { result in
             do { try result.get().end(token) }
-            catch { DispatchQueue.main.async { self.status.title = "Worker unavailable · reopen SightParcel" } }
+            catch {
+                DispatchQueue.main.async {
+                    self.statusMenu.setTransientIssue(L10n.statusWorkerUnavailable)
+                    self.updateTooltip(L10n.statusWorkerUnavailable)
+                }
+            }
         }
     }
 
-    private func finish(_ error: Error?, message: String = "Ready") {
+    private func finish(_ error: Error?, message: String = "") {
         busy = false
         waitingForFrame = false
         #if DEVICE_TRIALS
@@ -624,14 +666,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let activePanel = picker
         picker = nil
         activePanel?.cancel(nil)
-        status.title = error?.localizedDescription ?? message
-        item.button?.toolTip = "SightParcel · \(status.title)"
+        statusMenu.setPhase(.idle)
+        if let error {
+            if (error as? ScreenError) == .permission {
+                statusMenu.setPermissionIssue(true)
+            } else {
+                statusMenu.setTransientIssue(error.localizedDescription)
+            }
+            updateTooltip(error.localizedDescription)
+        } else {
+            updateTooltip(message.isEmpty ? nil : message)
+        }
         #if DEVICE_TRIALS
         if probe != nil { return }
         #endif
         if let error, !quitting {
             let alert = NSAlert()
-            alert.messageText = "SightParcel"
+            alert.messageText = L10n.appName
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }
@@ -663,7 +714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func replyToQuit(_ drained: NSNumber) {
         #if DEVICE_TRIALS
-        if probe != nil { print("drained \(drained.boolValue)") ; fflush(stdout) }
+        if probe != nil { print("drained \(drained.boolValue)"); fflush(stdout) }
         #endif
         NSApp.reply(toApplicationShouldTerminate: true)
     }

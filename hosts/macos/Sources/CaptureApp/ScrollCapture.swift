@@ -22,20 +22,20 @@ enum ScrollCapturePrecheck {
         usableFrame: CGRect? = nil
     ) -> ScrollPrecheckResult {
         guard display.spec.rotation == .r0 else {
-            return .rejected("Use an unrotated display for scrolling capture · 长截图仅支持未旋转显示器")
+            return .rejected(L10n.scrollRejectRotated)
         }
         guard let target = try? ScreenCapture.RegionTarget.make(
             display: display,
             selectionPixels: selectionPixels
         ) else {
-            return .rejected("Enlarge selection to at least 64 × 64 px (whole points) for scrolling · 请将选区调大至至少 64 × 64 像素后再按 S")
+            return .rejected(L10n.scrollRejectMinSize)
         }
         let screen = usableFrame ?? usableScreenFrame(for: display)
         let panel = ScrollControlPanel.panelSize
         let needV = Int(ceil(panel.height + 20))
         let needH = Int(ceil(panel.width + 20))
         guard ScrollControlPanel.placement(for: target.appKitScreenRect, within: screen) != nil else {
-            return .rejected("Leave at least \(needV) pt above/below (or \(needH) pt left/right) outside the selection for scroll controls, then retry S · 请在选区上下留出至少 \(needV) pt（或左右留出 \(needH) pt）空间安放控制条，调小选框后再按 S")
+            return .rejected(L10n.scrollRejectMargin(verticalPt: needV, horizontalPt: needH))
         }
         return .ok(target)
     }
@@ -97,18 +97,19 @@ final class ScrollControlPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     private let preview = NSImageView()
     private let indicator = NSTextField(labelWithString: "")
-    private let finishCopyButton: NSButton
-    private let savePngButton: NSButton
-    private let saveCapartButton: NSButton
-    private let editButton: NSButton
-    private let pinButton: NSButton
-    private let stopButton: NSButton
+    private let finishCopyButton: ToolbarActionButton
+    private let savePngButton: ToolbarActionButton
+    private let saveCapartButton: ToolbarActionButton
+    private let editButton: ToolbarActionButton
+    private let pinButton: ToolbarActionButton
+    private let stopButton: ToolbarActionButton
+    private let surface: AdaptiveSurfaceView
     private var onAction: ((ScrollOutputAction) -> Void)?
     private var onCancel: (() -> Void)?
 
     static let panelSize = CGSize(width: 748, height: 56)
 
-    var cancelButtonTitle: String { stopButton.title }
+    var cancelButtonTitle: String { stopButton.baseLabel }
     var statusText: String { indicator.stringValue }
 
     // Choose a placement strictly disjoint from selectionScreenRect inside screenFrame.
@@ -154,12 +155,13 @@ final class ScrollControlPanel: NSPanel {
         }
         self.onAction = onAction
         self.onCancel = onCancel
-        finishCopyButton = NSButton(title: "Copy", target: nil, action: nil)
-        savePngButton = NSButton(title: "Save PNG…", target: nil, action: nil)
-        saveCapartButton = NSButton(title: "Save .capart…", target: nil, action: nil)
-        editButton = NSButton(title: "Edit", target: nil, action: nil)
-        pinButton = NSButton(title: "Pin", target: nil, action: nil)
-        stopButton = NSButton(title: "取消长截图", target: nil, action: nil)
+        finishCopyButton = ToolbarActionButton(id: "scroll.copy", icon: .copy, title: L10n.actionCopy, showTitle: true, role: .primaryCopy, target: nil, action: nil)
+        savePngButton = ToolbarActionButton(id: "scroll.savePng", icon: .savePng, title: L10n.actionSavePng, showTitle: true, target: nil, action: nil)
+        saveCapartButton = ToolbarActionButton(id: "scroll.saveCapart", icon: .editableCopy, title: L10n.scrollActionSaveCapart, showTitle: true, target: nil, action: nil)
+        editButton = ToolbarActionButton(id: "scroll.edit", icon: .annotate, title: L10n.actionAnnotate, showTitle: true, target: nil, action: nil)
+        pinButton = ToolbarActionButton(id: "scroll.pin", icon: .pin, title: L10n.actionPin, showTitle: true, target: nil, action: nil)
+        stopButton = ToolbarActionButton(id: "scroll.cancel", icon: .cancelScroll, title: L10n.scrollCancelButton, showTitle: true, shortcut: "Esc", role: .cancelAction, target: nil, action: nil)
+        surface = AdaptiveSurfaceView(frame: CGRect(origin: .zero, size: rect.size))
         super.init(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         isFloatingPanel = true
@@ -183,8 +185,9 @@ final class ScrollControlPanel: NSPanel {
         pinButton.action = #selector(pinClicked)
         stopButton.target = self
         stopButton.action = #selector(stopClicked)
-        stopButton.toolTip = "取消长截图并放弃本次尚未保存的拼接内容 · Cancel scrolling capture and discard unsaved content"
-        stopButton.setAccessibilityLabel("取消长截图，放弃未保存内容")
+        stopButton.toolTip = L10n.tooltip(L10n.scrollCancelButton, shortcut: "Esc", reason: L10n.scrollCancelTooltip)
+        stopButton.setAccessibilityLabel(L10n.scrollCancelAccessibility)
+        stopButton.setAccessibilityHelp(L10n.scrollCancelTooltip)
 
         indicator.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         indicator.textColor = .labelColor
@@ -192,33 +195,32 @@ final class ScrollControlPanel: NSPanel {
         indicator.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         indicator.setContentHuggingPriority(.defaultLow, for: .horizontal)
         indicator.maximumNumberOfLines = 2
-        indicator.stringValue = "● Scroll · Starting…\n取消长截图会放弃未保存内容"
+        indicator.stringValue = L10n.scrollStartingStatus
 
         preview.imageScaling = .scaleProportionallyUpOrDown
         preview.widthAnchor.constraint(equalToConstant: 52).isActive = true
         preview.heightAnchor.constraint(equalToConstant: 39).isActive = true
-        preview.setAccessibilityLabel("Stitched preview")
+        preview.setAccessibilityLabel(L10n.scrollPreviewAccessibility)
         stopButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         let stack = NSStackView(views: [
             preview, indicator,
-            finishCopyButton,
-            savePngButton,
-            saveCapartButton,
-            editButton,
-            pinButton,
+            ToolbarDividerView(),
+            editButton, pinButton,
+            ToolbarDividerView(),
+            saveCapartButton, savePngButton, finishCopyButton,
+            ToolbarDividerView(),
             stopButton,
         ])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        stack.wantsLayer = true
-        stack.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor
-        stack.layer?.cornerRadius = 10
-        stack.layer?.borderWidth = 1
-        stack.layer?.borderColor = NSColor(srgbRed: 0.06, green: 0.73, blue: 0.51, alpha: 0.85).cgColor
+        surface.cornerRadius = 11
+        surface.borderAccent = NSColor(srgbRed: 0.06, green: 0.73, blue: 0.51, alpha: 0.85)
         stack.frame = CGRect(origin: .zero, size: rect.size)
-        contentView = stack
+        stack.autoresizingMask = [.width, .height]
+        surface.addSubview(stack)
+        contentView = surface
     }
 
     func updatePreview(_ data: Data) {
@@ -231,18 +233,24 @@ final class ScrollControlPanel: NSPanel {
     }
 
     func update(frames: Int, width: Int, height: Int, segments: Int, assumed: Bool) {
-        let segText = segments > 0 ? " · +\(segments) seg" : ""
-        indicator.stringValue = "● Scroll down · \(width)×\(height)\n"
-            + (assumed ? "Assuming sRGB" : "\(frames)f") + segText + " · 取消放弃未保存内容"
+        indicator.stringValue = L10n.scrollProgressStatus(
+            frames: frames, width: width, height: height, segments: segments, assumed: assumed
+        )
     }
 
     func showSaving() {
-        indicator.stringValue = "Finishing…"
+        indicator.stringValue = L10n.statusFinishing
     }
 
     func setControlsEnabled(_ enabled: Bool, single: Bool = true) {
         for btn in [finishCopyButton, savePngButton, saveCapartButton, editButton, pinButton] {
-            btn.isEnabled = enabled && (single || btn === savePngButton || btn === saveCapartButton)
+            let allowed = enabled && (single || btn === savePngButton || btn === saveCapartButton)
+            btn.isEnabled = allowed
+            if !allowed && enabled && !single {
+                btn.applyContent(title: btn.baseLabel, reason: L10n.scrollSplitUseSave)
+            } else {
+                btn.applyContent(title: btn.baseLabel)
+            }
         }
     }
 
@@ -352,7 +360,7 @@ final class ScrollCaptureController {
 
     func start(maxSegmentRows: UInt32 = 0) {
         guard !active, let (gen, ep) = nextTicket() else {
-            teardown(error: CaptureFailure(Int32(SP_BUSY)), message: "Scroll unavailable")
+            teardown(error: CaptureFailure(Int32(SP_BUSY)), message: L10n.scrollUnavailable)
             return
         }
         active = true
@@ -362,7 +370,7 @@ final class ScrollCaptureController {
         borderPanel?.orderFrontRegardless()
         controlPanel?.setControlsEnabled(false)
         controlPanel?.orderFrontRegardless()
-        onStatus("Scrolling capture starting…")
+        onStatus(L10n.statusScrolling)
 
         let excluded: Set<Int> = Set([
             borderPanel?.windowNumber,
@@ -377,7 +385,7 @@ final class ScrollCaptureController {
             let elapsed = ProcessInfo.processInfo.systemUptime - self.lastMotionTime
             if elapsed >= (self.startedStitch ? Self.maxIdleSeconds : 8) ||
                 self.controlPanel?.isVisible != true || self.borderPanel?.isVisible != true {
-                self.teardown(error: ScreenError.frame, message: "Stopped without output")
+                self.teardown(error: ScreenError.frame, message: L10n.scrollStoppedNoOutput)
             }
         }
         worker.enqueue({ try $0.begin(gen, epoch: ep) }) { res in
@@ -434,7 +442,7 @@ final class ScrollCaptureController {
     private func tickSample(maxSegmentRows: UInt32) {
         guard active, !finishing, !sampling, !samplingPaused, let ticket = scrollTicket, let stream else { return }
         if sampleTicks >= Self.maxSampleTicks || ProcessInfo.processInfo.systemUptime - lastMotionTime >= Self.maxIdleSeconds {
-            teardown(error: CaptureFailure(Int32(SP_LIMIT)), message: "Scroll limit reached")
+            teardown(error: CaptureFailure(Int32(SP_LIMIT)), message: L10n.scrollLimitReached)
             return
         }
         guard controlPanel?.isVisible == true, borderPanel?.isVisible == true else {
@@ -524,7 +532,11 @@ final class ScrollCaptureController {
                                 height: progress.activeHeight,
                                 segments: progress.completedSegments, assumed: self.assumedSRGB
                             )
-                            self.onStatus("Scrolling · \(progress.framesMerged) frames · \(progress.activeWidth)×\(progress.activeHeight) px")
+                            self.onStatus(L10n.scrollRunningSummary(
+                                frames: progress.framesMerged,
+                                width: progress.activeWidth,
+                                height: progress.activeHeight
+                            ))
                             if progress.step == .unchanged {
                                 self.consecutiveUnchanged += 1
                                 self.currentInterval = self.consecutiveUnchanged >= Self.idleThreshold
@@ -580,7 +592,7 @@ final class ScrollCaptureController {
             return
         }
         guard isPermissionAllowed(), (try? DisplayTopology.current()) == topology else {
-            teardown(error: ScreenError.display, message: "Display changed")
+            teardown(error: ScreenError.display, message: L10n.scrollDisplayChanged)
             return
         }
         controlPanel?.setControlsEnabled(false)
@@ -607,7 +619,7 @@ final class ScrollCaptureController {
         borderPanel?.detach()
         borderPanel = nil
         controlPanel?.showSaving()
-        onStatus("Finalizing scrolling capture…")
+        onStatus(L10n.scrollFinalizing)
 
         worker.enqueue({ bridge -> ScrollProgress in
             defer { _ = try? bridge.end(ticket) }
@@ -619,12 +631,12 @@ final class ScrollCaptureController {
                 let finalInfo = try res.get()
                 let totalSegments = finalInfo.completedSegments
                 guard totalSegments >= 1 else {
-                    self.teardown(error: CaptureFailure(Int32(SP_STALE)), message: "No stitched segment")
+                    self.teardown(error: CaptureFailure(Int32(SP_STALE)), message: L10n.scrollNoSegment)
                     return
                 }
                 self.total = totalSegments
                 guard totalSegments == 1 || action == .savePng || action == .saveCapart else {
-                    self.teardown(error: CaptureFailure(Int32(SP_LIMIT)), message: "Use Save for split captures")
+                    self.teardown(error: CaptureFailure(Int32(SP_LIMIT)), message: L10n.scrollSplitUseSave)
                     return
                 }
                 if let directURL {
@@ -650,15 +662,11 @@ final class ScrollCaptureController {
         let panel = NSSavePanel()
         if isCapart {
             panel.nameFieldStringValue = "ScrollCapture.capart"
-            panel.message = totalSegments > 1
-                ? "Choose a new base name. \(totalSegments) segments will be written as separate .capart folders."
-                : "Choose a new .capart folder name in a local directory."
+            panel.message = L10n.scrollSaveMessage(isCapart: true, totalSegments: totalSegments)
         } else {
             panel.allowedContentTypes = [.png]
             panel.nameFieldStringValue = "ScrollCapture.png"
-            panel.message = totalSegments > 1
-                ? "Choose a new base name. \(totalSegments) segments will be written as separate PNG files."
-                : "Choose a new PNG name in a local directory. Existing files will not be replaced."
+            panel.message = L10n.scrollSaveMessage(isCapart: false, totalSegments: totalSegments)
         }
         panel.canCreateDirectories = false
         picker = panel
@@ -687,7 +695,7 @@ final class ScrollCaptureController {
 
     private func commitSegments(action: ScrollOutputAction, baseURL: URL?) {
         guard active, !cancelled, let (gen, ep) = nextTicket() else {
-            teardown(error: nil, message: "Cancelled")
+            teardown(error: nil, message: L10n.statusCancelled)
             return
         }
         // Hand the token to the UI before starting preparation or publication.
@@ -698,7 +706,7 @@ final class ScrollCaptureController {
                 let ticket = try res.get()
                 self.segmentTicket = ticket
                 if self.cancelled {
-                    self.teardown(error: nil, message: "Cancelled")
+                    self.teardown(error: nil, message: L10n.statusCancelled)
                     return
                 }
                 self.publish(action, baseURL, ticket)
@@ -742,13 +750,13 @@ final class ScrollCaptureController {
                     if self.committed < self.total && !self.cancelled {
                         self.commitSegments(action: action, baseURL: baseURL)
                     } else {
-                        self.teardown(error: nil, message: "Saved \(self.committed) stitched segment(s)")
+                        self.teardown(error: nil, message: L10n.scrollSavedSegments(self.committed))
                     }
                 case .copy:
                     guard !self.cancelled, let png else { self.cancel(); return }
                     try Clipboard.publish(png, ticket: ticket)
                     self.committed = 1
-                    self.teardown(error: nil, message: "Copied stitched PNG")
+                    self.teardown(error: nil, message: L10n.scrollCopiedPng)
                 case .edit, .pin:
                     guard !self.cancelled else { self.cancel(); return }
                     self.active = false
@@ -764,7 +772,7 @@ final class ScrollCaptureController {
                 }
             } catch {
                 let aborted = self.cancelled && (error as? CaptureFailure)?.code == Int32(SP_CANCELLED)
-                self.teardown(error: aborted ? nil : error, message: aborted ? "Cancelled" : error.localizedDescription)
+                self.teardown(error: aborted ? nil : error, message: aborted ? L10n.statusCancelled : error.localizedDescription)
             }
         }
     }
@@ -776,7 +784,7 @@ final class ScrollCaptureController {
             segmentTicket?.cancel()
             return
         }
-        teardown(error: nil, message: "Cancelled")
+        teardown(error: nil, message: L10n.statusCancelled)
     }
 
     private func teardown(error: Error?, message: String) {
@@ -797,9 +805,8 @@ final class ScrollCaptureController {
         segmentTicket = nil
         worker.submit { _ = try? $0.get().scrollClose() }
         if total > 1 && committed < total {
-            let saved = committed == 0 ? "None saved" : "Saved parts 1–\(committed)"
-            let reason = error?.localizedDescription ?? "Cancelled"
-            let summary = "\(saved). Parts \(committed + 1)–\(total) not saved. \(reason)"
+            let reason = error?.localizedDescription ?? L10n.statusCancelled
+            let summary = L10n.scrollPartialSaveSummary(committed: committed, total: total, reason: reason)
             onComplete(NSError(domain: "SightParcel.Scroll", code: 1,
                                userInfo: [NSLocalizedDescriptionKey: summary]), summary)
         } else {

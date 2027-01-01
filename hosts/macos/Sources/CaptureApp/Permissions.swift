@@ -16,10 +16,10 @@ enum Permissions {
     static func requestIfNeeded(stillCurrent: () -> Bool = { true }) -> Bool {
         if allowed { return true }
         let alert = NSAlert()
-        alert.messageText = "Allow screen capture?"
-        alert.informativeText = "SightParcel freezes one display after you start a capture. Only the selection you choose is copied or saved. Nothing is uploaded."
-        alert.addButton(withTitle: "Continue")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = L10n.permissionTitle
+        alert.informativeText = L10n.permissionMessage
+        alert.addButton(withTitle: L10n.permissionContinue)
+        alert.addButton(withTitle: L10n.permissionCancel)
         prompt = alert.window
         let response = alert.runModal()
         prompt = nil

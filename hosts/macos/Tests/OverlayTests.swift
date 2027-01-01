@@ -487,7 +487,7 @@ private func ux01Section22CAndEdgeCaseTests() throws {
 
         // Nearly full-screen selection: toolbar enters draggable fallback mode and can be moved out of the way.
         dragSelection(view, from: CGPoint(x: 0, y: 0), to: CGPoint(x: 1280, y: 720))
-        precondition(view.toolbarIsDraggable)
+        precondition(view.toolbarIsDraggable && view.toolbarDensity == .compactDraggable)
         let beforeBar = view.toolbarFrame!
         view.mouseDown(with: mouse(.leftMouseDown, at: CGPoint(x: beforeBar.minX + 6, y: beforeBar.midY)))
         view.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: beforeBar.minX + 86, y: beforeBar.midY + 90)))

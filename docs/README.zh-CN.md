@@ -14,7 +14,9 @@
 
 选好区域后按 **S** 或点击 **Scroll**；若四周空间不足以放置控制条，选区遮罩会原地保留并提示缩小选区，调小后可直接再按 **S** 无需重截。点击目标文档，缓慢向下滚动，观察缩略图和高度变化。完成后选 **Copy** 复制、**Save PNG…** 保存图片、**Save .capart…** 保存可编辑文件，或选 **Edit** 标注、**Pin** 贴图。点 **取消长截图** 会放弃未保存内容并退出。
 
-[长截图](decisions/0012-bounded-stitch.md) 是 Phase A 之后新增的开发功能，适用于单屏静态文档。重复纹理、内容变化、反向滚动或跨度太大时可能停止。分段后请按编号保存，各段从完整视口开始，相邻段可能重叠。已保存的部分会保留。详见 [T10 Intel Mac 实测记录](development/acceptance.md#t10-macos-scrolling-capture) 与 [UX01 选区交互验证记录](development/acceptance.md#ux01-macos-selection-controls-quick-pin-and-scroll-precheck)。
+[长截图](decisions/0012-bounded-stitch.md) 是 Phase A 之后新增的开发功能，适用于单屏静态文档。重复纹理、内容变化、反向滚动或跨度太大时可能停止。分段后请按编号保存，各段从完整视口开始，相邻段可能重叠。已保存的部分会保留。详见 [T10 Intel Mac 实测记录](development/acceptance.md#t10-macos-scrolling-capture)、[UX01 选区交互验证记录](development/acceptance.md#ux01-macos-selection-controls-quick-pin-and-scroll-precheck)与 [UX02 菜单、工具栏和辅助功能验证记录](development/acceptance.md#ux02-macos-status-menu-adaptive-toolbar-localization-and-accessibility)。
+
+UX02 使用原生 AppKit 整理已有状态栏菜单和选区动作，根据空间调整工具栏，并按系统语言显示简体中文或英文。截图和输出契约保持不变，原位标注仍由后续任务处理。详见[决策 0014](decisions/0014-macos-capture-toolbar.md)。
 
 ## 原版合成 macOS 预览画面
 

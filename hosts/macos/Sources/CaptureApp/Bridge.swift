@@ -5,27 +5,7 @@ struct CaptureFailure: LocalizedError {
     init(_ code: Int32) { self.code = code }
 
     var errorDescription: String? {
-        switch Int(code) {
-        case SP_CANCELLED: return "Capture cancelled."
-        case SP_STALE: return "This selection is no longer current."
-        case SP_CLEARED: return "Copy failed after the clipboard was cleared."
-        case SP_LIMIT: return "Memory or drawing limit reached. Try a smaller area or a shorter stroke."
-        case SP_EXISTS: return "The file already exists. Choose a new name."
-        case SP_INVALID: return "Check the drawing or path. Save outside existing .capart folders."
-        case SP_CODEC: return "This image or editable copy is damaged or unsupported."
-        case SP_IO: return "Check access and choose a local folder that supports new files."
-        case SP_BUSY: return "Finish the current capture first."
-        case SP_PANIC: return "The capture worker stopped. Quit and reopen SightParcel."
-        case SP_COLOR: return "Exact HEX/RGB sampling requires an opaque, verified sRGB or converted SDR pixel."
-        case SP_RESAMPLE: return "Mixed-scale displays require explicit nearest-neighbor resampling."
-        case SP_TIMING: return "Cross-display timestamps could not prove a synchronized snapshot. Select within one display."
-        case SP_STITCH_NO_OVERLAP: return "Scrolling stopped: no valid vertical overlap found (scroll more slowly)."
-        case SP_STITCH_AMBIGUOUS: return "Scrolling stopped: repeated pattern produced ambiguous overlap."
-        case SP_STITCH_REVERSE: return "Scrolling stopped: upward scrolling is unsupported; scroll downward only."
-        case SP_STITCH_LOW_CONFIDENCE: return "Scrolling stopped: overlap pixels changed (animation or tearing detected)."
-        case SP_STITCH_FLAT: return "Scrolling stopped: region lacks enough distinct rows to verify offset."
-        default: return "The capture could not be processed (code \(code))."
-        }
+        L10n.ffiError(code)
     }
 }
 

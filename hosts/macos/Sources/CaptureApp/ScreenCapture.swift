@@ -7,10 +7,10 @@ enum ScreenError: LocalizedError {
     case display, frame, color, permission
     var errorDescription: String? {
         switch self {
-        case .display: return "Use an unrotated display. Start again after any display change."
-        case .frame: return "Unable to freeze this display. Check Screen Recording access and try again."
-        case .color: return "This color space or pixel format is unsupported. Use an SDR display."
-        case .permission: return "Allow SightParcel in System Settings → Privacy & Security → Screen & System Audio Recording. Reopen the app if necessary."
+        case .display: return L10n.errorDisplay
+        case .frame: return L10n.errorFrame
+        case .color: return L10n.errorColor
+        case .permission: return L10n.errorPermission
         }
     }
 }
