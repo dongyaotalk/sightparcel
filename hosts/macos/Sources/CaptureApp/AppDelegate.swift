@@ -2,6 +2,12 @@ import AppKit
 import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private struct SavedSelection {
+        let pixels: CGRect
+        let displaySpec: HostDisplaySpec
+        let topology: DisplayTopology
+    }
+
     private let worker = CaptureWorker()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
@@ -19,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var display: Display?
     private var frame: Frozen?
     private var overlay: Overlay?
+    private var lastSelection: SavedSelection?
     private var scrollController: ScrollCaptureController?
     private var editor: EditorWindow?
     private var picker: NSSavePanel?
@@ -107,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if hotkey == nil { status.title = "Shortcut unavailable · use the menu" }
         else { capture.title += "     ⌃⌥S" }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, busy, editor == nil, event.keyCode == 53 else { return event }
+            guard let self, busy, editor == nil, overlay == nil, event.keyCode == 53 else { return event }
             cancel()
             return nil
         }
@@ -175,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func topologyChanged() {
         if epoch < .max { epoch += 1 }
+        lastSelection = nil
         if editor == nil { cancel() }
     }
 
@@ -263,9 +271,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             #endif
             frame = frozen
             status.title = "Select a region"
-            overlay = Overlay(display: source, frozen: frozen, confirm: { [weak self] rect, destination in
-                self?.select(rect, destination, token)
-            }, cancel: { [weak self] in self?.cancel() })
+            let restorable: CGRect?
+            if let saved = lastSelection, saved.topology == topology, saved.displaySpec == source.spec {
+                restorable = saved.pixels
+            } else {
+                restorable = nil
+            }
+            overlay = Overlay(
+                display: source,
+                frozen: frozen,
+                restorablePixels: restorable,
+                scrollPrecheck: { [weak self] px in
+                    guard let self, let currentDisplay = self.display else {
+                        return ScreenError.display.localizedDescription
+                    }
+                    if case .rejected(let message) = ScrollCapturePrecheck.validate(
+                        selectionPixels: px,
+                        display: currentDisplay
+                    ) {
+                        return message
+                    }
+                    return nil
+                },
+                confirm: { [weak self] rect, destination in
+                    self?.select(rect, destination, token)
+                },
+                cancel: { [weak self] in self?.cancel() }
+            )
             #if DEVICE_TRIALS
             if let overlay { probe?.presented(overlay) }
             #endif
@@ -274,71 +306,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func select(_ rect: CGRect, _ destination: Destination, _ token: Ticket) {
         guard ticket === token, let frozen = frame else { return }
-        #if DEVICE_TRIALS
-        probe?.confirmed()
-        #endif
-        overlay?.detach()
-        overlay = nil
-        frame = nil
         if destination == .scroll {
             guard let currentDisplay = display, let currentTopology = topology else {
                 finish(ScreenError.display)
                 return
             }
+            let regionTarget: ScreenCapture.RegionTarget
+            switch ScrollCapturePrecheck.validate(selectionPixels: rect, display: currentDisplay) {
+            case .rejected(let message):
+                // Keep frozen overlay and selection alive so the user can adjust margins and retry.
+                overlay?.showScrollNotice(message)
+                status.title = message
+                return
+            case .ok(let validTarget):
+                regionTarget = validTarget
+            }
+            lastSelection = SavedSelection(pixels: rect, displaySpec: currentDisplay.spec, topology: currentTopology)
+            #if DEVICE_TRIALS
+            probe?.confirmed()
+            #endif
+            overlay?.detach()
+            overlay = nil
+            frame = nil
             // Drop full frozen frame and retire the initial selection ticket immediately
             // before launching region-only bounded scrolling capture.
             retire(token)
             ticket = nil
             topology = nil
             display = nil
-            do {
-                let regionTarget = try ScreenCapture.RegionTarget.make(
-                    display: currentDisplay,
-                    selectionPixels: rect
-                )
-                guard let controller = ScrollCaptureController(
-                    target: regionTarget,
-                    topology: currentTopology,
-                    worker: worker,
-                    isPermissionAllowed: { Permissions.allowed },
-                    nextTicket: { [weak self] in self?.nextGeneration() },
-                    onStatus: { [weak self] text in
-                        self?.status.title = text
-                        self?.item.button?.toolTip = "SightParcel · \(text)"
-                    },
-                    onEdit: { [weak self] segTicket, assumed in
-                        guard let self else { return }
-                        self.scrollController = nil
-                        self.presentEditor().start(segTicket, assumed: assumed)
-                    },
-                    onPin: { [weak self] segTicket, origin, scale, assumed in
-                        guard let self else { return }
-                        self.scrollController = nil
-                        self.busy = false
-                        self.pinManager.createFromIngest(
-                            segTicket,
-                            screenOrigin: origin,
-                            backingScale: scale,
-                            assumed: assumed
-                        ) { _ in }
-                    },
-                    onComplete: { [weak self] err, msg in
-                        guard let self else { return }
-                        self.scrollController = nil
-                        self.finish(err, message: msg)
-                    }
-                ) else {
-                    finish(CaptureFailure(Int32(SP_INVALID)),
-                           message: "Leave margin outside the selection for the visible Stop control")
-                    return
+            guard let controller = ScrollCaptureController(
+                target: regionTarget,
+                topology: currentTopology,
+                worker: worker,
+                isPermissionAllowed: { Permissions.allowed },
+                nextTicket: { [weak self] in self?.nextGeneration() },
+                onStatus: { [weak self] text in
+                    self?.status.title = text
+                    self?.item.button?.toolTip = "SightParcel · \(text)"
+                },
+                onEdit: { [weak self] segTicket, assumed in
+                    guard let self else { return }
+                    self.scrollController = nil
+                    self.presentEditor().start(segTicket, assumed: assumed)
+                },
+                onPin: { [weak self] segTicket, origin, scale, assumed in
+                    guard let self else { return }
+                    self.scrollController = nil
+                    self.busy = false
+                    self.pinManager.createFromIngest(
+                        segTicket,
+                        screenOrigin: origin,
+                        backingScale: scale,
+                        assumed: assumed
+                    ) { _ in }
+                },
+                onComplete: { [weak self] err, msg in
+                    guard let self else { return }
+                    self.scrollController = nil
+                    self.finish(err, message: msg)
                 }
-                scrollController = controller
-                controller.start()
-            } catch {
-                finish(error)
+            ) else {
+                finish(CaptureFailure(Int32(SP_INVALID)),
+                       message: "Leave margin outside the selection for scroll controls")
+                return
             }
+            scrollController = controller
+            controller.start()
             return
         }
+        if destination != .copyHex && destination != .copyRgb,
+           let currentDisplay = display, let currentTopology = topology {
+            lastSelection = SavedSelection(pixels: rect, displaySpec: currentDisplay.spec, topology: currentTopology)
+        }
+        #if DEVICE_TRIALS
+        probe?.confirmed()
+        #endif
+        overlay?.detach()
+        overlay = nil
+        frame = nil
         status.title = "Preparing selection…"
         // Empty the one-shot handoff before scheduling the UI callback. The
         // queue can still hold the completed job when the UI observes it.

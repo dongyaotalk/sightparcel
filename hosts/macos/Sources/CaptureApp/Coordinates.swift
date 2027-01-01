@@ -1,5 +1,15 @@
 import CoreGraphics
 
+enum SelectionHandle: CaseIterable, Equatable {
+    case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+
+    var hasWest: Bool { self == .topLeft || self == .left || self == .bottomLeft }
+    var hasEast: Bool { self == .topRight || self == .right || self == .bottomRight }
+    var hasNorth: Bool { self == .topLeft || self == .top || self == .topRight }
+    var hasSouth: Bool { self == .bottomLeft || self == .bottom || self == .bottomRight }
+    var isCorner: Bool { (hasWest || hasEast) && (hasNorth || hasSouth) }
+}
+
 struct PixelSize: Equatable {
     let width: Int
     let height: Int
@@ -27,6 +37,99 @@ struct PixelSize: Equatable {
         let bottom = min(CGFloat(height), ceil((view.height - clipped.minY) * sy))
         guard right > left, bottom > top else { return nil }
         return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+
+    // Validate and clamp a top-left integral pixel box into [0, width) x [0, height).
+    func clampPixels(_ rect: CGRect) -> CGRect? {
+        guard rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite,
+              !rect.isNull, !rect.isEmpty else { return nil }
+        let s = rect.standardized
+        guard s.integral == s else { return nil }
+        let clipped = s.intersection(CGRect(x: 0, y: 0, width: width, height: height))
+        guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return nil }
+        return clipped
+    }
+
+    // Exact inverse of selection(_:in:) for integral top-left pixel rectangles -> unflipped AppKit points.
+    func viewRect(forPixels rect: CGRect, in view: CGSize) -> CGRect? {
+        guard view.width.isFinite, view.height.isFinite, view.width > 0, view.height > 0,
+              let clamped = clampPixels(rect) else { return nil }
+        let sx = CGFloat(width) / view.width
+        let sy = CGFloat(height) / view.height
+        return CGRect(
+            x: clamped.minX / sx,
+            y: view.height - clamped.maxY / sy,
+            width: clamped.width / sx,
+            height: clamped.height / sy
+        )
+    }
+
+    // Translate an integral top-left pixel rectangle while strictly preserving pixel width and height.
+    func translatePixels(_ rect: CGRect, dx: Int, dy: Int) -> CGRect {
+        guard let base = clampPixels(rect) else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let w = Int(base.width)
+        let h = Int(base.height)
+        let nx = min(max(0, Int(base.minX) + dx), width - w)
+        let ny = min(max(0, Int(base.minY) + dy), height - h)
+        return CGRect(x: nx, y: ny, width: w, height: h)
+    }
+
+    // Resize an integral top-left pixel rectangle from one of 8 handles, anchoring the opposite edge
+    // or corner and flipping cleanly across that anchor on reverse drag.
+    func resizePixels(_ anchor: CGRect, handle: SelectionHandle, dx: Int, dy: Int) -> CGRect {
+        guard let base = clampPixels(anchor) else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let l0 = Int(base.minX)
+        let r0 = Int(base.maxX)
+        let t0 = Int(base.minY)
+        let b0 = Int(base.maxY)
+
+        let (newL, newR): (Int, Int)
+        if handle.hasWest {
+            let m = min(max(0, l0 + dx), width)
+            if m < r0 {
+                (newL, newR) = (m, r0)
+            } else if m > r0 {
+                (newL, newR) = (r0, m)
+            } else {
+                (newL, newR) = r0 > 0 ? (r0 - 1, r0) : (0, min(width, 1))
+            }
+        } else if handle.hasEast {
+            let m = min(max(0, r0 + dx), width)
+            if m > l0 {
+                (newL, newR) = (l0, m)
+            } else if m < l0 {
+                (newL, newR) = (m, l0)
+            } else {
+                (newL, newR) = l0 < width ? (l0, l0 + 1) : (max(0, width - 1), width)
+            }
+        } else {
+            (newL, newR) = (l0, r0)
+        }
+
+        let (newT, newB): (Int, Int)
+        if handle.hasNorth {
+            let m = min(max(0, t0 + dy), height)
+            if m < b0 {
+                (newT, newB) = (m, b0)
+            } else if m > b0 {
+                (newT, newB) = (b0, m)
+            } else {
+                (newT, newB) = b0 > 0 ? (b0 - 1, b0) : (0, min(height, 1))
+            }
+        } else if handle.hasSouth {
+            let m = min(max(0, b0 + dy), height)
+            if m > t0 {
+                (newT, newB) = (t0, m)
+            } else if m < t0 {
+                (newT, newB) = (m, t0)
+            } else {
+                (newT, newB) = t0 < height ? (t0, t0 + 1) : (max(0, height - 1), height)
+            }
+        } else {
+            (newT, newB) = (t0, b0)
+        }
+
+        return CGRect(x: newL, y: newT, width: newR - newL, height: newB - newT)
     }
 
     // Map one AppKit view point (bottom-left origin) to one exact top-left backing pixel.
