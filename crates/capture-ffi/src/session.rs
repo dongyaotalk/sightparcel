@@ -18,6 +18,7 @@ pub(crate) struct State {
     pub(crate) epoch: u64,
     pub(crate) active: Option<Action>,
     pub(crate) document: Option<editor::Document>,
+    pub(crate) scroll: Option<scroll::ScrollState>,
     pub(crate) pins: PinBoard,
     pub(crate) pin_confidence: BTreeMap<PinSourceId, ConversionConfidence>,
     pub(crate) closed: bool,
@@ -30,6 +31,7 @@ impl Default for State {
             epoch: 0,
             active: None,
             document: None,
+            scroll: None,
             pins: PinBoard::new(BUDGET.clone()),
             pin_confidence: BTreeMap::new(),
             closed: false,
@@ -45,6 +47,7 @@ pub(crate) struct Action {
     pub pixels: Option<Pixels>,
     pub staged_frames: Vec<Frame>,
     pub composed: Option<Selection>,
+    pub scroll_meta: Option<sightparcel_artifact::ScrollMetadata>,
     pub color: Option<Color>,
     pub png: Option<EncodedPng>,
     pub preview: Option<u64>,
@@ -150,6 +153,22 @@ impl CaptureSession {
         })
     }
 
+    pub(crate) fn scrolling(
+        &self,
+        t: &CaptureToken,
+        generation: u64,
+        f: impl FnOnce(&mut Action, &mut Option<scroll::ScrollState>) -> Call,
+    ) -> Call {
+        self.on_owner(|s| {
+            let a = s.active.as_mut().ok_or(STALE)?;
+            if generation != s.generation || !std::ptr::eq(t, Arc::as_ptr(&a.token)) {
+                return Err(STALE);
+            }
+            t.pending()?;
+            f(a, &mut s.scroll)
+        })
+    }
+
     pub(crate) fn owner_state(&self, f: impl FnOnce(&mut State) -> Call) -> Call {
         self.on_owner(f)
     }
@@ -205,6 +224,9 @@ pub unsafe extern "C" fn capture_cancel_token_new(
             if s.active.is_some() {
                 return Err(BUSY);
             }
+            if epoch != s.epoch {
+                s.scroll = None;
+            }
             // One T02 output per ticket. Host generation and epoch survive ticket disposal.
             let mut core = Session::default();
             let cap = core.acquire().map_err(core_error)?;
@@ -229,6 +251,7 @@ pub unsafe extern "C" fn capture_cancel_token_new(
                 pixels: None,
                 staged_frames: Vec::new(),
                 composed: None,
+                scroll_meta: None,
                 color: None,
                 png: None,
                 preview: None,
@@ -255,7 +278,14 @@ pub unsafe extern "C" fn capture_session_end(
             if s.generation != generation || !std::ptr::eq(t, Arc::as_ptr(&a.token)) {
                 return Err(STALE);
             }
+            let cancelled = *t.mode.lock().map_err(|_| PANIC)? == Mode::Cancelled;
             t.retire()?;
+            if s.scroll
+                .as_ref()
+                .is_some_and(|batch| batch.stitcher_open || cancelled)
+            {
+                s.scroll = None;
+            }
             s.active = None;
             Ok(())
         })
@@ -274,6 +304,7 @@ pub unsafe extern "C" fn capture_session_close(session: *mut CaptureSession) -> 
             }
             s.active = None;
             s.document = None;
+            s.scroll = None;
             s.pins.clear();
             s.pin_confidence.clear();
             s.closed = true;

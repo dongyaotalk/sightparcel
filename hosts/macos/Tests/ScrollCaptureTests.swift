@@ -1,0 +1,286 @@
+import AppKit
+
+private func makeSyntheticScrollDocument(width: Int, height: Int) -> Data {
+    var data = Data(count: width * height * 4)
+    data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+        for y in 0..<height {
+            let band = y / 24
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                if x % 32 == 0 || y % 24 == 0 {
+                    raw[i] = 240
+                    raw[i + 1] = 240
+                    raw[i + 2] = 240
+                    raw[i + 3] = 255
+                } else {
+                    let r = (y * 17 + x * 3 + band * 53) & 0xFF
+                    let g = ((y * 7) ^ (x * 11)) & 0xFF
+                    let b = (band * 37 + (y % 24) * 9) & 0xFF
+                    raw[i] = UInt8(r)
+                    raw[i + 1] = UInt8(g)
+                    raw[i + 2] = UInt8(b)
+                    raw[i + 3] = 255
+                }
+            }
+        }
+    }
+    return data
+}
+
+private func sliceScrollFrame(
+    _ doc: Data,
+    width: Int,
+    offsetY: Int,
+    viewHeight: Int,
+    stickyTop: Int = 0,
+    stickyBottom: Int = 0,
+    scrollbarY: Int? = nil
+) -> Data {
+    let row = width * 4
+    var frame = Data(doc[(offsetY * row)..<((offsetY + viewHeight) * row)])
+    frame.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+        for y in 0..<stickyTop {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                raw[i] = 28; raw[i + 1] = 32; raw[i + 2] = 40; raw[i + 3] = 255
+            }
+        }
+        for y in (viewHeight - stickyBottom)..<viewHeight {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                raw[i] = 215; raw[i + 1] = 220; raw[i + 2] = 225; raw[i + 3] = 255
+            }
+        }
+        if let thumb = scrollbarY {
+            let lo = min(thumb, max(0, viewHeight - 10))
+            let hi = min(viewHeight, lo + 10)
+            for y in lo..<hi {
+                for x in (width - 8)..<width {
+                    let i = (y * width + x) * 4
+                    raw[i] = 128; raw[i + 1] = 128; raw[i + 2] = 128; raw[i + 3] = 255
+                }
+            }
+        }
+    }
+    return frame
+}
+
+func scrollCaptureTests() throws {
+    // 1. Verify ABI 1.4 layout sizes and alignments in Swift.
+    precondition(MemoryLayout<CaptureScrollConfig>.size == 56 && MemoryLayout<CaptureScrollConfig>.alignment == 8)
+    precondition(MemoryLayout<CaptureScrollFrame>.size == 48 && MemoryLayout<CaptureScrollFrame>.alignment == 8)
+    precondition(MemoryLayout<CaptureScrollInfo>.size == 48 && MemoryLayout<CaptureScrollInfo>.alignment == 8)
+
+    // 2. Verify pass-through border sits strictly outside selection and control bar is disjoint.
+    let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let selection = CGRect(x: 320, y: 220, width: 640, height: 480)
+    let border = ScrollBorderPanel(selectionScreenRect: selection)
+    precondition(border.ignoresMouseEvents == true)
+    precondition(!border.canBecomeKey)
+    precondition(border.frame == selection.insetBy(dx: -ScrollBorderPanel.outset, dy: -ScrollBorderPanel.outset))
+    border.detach()
+
+    let placed = ScrollControlPanel.placement(for: selection, within: screen)
+    precondition(placed != nil && !placed!.intersects(selection) && screen.contains(placed!))
+    // Full-screen selection leaving zero outside margin for Stop bar must be refused.
+    let tooLarge = ScrollControlPanel.placement(for: screen, within: screen)
+    precondition(tooLarge == nil)
+
+    // 3. Verify RegionTarget alignment on a 2x Retina display.
+    let spec = try DesktopLayout.normalize([
+        DesktopLayout.RawScreen(
+            id: 1,
+            appKitFrame: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            uprightWidth: 5120,
+            uprightHeight: 2880,
+            rotationDegrees: 0
+        )
+    ])[0]
+    let display = Display(id: 1, size: spec.nativePixels, frame: spec.appKitFrame, spec: spec, totalDisplays: 1)
+    let target = try ScreenCapture.RegionTarget.make(
+        display: display,
+        selectionPixels: CGRect(x: 601, y: 241, width: 1280, height: 960)
+    )
+    precondition(target.sourceRectPoints.integral == target.sourceRectPoints)
+    precondition(target.pixelSize.width == Int(target.sourceRectPoints.width * 2))
+    precondition(target.pixelSize.height == Int(target.sourceRectPoints.height * 2))
+
+    // 4. End-to-end Swift Bridge scroll stitch with sticky header/footer, scrollbar, save .capart, reopen, and negative cases.
+    let bridge = try Bridge()
+    defer { try! bridge.close() }
+    let width = 128
+    let viewH = 100
+    let docH = 240
+    let doc = makeSyntheticScrollDocument(width: width, height: docH)
+
+    let t1 = try bridge.begin(1, epoch: 1)
+    try bridge.scrollStart(t1, width: width, height: viewH, color: .verifiedSrgb, minOverlapRows: 20)
+    for (i, off) in [0, 35, 35, 70, 105, 140].enumerated() {
+        let frame = sliceScrollFrame(doc, width: width, offsetY: off, viewHeight: viewH,
+                                     stickyTop: 14, stickyBottom: 12, scrollbarY: 16 + i * 10)
+        let info = try bridge.scrollFeed(t1, rgba: frame, width: width, height: viewH)
+        if i == 0 { precondition(info.step == .started) }
+        else if i == 2 { precondition(info.step == .unchanged) }
+        else { precondition(info.step == .appended && info.stickyTopPx == 14 && info.stickyBottomPx == 12) }
+    }
+    let beforePreview = capture_budget_used()
+    do {
+        let thumb = try bridge.scrollThumbnail(t1)
+        precondition(thumb.count == 64 * 48 * 4 && thumb[(24 * 64 + 32) * 4 + 3] == 255)
+        withExtendedLifetime(thumb) {
+            precondition(capture_budget_used() == beforePreview + 64 * 48 * 4)
+        }
+    }
+    precondition(capture_budget_used() == beforePreview)
+    let finished = try bridge.scrollFinish(t1)
+    precondition(finished.completedSegments == 1 && finished.activeHeight == docH)
+    try bridge.end(t1)
+
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sightparcel-swift-scroll-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let capartURL = tmpDir.appendingPathComponent("stitched.capart")
+
+    let t2 = try bridge.begin(2, epoch: 1)
+    let popped = try bridge.scrollPopSegment(t2)
+    precondition(popped.activeWidth == width && popped.activeHeight == docH && popped.completedSegments == 0)
+    try bridge.saveScroll(t2, to: capartURL)
+    try bridge.end(t2)
+
+    // Reopen saved scroll-1 .capart in editor and verify rendered dimensions.
+    do {
+        let t3 = try bridge.begin(3, epoch: 1)
+        try bridge.openDocument(t3, capartURL)
+        let edFrame = try bridge.preview(t3)
+        precondition(edFrame.size.width == width && edFrame.size.height == docH)
+        try bridge.end(t3)
+        try bridge.closeDocument()
+    }
+
+    // 5. Verify segmentation rollover and per-segment ticket cancellation.
+    let t4 = try bridge.begin(4, epoch: 1)
+    try bridge.scrollStart(t4, width: width, height: viewH, color: .convertedToSrgb,
+                           minOverlapRows: 20, maxSegmentRows: 150)
+    _ = try bridge.scrollFeed(t4, rgba: sliceScrollFrame(doc, width: width, offsetY: 0, viewHeight: viewH),
+                              width: width, height: viewH)
+    _ = try bridge.scrollFeed(t4, rgba: sliceScrollFrame(doc, width: width, offsetY: 40, viewHeight: viewH),
+                              width: width, height: viewH)
+    let split = try bridge.scrollFeed(t4, rgba: sliceScrollFrame(doc, width: width, offsetY: 80, viewHeight: viewH),
+                                      width: width, height: viewH)
+    precondition(split.step == .segmentSplit && split.completedSegments == 1)
+    let fin2 = try bridge.scrollFinish(t4)
+    precondition(fin2.completedSegments == 2)
+    try bridge.end(t4)
+
+    let t5 = try bridge.begin(5, epoch: 1)
+    let seg0 = try bridge.scrollPopSegment(t5)
+    precondition(seg0.completedSegments == 1)
+    try bridge.prepare(t5)
+    let seg0Png = tmpDir.appendingPathComponent("seg0.png")
+    try bridge.save(t5, to: seg0Png)
+    try bridge.end(t5)
+
+    let t6 = try bridge.begin(6, epoch: 1)
+    let seg1 = try bridge.scrollPopSegment(t6)
+    precondition(seg1.completedSegments == 0)
+    precondition(t6.cancel())
+    do {
+        try bridge.prepare(t6)
+        preconditionFailure("Cancelled segment should not prepare")
+    } catch {
+        precondition((error as? CaptureFailure)?.code == Int32(SP_CANCELLED))
+    }
+    try bridge.end(t6)
+    precondition(FileManager.default.fileExists(atPath: seg0Png.path))
+
+    // 6. Verify reverse scroll and periodic ambiguity fail closed.
+    let t7 = try bridge.begin(7, epoch: 1)
+    try bridge.scrollStart(t7, width: width, height: viewH, color: .verifiedSrgb, minOverlapRows: 20)
+    _ = try bridge.scrollFeed(t7, rgba: sliceScrollFrame(doc, width: width, offsetY: 60, viewHeight: viewH),
+                              width: width, height: viewH)
+    do {
+        _ = try bridge.scrollFeed(t7, rgba: sliceScrollFrame(doc, width: width, offsetY: 20, viewHeight: viewH),
+                                  width: width, height: viewH)
+        preconditionFailure("Reverse scroll must fail")
+    } catch {
+        precondition((error as? CaptureFailure)?.code == Int32(SP_STITCH_REVERSE))
+    }
+    do {
+        _ = try bridge.scrollFinish(t7)
+        preconditionFailure("Faulted scroll must refuse finish")
+    } catch {
+        precondition((error as? CaptureFailure)?.code == Int32(SP_STITCH_REVERSE))
+    }
+    try bridge.end(t7)
+    try bridge.scrollClose()
+
+    // Periodic pattern with period 32 and zero break rows -> SP_STITCH_AMBIGUOUS.
+    var periodic = Data(count: width * 200 * 4)
+    periodic.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+        for y in 0..<200 {
+            let v = (y % 32) * 7
+            let r = UInt8(v & 0xFF)
+            let g = UInt8((v + 40) & 0xFF)
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                raw[i] = r
+                raw[i + 1] = g
+                raw[i + 2] = 180
+                raw[i + 3] = 255
+            }
+        }
+    }
+    let t8 = try bridge.begin(8, epoch: 1)
+    try bridge.scrollStart(t8, width: width, height: viewH, color: .verifiedSrgb, minOverlapRows: 20)
+    _ = try bridge.scrollFeed(t8, rgba: sliceScrollFrame(periodic, width: width, offsetY: 0, viewHeight: viewH),
+                              width: width, height: viewH)
+    do {
+        _ = try bridge.scrollFeed(t8, rgba: sliceScrollFrame(periodic, width: width, offsetY: 24, viewHeight: viewH),
+                                  width: width, height: viewH)
+        preconditionFailure("Periodic rows must fail with SP_STITCH_AMBIGUOUS")
+    } catch {
+        precondition((error as? CaptureFailure)?.code == Int32(SP_STITCH_AMBIGUOUS))
+    }
+    try bridge.end(t8)
+    try bridge.scrollClose()
+
+    // A live handoff consumes the stitched selection directly, without
+    // round-tripping through PNG or reading the clipboard.
+    func stitchedTicket(_ generation: UInt64) throws -> Ticket {
+        let source = try bridge.begin(generation, epoch: 1)
+        try bridge.scrollStart(source, width: width, height: viewH, color: .verifiedSrgb)
+        for offset in [0, 40] {
+            let slice = sliceScrollFrame(doc, width: width, offsetY: offset, viewHeight: viewH)
+            _ = try bridge.scrollFeed(source, rgba: slice, width: width, height: viewH)
+        }
+        _ = try bridge.scrollFinish(source)
+        try bridge.end(source)
+        let out = try bridge.begin(generation + 1, epoch: 1)
+        _ = try bridge.scrollPopSegment(out)
+        return out
+    }
+    do {
+        let handoff = try stitchedTicket(9)
+        try bridge.startEditing(handoff, assumed: false)
+        let review = try bridge.preview(handoff)
+        precondition(review.size.height == 140 && review.pixels == doc.prefix(width * 140 * 4))
+        let edited = tmpDir.appendingPathComponent("edited.capart")
+        try bridge.writeDocument(handoff, to: edited, version: review.version, share: false)
+        try bridge.end(handoff)
+        try bridge.closeDocument()
+        let json = try Data(contentsOf: edited.appendingPathComponent("manifest.json"))
+        let manifest = try JSONSerialization.jsonObject(with: json) as? [String: Any]
+        precondition(manifest?["required_features"] as? [String] == ["scroll-1"])
+    }
+    do {
+        let handoff = try stitchedTicket(11)
+        let pin = try bridge.pinFromIngest(handoff, originX: 13, originY: 37, assumed: false)
+        try bridge.end(handoff)
+        precondition(pin.size.height == 140 && pin.size.width == width)
+        let pixels = try bridge.pinRgba(pin.pinId, expectedBytes: pin.rgbaLen)
+        precondition(pixels == doc.prefix(width * 140 * 4))
+        try bridge.closePin(pin.pinId)
+    }
+    precondition(capture_budget_used() == 0)
+    print("Swift scroll border, control placement, stitch, segmentation, .capart and refusal checks passed")
+}

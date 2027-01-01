@@ -20,6 +20,7 @@ RGBA = {
     "grid-4k-1.png": "9b9d036a27ebdf7d1e6910f3d1c96d4a5c9b47896a0add5363c83efe00b8312b",
     "portrait.png": "4d73255fdd03025e87f86ba3bc04b78a5d703510adf522b12dc03319aab5cbab",
     "repeated-rows.png": "8dea17a7c78ccf76f3e0d7f2208a8684e39bfef57dd7e4f3b50388f900eac4ec",
+    "scroll-document.png": "dcaed49c5513d520c4996813ffcd75ffa1bba0eb88dea43df3b7df61992c87fc",
 }
 
 
@@ -108,3 +109,8 @@ class FixtureTests(unittest.TestCase):
         scroll = self.decode("repeated-rows.png", 256, 4096)
         self.assertEqual(scroll[1:65], scroll[65:129])
         self.assertNotEqual(scroll[509], scroll[509 - 64])
+        doc = self.decode("scroll-document.png", 320, 1024)
+        self.assertEqual(doc[0], bytes([255] * 4) * 320)
+        self.assertEqual(doc[48], bytes([255] * 4) * 320)
+        self.assertNotEqual(doc[1], doc[49])
+        self.assertNotEqual(doc[100], doc[200])

@@ -371,7 +371,7 @@ pub unsafe extern "C" fn capture_pin_view(
         let (out, s, d) = unsafe { (initialize(out)?, input(session)?, input(op)?) };
         check_info_size(info_size)?;
         if d.abi_major != 1
-            || !(2..=3).contains(&d.abi_minor)
+            || !(2..=4).contains(&d.abi_minor)
             || d.struct_size != size_of::<CapturePinViewOp>() as u32
         {
             return Err(VERSION);
@@ -500,6 +500,7 @@ pub unsafe extern "C" fn capture_pin_reedit(
                 original: None,
                 crop,
                 confidence,
+                scroll: None,
             });
             Ok(())
         })

@@ -1,6 +1,7 @@
 import AppKit
 import ScreenCaptureKit
 import CoreVideo
+import CoreMedia
 
 enum ScreenError: LocalizedError {
     case display, frame, color, permission
@@ -256,6 +257,212 @@ enum ScreenCapture {
                     })
                 }
             } catch { completion(.failure(error)) }
+        }
+    }
+
+    struct RegionTarget: Equatable {
+        let display: Display
+        let pixelRect: CGRect
+        let sourceRectPoints: CGRect
+        let pixelSize: PixelSize
+        let appKitScreenRect: CGRect
+
+        // Align selection pixels inward to integer display logical points so
+        // SCStreamConfiguration.sourceRect captures exact 1:1 backing pixels without resampling.
+        static func make(display: Display, selectionPixels: CGRect) throws -> RegionTarget {
+            let sx = CGFloat(display.size.width) / display.frame.width
+            let sy = CGFloat(display.size.height) / display.frame.height
+            guard sx.isFinite, sy.isFinite, sx > 0, sy > 0,
+                  selectionPixels.minX.isFinite, selectionPixels.maxX.isFinite,
+                  selectionPixels.minY.isFinite, selectionPixels.maxY.isFinite,
+                  !selectionPixels.isEmpty, selectionPixels.minX >= 0, selectionPixels.minY >= 0,
+                  selectionPixels.maxX <= CGFloat(display.size.width),
+                  selectionPixels.maxY <= CGFloat(display.size.height) else { throw ScreenError.display }
+            let leftPt = ceil(selectionPixels.minX / sx)
+            let topPt = ceil(selectionPixels.minY / sy)
+            let rightPt = floor(selectionPixels.maxX / sx)
+            let bottomPt = floor(selectionPixels.maxY / sy)
+            let widthPt = rightPt - leftPt
+            let heightPt = bottomPt - topPt
+            let widthPx = Int((widthPt * sx).rounded())
+            let heightPx = Int((heightPt * sy).rounded())
+            guard widthPt > 0, heightPt > 0, widthPx >= 64, heightPx >= 64,
+                  leftPt >= 0, topPt >= 0,
+                  rightPt <= display.frame.width, bottomPt <= display.frame.height
+            else { throw CaptureFailure(Int32(SP_INVALID)) }
+            let sourceRect = CGRect(x: leftPt, y: topPt, width: widthPt, height: heightPt)
+            let pixelRect = CGRect(
+                x: (leftPt * sx).rounded(),
+                y: (topPt * sy).rounded(),
+                width: CGFloat(widthPx),
+                height: CGFloat(heightPx)
+            )
+            let appKitRect = CGRect(
+                x: display.frame.minX + leftPt,
+                y: display.frame.maxY - bottomPt,
+                width: widthPt,
+                height: heightPt
+            )
+            return RegionTarget(
+                display: display,
+                pixelRect: pixelRect,
+                sourceRectPoints: sourceRect,
+                pixelSize: try PixelSize(widthPx, heightPx),
+                appKitScreenRect: appKitRect
+            )
+        }
+    }
+
+    static func prepareRegionFilter(
+        _ display: Display,
+        excludingWindowNumbers: Set<Int>,
+        ticket: Ticket,
+        completion: @escaping (Result<SCContentFilter, Error>) -> Void
+    ) {
+        #if DEVICE_TRIALS
+        guard let stimulus = DeviceProbe.sourceWindow else {
+            completion(.failure(ScreenError.frame))
+            return
+        }
+        #endif
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in
+            completion(Result {
+                try ticket.check()
+                guard let source = content?.displays.first(where: { $0.displayID == display.id }) else {
+                    throw ScreenError.frame
+                }
+                #if DEVICE_TRIALS
+                guard let window = content?.windows.first(where: {
+                    $0.windowID == stimulus && $0.owningApplication?.processID == getpid() && $0.isOnScreen
+                }) else { throw ScreenError.frame }
+                let filter = SCContentFilter(display: source, including: [window])
+                if #available(macOS 14.2, *) { filter.includeMenuBar = false }
+                return filter
+                #else
+                let excluded = (content?.windows ?? []).filter {
+                    excludingWindowNumbers.contains(Int($0.windowID))
+                }
+                let filter = SCContentFilter(display: source, excludingWindows: excluded)
+                if #available(macOS 14.2, *) { filter.includeMenuBar = false }
+                return filter
+                #endif
+            })
+        }
+    }
+
+    struct RegionSample {
+        let rgba: Data
+        let size: PixelSize
+        let color: DisplayColor
+        let assumedSRGB: Bool
+    }
+
+    // A single cropped display stream. ScreenCaptureKit owns at most three
+    // surfaces. Keep only the newest complete frame between consumer requests.
+    final class RegionStream: NSObject, SCStreamOutput, SCStreamDelegate {
+        private let queue = DispatchQueue(label: "SightParcel.region", qos: .userInitiated)
+        private let config = SCStreamConfiguration()
+        private let size: PixelSize
+        private let surfaces: Lease
+        private var stream: SCStream?
+        private var latest: CVPixelBuffer?
+        private var failed = false
+        private var stopped = false
+
+        init(filter: SCContentFilter, target: RegionTarget) throws {
+            size = target.pixelSize
+            let depth = 3
+            surfaces = try Lease(depth * (size.stride + 1024) * size.height)
+            super.init()
+            config.sourceRect = target.sourceRectPoints
+            config.width = size.width
+            config.height = size.height
+            config.captureResolution = .best
+            config.scalesToFit = false
+            config.showsCursor = false
+            config.capturesAudio = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+            if #available(macOS 15.0, *) { config.captureDynamicRange = .SDR }
+            config.queueDepth = depth
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
+            let source = SCStream(filter: filter, configuration: config, delegate: self)
+            try source.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            stream = source
+            source.startCapture { [weak self] error in
+                if error != nil { self?.markFailed() }
+            }
+        }
+
+        private func markFailed() {
+            queue.async { self.failed = true }
+        }
+
+        func stream(_ stream: SCStream, didStopWithError error: Error) { markFailed() }
+
+        func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
+                    of type: SCStreamOutputType) {
+            guard !stopped, type == .screen else { return }
+            guard sample.isValid,
+                  let list = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                    as? [[SCStreamFrameInfo: Any]],
+                  let raw = list.first?[.status] as? Int,
+                  let state = SCFrameStatus(rawValue: raw) else { failed = true; return }
+            switch state {
+            case .idle, .started: return
+            case .complete:
+                guard let buffer = sample.imageBuffer else { failed = true; return }
+                latest = buffer
+            default: failed = true
+            }
+        }
+
+        func stop() {
+            queue.async {
+                guard !self.stopped else { return }
+                self.stopped = true
+                self.latest = nil
+                let current = self.stream
+                self.stream = nil
+                current?.stopCapture { [surfaces = self.surfaces] _ in
+                    withExtendedLifetime(surfaces) {}
+                }
+            }
+        }
+
+        func take(_ ticket: Ticket, completion: @escaping (Result<RegionSample?, Error>) -> Void) {
+            queue.async {
+                completion(Result {
+                    try ticket.check()
+                    guard !self.stopped, !self.failed else { throw ScreenError.frame }
+                    guard let buffer = self.latest else { return nil }
+                    self.latest = nil
+                    return try autoreleasepool { try self.convert(buffer, ticket) }
+                })
+            }
+        }
+
+        private func convert(_ buffer: CVPixelBuffer, _ ticket: Ticket) throws -> RegionSample {
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            guard CVPixelBufferGetWidth(buffer) == size.width, CVPixelBufferGetHeight(buffer) == size.height,
+                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                  stride >= size.stride, stride <= size.stride + 1024,
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess
+            else { throw ScreenError.frame }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let bytes = CVPixelBufferGetBaseAddress(buffer),
+                  let space = CVImageBufferGetColorSpace(buffer)?.takeUnretainedValue(),
+                  let provider = CGDataProvider(dataInfo: nil, data: bytes, size: stride * size.height,
+                                                releaseData: { _, _, _ in }),
+                  let image = CGImage(width: size.width, height: size.height, bitsPerComponent: 8,
+                                      bitsPerPixel: 32, bytesPerRow: stride, space: space,
+                                      bitmapInfo: [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)],
+                                      provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            else { throw ScreenError.color }
+            // No borrowed buffer escapes this lock. The compact Data has its own ledger lease.
+            let frame = try Frozen(image, size: size, lease: surfaces, configuration: config)
+            let data = try frame.compact(CGRect(x: 0, y: 0, width: size.width, height: size.height), ticket: ticket)
+            return RegionSample(rgba: data, size: size, color: frame.color, assumedSRGB: frame.assumedSRGB)
         }
     }
 }

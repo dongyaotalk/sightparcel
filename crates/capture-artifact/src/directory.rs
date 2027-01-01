@@ -38,6 +38,16 @@ pub enum ArtifactSpec<'a> {
         revision_id: UuidV4,
         selection: &'a sightparcel_core::display::Selection,
     },
+    /// Editable revision from a bounded unidirectional vertical scroll capture.
+    Scroll {
+        artifact_id: UuidV4,
+        revision_id: UuidV4,
+        source_pixels: &'a Pixels,
+        conversion_confidence: ConversionConfidence,
+        scroll: crate::ScrollMetadata,
+        crop: Rect,
+        annotations: Vec<Annotation>,
+    },
     Editable {
         artifact_id: UuidV4,
         revision_id: UuidV4,
@@ -159,6 +169,7 @@ pub fn prepare_directory(
                     required_features,
                     source: Some(SourceInfo {
                         composite: None,
+                        scroll: None,
                         resource_id: source_id,
                         bounds: source_pixels.bounds(),
                         conversion_confidence,
@@ -195,6 +206,7 @@ pub fn prepare_directory(
                         bounds,
                         conversion_confidence,
                         composite: Some(selection.mapping().clone()),
+                        scroll: None,
                     }),
                     crop: bounds,
                     annotations: Vec::new(),
@@ -210,6 +222,48 @@ pub fn prepare_directory(
                     }],
                 };
                 (pixels.budget().clone(), manifest)
+            }
+            ArtifactSpec::Scroll {
+                artifact_id,
+                revision_id,
+                source_pixels,
+                conversion_confidence,
+                scroll,
+                crop,
+                annotations,
+            } => {
+                let mut required_features = vec!["scroll-1".into()];
+                required_features = crate::manifest::features_for(required_features, &annotations);
+                let (hash, len) =
+                    encode_and_store(source_pixels, cancel, &mut blobs, &mut total_encoded)?;
+                let bounds = source_pixels.bounds();
+                let manifest = Manifest {
+                    artifact_id,
+                    revision_id,
+                    revision: 1,
+                    kind: ArtifactKind::Editable,
+                    required_features,
+                    source: Some(SourceInfo {
+                        resource_id: "source".into(),
+                        bounds,
+                        conversion_confidence,
+                        composite: None,
+                        scroll: Some(scroll),
+                    }),
+                    crop,
+                    annotations,
+                    resources: vec![ResourceEntry {
+                        id: "source".into(),
+                        role: ResourceRole::Source,
+                        path: format!("resources/{hash}.png"),
+                        sha256: hash,
+                        byte_length: len,
+                        width: bounds.width(),
+                        height: bounds.height(),
+                        derivation: None,
+                    }],
+                };
+                (source_pixels.budget().clone(), manifest)
             }
             ArtifactSpec::FlattenedShare {
                 artifact_id,

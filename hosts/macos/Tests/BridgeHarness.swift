@@ -117,6 +117,7 @@ final class DeviceProbe: NSObject {
 
     static let active = CommandLine.arguments.dropFirst().first == "--device-test"
     private(set) static var sourceWindow: CGWindowID?
+    static func setSourceWindow(_ id: CGWindowID?) { sourceWindow = id }
     private let mode: String
     private let directory: URL
     private var stimulus: Stimulus?
@@ -147,6 +148,7 @@ final class DeviceProbe: NSObject {
     private var editorProbe: EditorProbe?
     private var pinProbe: PinProbe?
     private var displayProbe: DisplayProbe?
+    private var scrollProbe: ScrollProbe?
     private var editorStage = 0
     private var publishedChange: Int?
     var openEditor: ((URL) -> Void)?
@@ -294,6 +296,59 @@ final class DeviceProbe: NSObject {
                     DispatchQueue.main.async { self?.answer(message) }
                 }
             } catch { record("display_receiver_failed"); quit() }
+            return
+        }
+        if mode == "scroll-fixture" {
+            guard let worker, let nextTicket else {
+                record("scroll_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            let probe = ScrollProbe(
+                directory: directory, worker: worker, nextTicket: nextTicket,
+                sampleMemory: { [weak self] in self?.sample() },
+                sendReceiver: { _ in },
+                finish: { [weak self] ok in
+                    record("scroll_fixture \(ok)")
+                    self?.quit()
+                })
+            scrollProbe = probe
+            probe.startFixture()
+            return
+        }
+        if mode == "scroll" || mode == "scroll-manual" {
+            guard Permissions.allowed else { record("denied"); quit(); return }
+            guard let worker, let nextTicket else {
+                record("scroll_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            let probe = ScrollProbe(
+                directory: directory, worker: worker, nextTicket: nextTicket,
+                sampleMemory: { [weak self] in self?.sample() },
+                sendReceiver: { [weak self] cmd in
+                    self?.inbox.fileHandleForWriting.write(Data(cmd.utf8))
+                },
+                finish: { [weak self] ok in
+                    record("scroll_live \(ok)")
+                    self?.quit()
+                })
+            scrollProbe = probe
+            if mode == "scroll-manual" { probe.startManual(); return }
+            probe.startLive()
+            do {
+                let harness = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+                    .appendingPathComponent("BridgeHarness")
+                receiver.executableURL = harness
+                receiver.arguments = ["--receive-grid"]
+                receiver.standardInput = inbox
+                receiver.standardOutput = reply
+                try receiver.run()
+                reply.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                    let data = handle.availableData
+                    if data.isEmpty { handle.readabilityHandler = nil; return }
+                    let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    DispatchQueue.main.async { self?.answer(message) }
+                }
+            } catch { record("scroll_receiver_failed"); quit() }
             return
         }
         if mode == "preflight" { quit(); return }
@@ -585,6 +640,12 @@ final class DeviceProbe: NSObject {
             displayProbe?.onReceiverMessage(message)
             return
         }
+        if mode == "scroll" {
+            if message == "receiver ready" { scrollProbe?.onReceiverReady(); return }
+            record(message)
+            scrollProbe?.onReceiverMessage(message)
+            return
+        }
         if message == "receiver ready" { next(); return }
         record(message)
         if mode == "editor" {
@@ -682,6 +743,24 @@ private func receive() {
                     record("pixel1_paste_ok")
                     return
                 }
+                if fields[0] == "scrollpng" {
+                    let parts = fields[1].split(separator: " ")
+                    guard parts.count == 3,
+                          let count = Int(parts[0]), let expW = Int(parts[1]), let expH = Int(parts[2]),
+                          count == board.changeCount, board.string(forType: .string) == nil,
+                          let data = board.data(forType: .png), count == board.changeCount,
+                          let src = CGImageSourceCreateWithData(data as CFData, nil),
+                          let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                          decoded.width == expW, decoded.height == expH else { throw ScreenError.frame }
+                    view.image = nil
+                    guard app.sendAction(#selector(NSText.paste(_:)), to: view, from: nil),
+                          let pasted = view.image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                          pasted.width == expW, pasted.height == expH, board.changeCount == count
+                        else { throw ScreenError.frame }
+                    view.image = nil
+                    record("scrollpng_paste_ok")
+                    return
+                }
                 if fields[0] == "edited" {
                     let input = fields[1].split(separator: " ", maxSplits: 1)
                     guard input.count == 2, let count = Int(input[0]), count == board.changeCount,
@@ -726,7 +805,7 @@ private func receive() {
 enum BridgeHarness {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--receive-grid" { receive(); return }
-        precondition(capture_api_version() == 65539)
+        precondition(capture_api_version() == 65540)
         precondition(MemoryLayout<CaptureInput>.size == 48 && MemoryLayout<CaptureInput>.alignment == 8)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
@@ -735,6 +814,7 @@ enum BridgeHarness {
         try editorTests()
         try pinTests()
         try displayTests()
+        try scrollCaptureTests()
         try drainInFlight()
         for _ in 0..<2 { try runWorker() }
         precondition(capture_budget_used() == 0)

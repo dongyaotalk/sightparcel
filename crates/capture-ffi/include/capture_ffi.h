@@ -6,13 +6,16 @@ extern "C" {
 #endif
 
 #define CAPTURE_MAJOR 1u
-#define CAPTURE_MINOR 3u
+#define CAPTURE_MINOR 4u
 typedef int32_t FfiStatus;
 enum {
     SP_OK = 0, SP_INVALID = 1, SP_VERSION = 2, SP_THREAD = 3, SP_CLOSED = 4,
     SP_STALE = 5, SP_CANCELLED = 6, SP_LIMIT = 7, SP_CAPACITY = 8,
     SP_EXISTS = 9, SP_IO = 10, SP_CODEC = 11, SP_PANIC = 12, SP_BUSY = 13,
-    SP_CLEARED = 14, SP_COLOR = 15, SP_RESAMPLE = 16, SP_TIMING = 17
+    SP_CLEARED = 14, SP_COLOR = 15, SP_RESAMPLE = 16, SP_TIMING = 17,
+    SP_STITCH_NO_OVERLAP = 18, SP_STITCH_AMBIGUOUS = 19,
+    SP_STITCH_REVERSE = 20, SP_STITCH_LOW_CONFIDENCE = 21,
+    SP_STITCH_FLAT = 22
 };
 typedef struct CaptureSession CaptureSession;
 typedef struct CaptureToken CaptureToken;
@@ -196,6 +199,49 @@ FfiStatus capture_save_composite_new(CaptureSession *, const CaptureToken *,
 FfiStatus capture_sample_color(CaptureSession *, const CaptureToken *, uint64_t generation,
                                int64_t x, int64_t y, uint32_t format, uint32_t arm_clipboard,
                                uint8_t *dst, uint64_t capacity, uint64_t *out);
+
+/* 1.4 bounded unidirectional downward vertical scroll stitching.
+   Feed only the selected region's compact RGBA8 frames; no raw frame history is
+   retained. Each finalized segment is popped onto its own fresh output ticket so
+   PNG, clipboard, .capart (scroll-1), editor and pin commits remain independent. */
+enum {
+    SP_SCROLL_STARTED = 1, SP_SCROLL_UNCHANGED = 2,
+    SP_SCROLL_APPENDED = 3, SP_SCROLL_SEGMENT_SPLIT = 4
+};
+typedef struct {
+    uint32_t abi_major, abi_minor, struct_size;
+    uint32_t width, height, color;
+    uint32_t min_overlap_rows, max_segment_rows;
+    uint32_t min_confidence_bp, reserved;
+    uint64_t generation, frame_work_limit;
+} CaptureScrollConfig;
+typedef struct {
+    uint32_t abi_major, abi_minor, struct_size;
+    uint32_t width, height, reserved;
+    uint64_t generation, stride, len;
+} CaptureScrollFrame;
+typedef struct {
+    uint64_t active_rgba_len;
+    uint32_t step_kind, active_width, active_height, delta_rows;
+    uint32_t frames_merged, completed_segments;
+    uint32_t sticky_top_px, sticky_bottom_px;
+    uint32_t confidence_bp, min_confidence_bp;
+} CaptureScrollInfo;
+FfiStatus capture_scroll_start(CaptureSession *, const CaptureToken *,
+                               const CaptureScrollConfig *);
+FfiStatus capture_scroll_feed(CaptureSession *, const CaptureToken *,
+                              const CaptureScrollFrame *, const uint8_t *rgba,
+                              uint32_t info_size, CaptureScrollInfo *out);
+/* Preview only: exactly 64 x 48 straight-sRGB RGBA8, transparent padding. */
+FfiStatus capture_scroll_thumbnail(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                   uint8_t *dst, uint64_t len);
+FfiStatus capture_scroll_finish(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                uint32_t info_size, CaptureScrollInfo *out);
+FfiStatus capture_scroll_pop_segment(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                     uint32_t info_size, CaptureScrollInfo *out);
+FfiStatus capture_save_scroll_new(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                  const uint8_t *path, uint64_t len);
+FfiStatus capture_scroll_close(CaptureSession *);
 
 FfiStatus capture_session_end(CaptureSession *, const CaptureToken *, uint64_t generation);
 FfiStatus capture_session_close(CaptureSession *);

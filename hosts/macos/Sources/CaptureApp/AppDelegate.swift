@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var display: Display?
     private var frame: Frozen?
     private var overlay: Overlay?
+    private var scrollController: ScrollCaptureController?
     private var editor: EditorWindow?
     private var picker: NSSavePanel?
     private var generation: UInt64 = 0
@@ -279,6 +280,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay?.detach()
         overlay = nil
         frame = nil
+        if destination == .scroll {
+            guard let currentDisplay = display, let currentTopology = topology else {
+                finish(ScreenError.display)
+                return
+            }
+            // Drop full frozen frame and retire the initial selection ticket immediately
+            // before launching region-only bounded scrolling capture.
+            retire(token)
+            ticket = nil
+            topology = nil
+            display = nil
+            do {
+                let regionTarget = try ScreenCapture.RegionTarget.make(
+                    display: currentDisplay,
+                    selectionPixels: rect
+                )
+                guard let controller = ScrollCaptureController(
+                    target: regionTarget,
+                    topology: currentTopology,
+                    worker: worker,
+                    isPermissionAllowed: { Permissions.allowed },
+                    nextTicket: { [weak self] in self?.nextGeneration() },
+                    onStatus: { [weak self] text in
+                        self?.status.title = text
+                        self?.item.button?.toolTip = "SightParcel · \(text)"
+                    },
+                    onEdit: { [weak self] segTicket, assumed in
+                        guard let self else { return }
+                        self.scrollController = nil
+                        self.presentEditor().start(segTicket, assumed: assumed)
+                    },
+                    onPin: { [weak self] segTicket, origin, scale, assumed in
+                        guard let self else { return }
+                        self.scrollController = nil
+                        self.busy = false
+                        self.pinManager.createFromIngest(
+                            segTicket,
+                            screenOrigin: origin,
+                            backingScale: scale,
+                            assumed: assumed
+                        ) { _ in }
+                    },
+                    onComplete: { [weak self] err, msg in
+                        guard let self else { return }
+                        self.scrollController = nil
+                        self.finish(err, message: msg)
+                    }
+                ) else {
+                    finish(CaptureFailure(Int32(SP_INVALID)),
+                           message: "Leave margin outside the selection for the visible Stop control")
+                    return
+                }
+                scrollController = controller
+                controller.start()
+            } catch {
+                finish(error)
+            }
+            return
+        }
         status.title = "Preparing selection…"
         // Empty the one-shot handoff before scheduling the UI callback. The
         // queue can still hold the completed job when the UI observes it.
@@ -480,6 +540,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func cancel() {
         guard busy else { return }
+        if let scrollController {
+            scrollController.cancel()
+            return
+        }
         if let editor {
             if quitting { editor.shutDown() } else { editor.escape() }
             return

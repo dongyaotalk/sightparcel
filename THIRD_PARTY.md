@@ -130,3 +130,7 @@ R01 (`macos-intel-source-preview`) adds no Cargo crates, Swift packages, Python 
 ## R03 approved version (Phase A)
 
 R03 Phase A promotes `[workspace.package] version` in `Cargo.toml` from `0.1.0-dev` to `0.1.0-preview.1` and updates only the four local workspace member entries (`sightparcel-core`, `sightparcel-artifact`, `sightparcel-cli`, `sightparcel-ffi`) in `Cargo.lock`. No third-party Cargo crates, crate versions, feature flags, Swift packages, Python wheels, SDK files, assets, or license exceptions were added or changed. The external reference repositories remain strictly **Reference only** outside this repository. Re-verified with `cargo deny --locked --all-features check` (`advisories ok, bans ok, licenses ok, sources ok`); full third-party license text bundling remains required before any separately authorized binary distribution.
+
+## T10 · Scrolling capture
+
+The behavioral reference for manual scroll, overlap validation and refusal on uncertainty was the MIT [sniplite_mod C++ snapshot](https://github.com/hpcex/sniplite_mod/tree/64bf47cfba0622dbdeba69a55104c01ac7aeb5ee) listed above, specifically the behavior associated with `src/cpp/capture/stitcher.cpp`. Reference only. No code, comments, media, fixtures or binaries were transplanted. The row patterns, geometry, colored bands, sticky header and periodic test page are original SightParcel fixtures under this repository's MIT license. Apple system frameworks and the system font are used through the host SDK. No SDK files, fonts, new packages or model assets are distributed.

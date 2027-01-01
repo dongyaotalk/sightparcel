@@ -38,3 +38,7 @@ This is a development format implemented by T03 without a frozen external compat
 - A local editable copy may retain the source, hidden layers and future OCR. A flattened share carries only the rendered result and minimal necessary metadata. Inspect decoded pixels and file contents for leakage. Do not persist user paths, device IDs, window titles or unused screen regions.
 
 Initial limits to validate include 32 MiPixels per canvas, 32,768 pixels per side, 384 MiB of live CPU buffers, 2 MiB of manifest at depth 32, 128 resources and 512 MiB total encoded data with 160 MiB per item. Check peak input, output and scratch allocations together. Bound work and deadlines independently. Measure native and GPU memory separately.
+
+## User-driven scrolling capture
+
+[Decision 0012](decisions/0012-bounded-stitch.md) separates the AppKit selection and region stream from the safe Rust stitcher. The macOS shell owns the stream, pass-through guide, visible Stop, timers and clipboard. The worker owns internal ABI 1.4 tickets. Each accepted downward offset grows only the active segment's tail. A preview samples that canvas without a full copy. The artifact layer writes one stitched source per editable segment and validates the critical `scroll-1` declaration. No platform window identifiers cross the file boundary.

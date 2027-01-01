@@ -67,6 +67,70 @@ class SchemaTests(unittest.TestCase):
             m["source"]["composite"]["segments"][0][rect][field] = value
             self.assertRaises(cs.InvalidManifestError, self.validate, m)
 
+    def scroll(self):
+        m = cs.sample_editable_manifest()
+        m["annotations"] = []
+        m["required_features"] = ["scroll-1"]
+        m["source"]["bounds"] = {"x": 0, "y": 0, "width": 160, "height": 400}
+        m["crop"] = {"x": 0, "y": 0, "width": 160, "height": 400}
+        m["resources"] = [dict(m["resources"][0], width=160, height=400)]
+        m["source"]["scroll"] = {
+            "method": "scroll",
+            "mapping": "stitched",
+            "direction": "down",
+            "viewport_width": 160,
+            "viewport_height": 120,
+            "frames_merged": 5,
+            "segment_index": 0,
+            "sticky_top_px": 16,
+            "sticky_bottom_px": 12,
+            "min_confidence_bp": 9950,
+        }
+        return m
+
+    def test_scroll_feature_binding_semantics_and_exclusion(self):
+        m = self.scroll()
+        self.validate(m)
+
+        # Removing scroll-1 feature while scroll metadata is present fails.
+        no_feat = copy.deepcopy(m)
+        no_feat["required_features"] = []
+        self.assertRaises(cs.InvalidManifestError, self.validate, no_feat)
+
+        # Adding scroll-1 without source.scroll fails (including flattened_share).
+        for base in (cs.sample_editable_manifest(), cs.sample_flattened_share_manifest()):
+            base["required_features"].append("scroll-1")
+            self.assertRaises(cs.InvalidManifestError, self.validate, base)
+
+        # Combining composite and scroll metadata fails.
+        both = self.composite()
+        both["required_features"].append("scroll-1")
+        both["source"]["scroll"] = {
+            "method": "scroll", "mapping": "stitched", "direction": "down",
+            "viewport_width": 64, "viewport_height": 32, "frames_merged": 1,
+            "segment_index": 0, "sticky_top_px": 0, "sticky_bottom_px": 0, "min_confidence_bp": 10000,
+        }
+        self.assertRaises(cs.InvalidManifestError, self.validate, both)
+
+        # Invalid scroll fields checked before unknown required_features.
+        for field, value in (
+            ("method", "region"),
+            ("mapping", "native_single"),
+            ("direction", "up"),
+            ("viewport_width", 128),
+            ("viewport_height", 401),
+            ("frames_merged", 1),
+            ("frames_merged", 2),
+            ("frames_merged", 300),
+            ("sticky_top_px", 41),
+            ("min_confidence_bp", 0),
+            ("window_title", "leaked"),
+        ):
+            bad = self.scroll()
+            bad["required_features"].append("future-feature")
+            bad["source"]["scroll"][field] = value
+            self.assertRaises(cs.InvalidManifestError, self.validate, bad)
+
     def test_valid_editable_and_flattened_share(self):
         self.validate(cs.sample_editable_manifest())
         self.validate(cs.sample_flattened_share_manifest())

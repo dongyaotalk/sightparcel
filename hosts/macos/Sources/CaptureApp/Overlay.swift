@@ -2,7 +2,7 @@ import AppKit
 import QuartzCore
 
 enum Destination {
-    case copy, save, edit, pin, copyHex, copyRgb
+    case copy, save, edit, pin, scroll, copyHex, copyRgb
 }
 
 final class Overlay: NSPanel {
@@ -183,7 +183,7 @@ final class SelectionView: NSView {
         let colorHelp = frozen.assumedSRGB ? "" : "C / ⇧C HEX / RGB   ·   "
         let scopePrefix = multiDisplayNote ? "Single-display capture   ·   " : ""
         let instructions = pixels.map { "\(Int($0.width)) × \(Int($0.height)) px" }
-            ?? "\(scopePrefix)\(coordText)Drag to select   ·   \(colorHelp)E edit   ·   P pin   ·   Return copy   ·   ⌘S save   ·   Esc cancel"
+            ?? "\(scopePrefix)\(coordText)Drag to select   ·   \(colorHelp)S scroll   ·   E edit   ·   P pin   ·   Return copy   ·   ⌘S save   ·   Esc cancel"
         let text = frozen.assumedSRGB
             ? "Assuming sRGB, exact HEX/RGB unavailable   ·   按 sRGB 假定，不提供精确取色   ·   " + instructions
             : instructions
@@ -228,12 +228,15 @@ final class SelectionView: NSView {
     override func mouseUp(with event: NSEvent) {
         mouseDragged(with: event)
         start = nil
-        guard pixels != nil else { return }
+        guard let pixels else { return }
         var buttons = [
             NSButton(title: "Cancel", target: self, action: #selector(dismiss)),
-            NSButton(title: "Edit", target: self, action: #selector(editSelection)),
-            NSButton(title: "Pin", target: self, action: #selector(pinSelection))
         ]
+        if pixels.width >= 64 && pixels.height >= 64 {
+            buttons.append(NSButton(title: "Scroll", target: self, action: #selector(scrollSelection)))
+        }
+        buttons.append(NSButton(title: "Edit", target: self, action: #selector(editSelection)))
+        buttons.append(NSButton(title: "Pin", target: self, action: #selector(pinSelection)))
         if frozen?.assumedSRGB == false {
             buttons.append(NSButton(title: "Copy HEX", target: self, action: #selector(copyHexColor)))
             buttons.append(NSButton(title: "Copy RGB", target: self, action: #selector(copyRgbColor)))
@@ -253,6 +256,9 @@ final class SelectionView: NSView {
         toolbar = bar
     }
 
+    @objc private func scrollSelection() {
+        if let pixels, pixels.width >= 64, pixels.height >= 64 { confirm?(pixels, .scroll) }
+    }
     @objc private func editSelection() { if let pixels { confirm?(pixels, .edit) } }
     @objc private func pinSelection() { if let pixels { confirm?(pixels, .pin) } }
     @objc private func dismiss() { cancel?() }
@@ -265,6 +271,7 @@ final class SelectionView: NSView {
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
         switch event.keyCode {
         case 53: dismiss()
+        case 1 where !flags.contains(.command): scrollSelection()
         case 8 where !flags.contains(.command):
             if flags.contains(.shift) { copyRgbColor() } else { copyHexColor() }
         case 14 where !flags.contains(.command): editSelection()

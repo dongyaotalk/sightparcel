@@ -8,6 +8,12 @@ SightParcel is a lightweight, local-first desktop capture tool in development, c
 
 > **Release scope (Phase A — source only):** `0.1.0-preview.1` ([R03 Phase A report](docs/release/approved-version.md), [Decision 0019](docs/decisions/0019-approved-version.md)) builds on the [R01 developer preview](docs/release/preview-report.md) ([Decision 0011](docs/decisions/0011-preview-gates.md)) as an approved **macOS Intel (`x86_64`) single-platform and headless Rust/CLI source version only** (`GO` for headless Rust/CLI and macOS Intel source checkouts; `NO-GO` for full multi-platform release, signed/packaged binaries, physical Apple Silicon GUI, Windows, and Linux). No git tag, signed download, installer, or public GitHub Release is published in Phase A. See the [platform matrix](docs/platform-support.md).
 
+## Scrolling capture on the development branch
+
+After selecting a region, press **S** or choose **Scroll**. Leave room above or below for the controls. Click the document and scroll down slowly. Watch the preview grow, then choose **Copy**, **Save PNG…**, **Save .capart…**, **Edit** or **Pin**. **Stop** cancels. When a capture splits, save the numbered parts separately. Each part starts with a full viewport and may overlap the previous part.
+
+This [macOS extension](docs/decisions/0012-bounded-stitch.md) follows the Phase A snapshot. It supports one static document on one display. Repeated patterns, animated overlaps, upward movement or a large jump can stop the capture without output. [Intel verification](docs/development/acceptance.md#t10-macos-scrolling-capture) covers a synthetic window.
+
 ## Synthetic macOS preview
 
 Rendered strictly from SightParcel's real macOS AppKit views and Rust PNG encoder over an original synthetic geometry sheet (zero live desktop pixels; see [screenshot provenance](docs/screenshots/README.md)):
@@ -16,7 +22,7 @@ Rendered strictly from SightParcel's real macOS AppKit views and Rust PNG encode
 
 ![SightParcel macOS annotation editor and floating pin board on a synthetic geometry study sheet](docs/screenshots/macos-pin.png)
 
-## Capability status
+## Phase A capability status
 
 | Area | Status in `0.1.0-preview.1` | Details |
 | --- | --- | --- |

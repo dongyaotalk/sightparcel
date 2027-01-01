@@ -128,6 +128,7 @@ pub struct SourceInfo {
     pub bounds: Rect,
     pub conversion_confidence: ConversionConfidence,
     pub composite: Option<sightparcel_core::display::Mapping>,
+    pub scroll: Option<crate::scroll::ScrollMetadata>,
 }
 
 pub use sightparcel_core::{
@@ -279,9 +280,20 @@ impl Manifest {
         }
 
         let composite = self.source.as_ref().and_then(|s| s.composite.as_ref());
+        let scroll = self.source.as_ref().and_then(|s| s.scroll.as_ref());
+        if composite.is_some() && scroll.is_some() {
+            return Err(Error::InvalidManifest(
+                "source cannot combine composite and scroll metadata",
+            ));
+        }
         if seen_features.contains("composite-1") != composite.is_some() {
             return Err(Error::InvalidManifest(
                 "composite-1 must match source mapping",
+            ));
+        }
+        if seen_features.contains("scroll-1") != scroll.is_some() {
+            return Err(Error::InvalidManifest(
+                "scroll-1 must match source scroll metadata",
             ));
         }
         if seen_features.contains("annotations-1") == self.annotations.is_empty() {
@@ -412,6 +424,9 @@ impl Manifest {
                         return Err(Error::InvalidManifest("invalid composite geometry"));
                     }
                 }
+                if let Some(scroll_meta) = &src.scroll {
+                    scroll_meta.validate(src.bounds)?;
+                }
                 let src_res = source_entries[0];
                 if src.bounds.width() != src_res.width || src.bounds.height() != src_res.height {
                     return Err(Error::InvalidManifest(
@@ -470,7 +485,7 @@ impl Manifest {
         if let Some(first) = self
             .required_features
             .iter()
-            .find(|f| !matches!(f.as_str(), "annotations-1" | "composite-1"))
+            .find(|f| !matches!(f.as_str(), "annotations-1" | "composite-1" | "scroll-1"))
         {
             return Err(Error::UnsupportedFeature(first.clone()));
         }
@@ -589,6 +604,9 @@ impl Manifest {
                     m.insert("bounds".into(), rect_to_json(src.bounds));
                     if let Some(map) = &src.composite {
                         m.insert("composite".into(), crate::composite::encode(map));
+                    }
+                    if let Some(scroll_meta) = &src.scroll {
+                        m.insert("scroll".into(), crate::scroll::encode(scroll_meta));
                     }
                     m.insert(
                         "color_space".into(),
@@ -864,12 +882,17 @@ fn parse_source(val: Option<&JsonValue>) -> Result<Option<SourceInfo>, Error> {
             if composite.is_some() {
                 keys.push("composite");
             }
+            let scroll = obj.get("scroll").map(crate::scroll::parse).transpose()?;
+            if scroll.is_some() {
+                keys.push("scroll");
+            }
             require_exact_keys(obj, &keys)?;
             if req_str(obj, "color_space")? != COLOR_SPACE_SRGB {
                 return Err(Error::InvalidManifest("unsupported source color_space"));
             }
             Ok(Some(SourceInfo {
                 composite,
+                scroll,
                 resource_id: req_str(obj, "resource_id")?.to_owned(),
                 bounds: parse_rect(obj.get("bounds"))?,
                 conversion_confidence: ConversionConfidence::parse(req_str(

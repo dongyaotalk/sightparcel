@@ -61,6 +61,7 @@ pub(crate) struct Document {
     pub(crate) original: Option<(PathBuf, Manifest, Reservation)>,
     pub(crate) crop: Rect,
     pub(crate) confidence: ConversionConfidence,
+    pub(crate) scroll: Option<sightparcel_artifact::ScrollMetadata>,
 }
 
 pub(crate) fn fresh() -> Call<UuidV4> {
@@ -254,6 +255,17 @@ impl Document {
                 annotations: self.editor.annotations().to_vec(),
             };
             prepare_revision(&mut a.core, &t.op, original, expected, next, &BUDGET)
+        } else if let Some(scroll) = self.scroll {
+            let spec = ArtifactSpec::Scroll {
+                artifact_id: fresh()?,
+                revision_id: id,
+                source_pixels: self.editor.source(),
+                conversion_confidence: self.confidence,
+                scroll,
+                crop: self.crop,
+                annotations: self.editor.annotations().to_vec(),
+            };
+            prepare_directory(&mut a.core, &t.op, spec)
         } else {
             let spec = ArtifactSpec::Editable {
                 artifact_id: fresh()?,
@@ -291,6 +303,7 @@ pub unsafe extern "C" fn capture_editor_start(
                 return Err(BUSY);
             }
             let confidence = confidence_for(a.color, assumed_srgb)?;
+            let scroll = a.scroll_meta.take();
             let source = a.take_pixels().ok_or(STALE)?;
             let crop = source.bounds();
             let editor = Editor::open(source, vec![]).map_err(core_error)?;
@@ -300,6 +313,7 @@ pub unsafe extern "C" fn capture_editor_start(
                 original: None,
                 crop,
                 confidence,
+                scroll,
             });
             Ok(())
         })
@@ -349,6 +363,7 @@ pub unsafe extern "C" fn capture_editor_load(
                 editor,
                 crop,
                 confidence,
+                scroll: manifest.source.as_ref().and_then(|s| s.scroll),
                 original: Some((path.to_owned(), manifest, lease)),
             });
             Ok(())
@@ -370,7 +385,7 @@ pub unsafe extern "C" fn capture_editor_apply(
         // SAFETY: caller guarantees aligned, complete inputs.
         let (s, t, d) = unsafe { (input(s)?, input(t)?, input(desc)?) };
         if d.abi_major != 1
-            || !(1..=3).contains(&d.abi_minor)
+            || !(1..=4).contains(&d.abi_minor)
             || d.struct_size as usize != size_of::<CaptureEdit>()
         {
             return Err(VERSION);

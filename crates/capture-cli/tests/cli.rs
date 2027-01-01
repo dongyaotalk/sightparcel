@@ -666,3 +666,76 @@ fn composite_export_preserves_pixels_but_share_strips_the_map() {
         fs::read(share.join(&manifest.resources[0].path)).unwrap()
     );
 }
+
+#[test]
+fn scroll_export_preserves_pixels_and_share_strips_scroll_metadata() {
+    use sightparcel_artifact::ScrollMetadata;
+    use sightparcel_core::{StitchConfig, Stitcher};
+
+    let tmp = TempDir::new("scroll-cli");
+    let dir = tmp.path().join("stitched.capart");
+    let output = tmp.path().join("stitched.png");
+    let share = tmp.path().join("shared.capart");
+    let budget = Budget::default();
+    let cancel = Cancellation::default();
+
+    let (w, view_h, doc_h) = (64usize, 48usize, 96usize);
+    let mut doc = vec![0u8; w * doc_h * 4];
+    for y in 0..doc_h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            doc[i..i + 4].copy_from_slice(&[
+                ((y * 19 + x * 3) & 0xFF) as u8,
+                ((y * 11) ^ (x * 7)) as u8,
+                ((y + 40) & 0xFF) as u8,
+                255,
+            ]);
+        }
+    }
+    let cfg = StitchConfig::for_viewport(w as u32, view_h as u32).unwrap();
+    let mut st = Stitcher::new(budget.clone(), w as u32, view_h as u32, cfg).unwrap();
+    for &off in &[0usize, 24, 48] {
+        st.feed_rgba(w * 4, &doc[off * w * 4..(off + view_h) * w * 4], &cancel)
+            .unwrap();
+    }
+    let segs = st.finish(&cancel).unwrap();
+    let seg = &segs[0];
+
+    let mut session = Session::default();
+    let cap = session.acquire().unwrap();
+    session.acquired(&cap).unwrap();
+    let op = session.prepare(&cap).unwrap();
+    let prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::Scroll {
+            artifact_id: UuidV4::from_random_bytes([7; 16]),
+            revision_id: UuidV4::from_random_bytes([8; 16]),
+            source_pixels: &seg.pixels,
+            conversion_confidence: ConversionConfidence::Verified,
+            scroll: ScrollMetadata::from_segment(seg),
+            crop: seg.pixels.bounds(),
+            annotations: vec![],
+        },
+    )
+    .unwrap();
+    commit_directory(&mut session, &prepared, &dir).unwrap();
+
+    let input = dir.to_str().unwrap();
+    assert_eq!(run_cli(&["validate", input]).0, EXIT_OK);
+    for (command, path) in [("export-image", &output), ("share", &share)] {
+        let (code, _, err) = run_cli(&[command, input, path.to_str().unwrap()]);
+        assert_eq!(code, EXIT_OK, "{err}");
+    }
+    let (manifest, flat) = sightparcel_artifact::read_canvas(&share, &budget, &cancel).unwrap();
+    assert_eq!(manifest.kind, ArtifactKind::FlattenedShare);
+    assert!(manifest.source.is_none() && manifest.required_features.is_empty());
+    assert!(!fs::read_to_string(share.join("manifest.json"))
+        .unwrap()
+        .contains("scroll"));
+    assert_eq!(flat.bytes(), doc.as_slice());
+    assert_eq!(
+        fs::read(output).unwrap(),
+        fs::read(share.join(&manifest.resources[0].path)).unwrap()
+    );
+}

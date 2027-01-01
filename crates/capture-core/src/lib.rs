@@ -12,6 +12,7 @@ mod operation;
 mod pin;
 mod pixels;
 mod session;
+pub mod stitch;
 mod work;
 
 pub use budget::{Budget, Reservation, CPU_LIMIT, PIN_LIMIT};
@@ -25,6 +26,10 @@ pub use pin::{
 };
 pub use pixels::{blend, Pixels};
 pub use session::{Capture, Phase, Session};
+pub use stitch::{
+    publish_segments_with, FeedOutcome, SegmentPublicationSummary, StitchConfig, StitchError,
+    StitchedSegment, Stitcher,
+};
 
 pub use annotation::{
     validate_annotations, Annotation, AnnotationGeometry, Cap, Editor, Join, SubPixelPoint,
