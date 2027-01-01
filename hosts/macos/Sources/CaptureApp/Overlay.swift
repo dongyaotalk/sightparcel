@@ -39,16 +39,46 @@ private struct PendingInlineDraft {
     let replacesIndex: Int?
 }
 
+private struct InlinePayload {
+    let rgba: UInt32
+    let width16: UInt32
+    let start: InlinePoint
+    let end: InlinePoint
+    let points: [InlinePoint]
+    let fillRGBA: UInt32?
+    let aux: UInt32
+    let text: String
+    let maskData: Data?
+    let maskWidth: Int
+    let maskHeight: Int
+    let uploadMask: Bool
+
+    init(annotation: InlineAnnotation, uploadMask: Bool = false) {
+        self.rgba = annotation.rgba
+        self.width16 = annotation.width16
+        self.start = annotation.start
+        self.end = annotation.end
+        self.points = annotation.points
+        self.fillRGBA = annotation.fillRGBA
+        self.aux = annotation.aux
+        self.text = annotation.text
+        self.maskData = annotation.maskData
+        self.maskWidth = annotation.maskWidth
+        self.maskHeight = annotation.maskHeight
+        self.uploadMask = uploadMask
+    }
+}
+
 private enum PendingInlineOp {
-    case append(kind: InlineTool, rgba: UInt32, width16: UInt32, start: InlinePoint, end: InlinePoint, points: [InlinePoint], draftID: Int)
-    case replace(index: Int, kind: InlineTool, rgba: UInt32, width16: UInt32, start: InlinePoint, end: InlinePoint, points: [InlinePoint], draftID: Int)
+    case append(kind: InlineTool, payload: InlinePayload, draftID: Int)
+    case replace(index: Int, kind: InlineTool, payload: InlinePayload, draftID: Int)
     case remove(index: Int)
     case undo
     case redo
 
     var draftID: Int? {
         switch self {
-        case .append(_, _, _, _, _, _, let id), .replace(_, _, _, _, _, _, _, let id): return id
+        case .append(_, _, let id), .replace(_, _, _, let id): return id
         case .remove, .undo, .redo: return nil
         }
     }
@@ -253,6 +283,13 @@ final class SelectionView: NSView {
     private var liveDraftReplacesIndex: Int?
     private var selectedAnnotationIndex: Int?
     private var inlineNoticeText: String?
+    private var inlineTextField: NSTextField?
+    private var inlineEditingTextIndex: Int?
+    private var inlineEditingStepIndex: Int?
+    private var inlineTextOrigin: InlinePoint = InlinePoint(x16: 0, y16: 0)
+    private var pendingInlineClick: (tool: InlineTool, local: InlinePoint)?
+    private static let inlineStepSidePx: Int64 = 44
+    private static let inlineMosaicBlockPx: UInt32 = 12
 
     private var interaction: Interaction?
     private var hoverPoint: CGPoint?
@@ -292,6 +329,15 @@ final class SelectionView: NSView {
     var inlineHistoryCounts: (undo: Int, redo: Int) { (inlineUndoCount, inlineRedoCount) }
     var inlinePreviewImageForTest: CGImage? { inlinePreviewImage }
     var inlineBaseImageForTest: CGImage? { inlineBaseImage }
+    var inlineEditorActiveForTest: Bool { inlineTextField != nil }
+
+    func inlineCommitEditorForTest(_ value: String) {
+        inlineTextField?.stringValue = value
+        commitInlineTextEditor()
+    }
+
+    func inlineCancelEditorForTest() { cancelInlineTextEditor() }
+    func inlineNextStepForTest() -> UInt32? { Self.nextStepNumber(in: effectiveAnnotations()) }
     var activeToolForTest: InlineTool? { activeTool }
     var hasFrozenReferenceForTest: Bool { frozen != nil }
 
@@ -455,6 +501,11 @@ final class SelectionView: NSView {
         manualToolbarOrigin = nil
         scrollNoticeText = nil
         inlineNoticeText = nil
+        inlineTextField?.removeFromSuperview()
+        inlineTextField = nil
+        inlineEditingTextIndex = nil
+        inlineEditingStepIndex = nil
+        pendingInlineClick = nil
         activeTool = nil
         colorIndex = 0
         widthIndex = 1
@@ -896,6 +947,11 @@ final class SelectionView: NSView {
         case .line: return "toolLine"
         case .arrow: return "toolArrow"
         case .pen: return "toolPen"
+        case .ellipse: return "toolEllipse"
+        case .mosaic: return "toolMosaic"
+        case .text: return "toolText"
+        case .step: return "toolStep"
+        case .highlight: return "toolHighlight"
         }
     }
 
@@ -1005,7 +1061,9 @@ final class SelectionView: NSView {
             grip.widthAnchor.constraint(equalToConstant: 14).isActive = true
             views.append(grip)
         }
-        makeToolButtons(iconWidth: 25).forEach(add)
+        // Folded/compact widths show the original four direct tools; the remaining
+        // UX04 tools stay available from the More menu with the same shortcuts.
+        makeToolButtons(iconWidth: 25).prefix(4).forEach(add)
         views.append(ToolbarDividerView())
         makeUndoRedoButtons(iconWidth: 25).forEach(add)
         views.append(ToolbarDividerView())
@@ -1807,15 +1865,34 @@ final class SelectionView: NSView {
         )
     }
 
+    static func nextStepNumber(in annotations: [InlineAnnotation]) -> UInt32? {
+        let maxNumber = annotations.filter { $0.kind == .step }.map(\.aux).max() ?? 0
+        guard maxNumber < 999 else { return nil }
+        return maxNumber + 1
+    }
+
+    private func contrastColor(_ rgba: UInt32) -> CGColor {
+        let r = Double((rgba >> 24) & 0xff), g = Double((rgba >> 16) & 0xff), b = Double((rgba >> 8) & 0xff)
+        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+        return luma > 0.58 ? CGColor(gray: 0.06, alpha: 1) : CGColor(gray: 0.98, alpha: 1)
+    }
+
     private func draftAnnotation(tool: InlineTool, rgba: UInt32, width16: UInt32,
-                                 start: InlinePoint, end: InlinePoint, points: [InlinePoint]) -> InlineAnnotation {
+                                 start: InlinePoint, end: InlinePoint, points: [InlinePoint]) -> InlineAnnotation? {
+        let W = cropW16, H = cropH16
         switch tool {
-        case .rectangle:
+        case .rectangle, .ellipse, .mosaic, .highlight:
             let minX = min(start.x16, end.x16), maxX = max(start.x16, end.x16)
             let minY = min(start.y16, end.y16), maxY = max(start.y16, end.y16)
-            return InlineAnnotation(index: -1, kind: .rectangle, rgba: rgba, width16: width16,
+            let isHighlight = tool == .highlight
+            let rgb = rgba & 0xffffff00
+            let stroke = isHighlight ? (rgb | 0xb3) : rgba
+            let fill: UInt32? = isHighlight ? (rgb | 0x66) : nil
+            return InlineAnnotation(index: -1, kind: tool, rgba: stroke, width16: width16,
                                     start: InlinePoint(x16: minX, y16: minY),
-                                    end: InlinePoint(x16: maxX, y16: maxY), points: [])
+                                    end: InlinePoint(x16: maxX, y16: maxY), points: [],
+                                    fillRGBA: fill,
+                                    aux: tool == .mosaic ? Self.inlineMosaicBlockPx : 0)
         case .line, .arrow:
             return InlineAnnotation(index: -1, kind: tool, rgba: rgba, width16: width16,
                                     start: start, end: end, points: [])
@@ -1824,10 +1901,22 @@ final class SelectionView: NSView {
             let e = points.last ?? end
             return InlineAnnotation(index: -1, kind: .pen, rgba: rgba, width16: width16,
                                     start: s, end: e, points: points)
+        case .step:
+            guard let number = Self.nextStepNumber(in: effectiveAnnotations()) else { return nil }
+            let side = min(Self.inlineStepSidePx * 16, W, H)
+            guard side > 0 else { return nil }
+            let x0 = clamp64(start.x16 - side / 2, 0, max(0, W - side))
+            let y0 = clamp64(start.y16 - side / 2, 0, max(0, H - side))
+            return InlineAnnotation(index: -1, kind: .step, rgba: rgba, width16: width16,
+                                    start: InlinePoint(x16: x0, y16: y0),
+                                    end: InlinePoint(x16: x0 + side, y16: y0 + side), points: [],
+                                    aux: number)
+        case .text:
+            return nil
         }
     }
 
-    private func makeDraft(tool: InlineTool, start: InlinePoint, end: InlinePoint, points: [InlinePoint]) -> InlineAnnotation {
+    private func makeDraft(tool: InlineTool, start: InlinePoint, end: InlinePoint, points: [InlinePoint]) -> InlineAnnotation? {
         draftAnnotation(tool: tool, rgba: currentRGBA, width16: currentWidth16,
                         start: start, end: end, points: points)
     }
@@ -1852,6 +1941,7 @@ final class SelectionView: NSView {
                     self.releaseFrozenForInline()
                     self.rebuildHUD()
                     self.dispatchNextInlineEdit()
+                    self.performPendingInlineClickIfNeeded()
                     if let pt = self.hoverPoint { self.applyCursor(at: pt) }
                 } catch {
                     self.inlineActive = false
@@ -1928,15 +2018,29 @@ final class SelectionView: NSView {
     }
 
     private func makeDrawing(for op: PendingInlineOp) -> Drawing {
+        func configure(_ kind: InlineTool, _ payload: InlinePayload, index: UInt32) -> Drawing {
+            var drawing = Drawing(command: kind.command, index: index, rgba: payload.rgba,
+                                  width16: payload.width16)
+            drawing.points = kind == .pen
+                ? payload.points.map(\.capturePoint)
+                : [payload.start.capturePoint, payload.end.capturePoint]
+            drawing.fillRGBA = payload.fillRGBA
+            drawing.aux = payload.aux
+            if kind == .text {
+                drawing.text = payload.text
+                if payload.uploadMask, let mask = payload.maskData {
+                    drawing.mask = mask
+                    drawing.maskWidth = UInt32(payload.maskWidth)
+                    drawing.maskHeight = UInt32(payload.maskHeight)
+                }
+            }
+            return drawing
+        }
         switch op {
-        case .append(let kind, let rgba, let width16, let start, let end, let points, _):
-            var drawing = Drawing(command: kind.command, index: UInt32.max, rgba: rgba, width16: width16)
-            drawing.points = kind == .pen ? points.map(\.capturePoint) : [start.capturePoint, end.capturePoint]
-            return drawing
-        case .replace(let index, let kind, let rgba, let width16, let start, let end, let points, _):
-            var drawing = Drawing(command: kind.command, index: UInt32(index), rgba: rgba, width16: width16)
-            drawing.points = kind == .pen ? points.map(\.capturePoint) : [start.capturePoint, end.capturePoint]
-            return drawing
+        case .append(let kind, let payload, _):
+            return configure(kind, payload, index: UInt32.max)
+        case .replace(let index, let kind, let payload, _):
+            return configure(kind, payload, index: UInt32(index))
         case .remove(let index):
             return Drawing(command: UInt32(SP_REMOVE), index: UInt32(index), points: [])
         case .undo:
@@ -1978,7 +2082,9 @@ final class SelectionView: NSView {
                     } else {
                         self.validateInlineSelection()
                     }
-                    self.inlineNoticeText = nil
+                    if self.activeTool != .mosaic {
+                        self.inlineNoticeText = nil
+                    }
                 } catch {
                     self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
                     self.updateInlineVectorOverlay()
@@ -2066,14 +2172,19 @@ final class SelectionView: NSView {
             )
         }
         let path = CGMutablePath()
-        switch a.kind {
-        case .rectangle:
+        func boxPath() -> CGRect {
             let minX = min(a.start.x16, a.end.x16), maxX = max(a.start.x16, a.end.x16)
             let minY = min(a.start.y16, a.end.y16), maxY = max(a.start.y16, a.end.y16)
             let p0 = local(InlinePoint(x16: minX, y16: minY))
             let p1 = local(InlinePoint(x16: maxX, y16: maxY))
-            path.addRect(CGRect(x: min(p0.x, p1.x), y: min(p0.y, p1.y),
-                                width: abs(p1.x - p0.x), height: abs(p0.y - p1.y)))
+            return CGRect(x: min(p0.x, p1.x), y: min(p0.y, p1.y),
+                          width: abs(p1.x - p0.x), height: abs(p0.y - p1.y))
+        }
+        switch a.kind {
+        case .rectangle, .highlight, .mosaic, .text:
+            path.addRect(boxPath())
+        case .ellipse, .step:
+            path.addEllipse(in: boxPath())
         case .line, .arrow:
             let s = local(a.start), e = local(a.end)
             path.move(to: s)
@@ -2122,14 +2233,92 @@ final class SelectionView: NSView {
         if needsVector {
             inlineVectorLayer.isHidden = false
             inlineVectorLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+            func localRect(_ a: InlineAnnotation) -> CGRect {
+                let b = a.bounds
+                let p0 = inlineLocalViewPoint(InlinePoint(x16: b.minX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
+                let p1 = inlineLocalViewPoint(InlinePoint(x16: b.maxX, y16: b.maxY), sel: sel, cropW: cropW, cropH: cropH)
+                return CGRect(x: min(p0.x, p1.x), y: min(p0.y, p1.y),
+                              width: abs(p1.x - p0.x), height: abs(p1.y - p0.y))
+            }
             for annotation in effectiveAnnotations() {
+                let rect = localRect(annotation)
+                if annotation.kind == .text {
+                    if let mask = annotation.maskData,
+                       let image = InlineImage.maskImage(mask, width: annotation.maskWidth,
+                                                         height: annotation.maskHeight,
+                                                         color: annotation.rgba) {
+                        let textLayer = CALayer()
+                        textLayer.frame = rect
+                        textLayer.contents = image
+                        textLayer.contentsScale = viewScale
+                        textLayer.contentsGravity = .resize
+                        textLayer.magnificationFilter = .nearest
+                        inlineVectorLayer.addSublayer(textLayer)
+                    } else {
+                        let alt = CAShapeLayer()
+                        alt.frame = CGRect(origin: .zero, size: sel.size)
+                        alt.contentsScale = viewScale
+                        alt.path = vectorPath(for: annotation, cropW: cropW, cropH: cropH, sel: sel)
+                        alt.fillColor = nil
+                        alt.strokeColor = rgbaColor(annotation.rgba)
+                        alt.lineWidth = 1.5
+                        alt.lineDashPattern = [4, 3]
+                        inlineVectorLayer.addSublayer(alt)
+                    }
+                    continue
+                }
                 let shape = CAShapeLayer()
                 shape.frame = CGRect(origin: .zero, size: sel.size)
                 shape.contentsScale = viewScale
+                let lineWidth = annotation.strokeWidthPx * sel.width / CGFloat(cropW)
+                if annotation.kind == .step {
+                    // Digits drawn inside the badge; the badge itself is a filled ellipse.
+                    let path = CGMutablePath()
+                    path.addEllipse(in: rect)
+                    shape.path = path
+                    shape.fillColor = rgbaColor(annotation.rgba)
+                    shape.strokeColor = nil
+                    inlineVectorLayer.addSublayer(shape)
+                    let label = CATextLayer()
+                    let textHeight = max(8, rect.height * 0.62)
+                    label.frame = CGRect(x: rect.minX, y: rect.midY - textHeight * 0.62,
+                                         width: rect.width, height: textHeight * 1.2)
+                    label.string = "\(annotation.aux)"
+                    label.alignmentMode = .center
+                    label.font = CGFont("HelveticaNeue-Bold" as CFString) ?? CGFont("Helvetica-Bold" as CFString)
+                    label.fontSize = textHeight * 0.86
+                    label.foregroundColor = contrastColor(annotation.rgba)
+                    label.contentsScale = viewScale
+                    inlineVectorLayer.addSublayer(label)
+                    continue
+                }
+                if annotation.kind == .mosaic {
+                    // Block grid approximation while a live drag/pending op is in flight;
+                    // committed preview pixels come straight from the Rust renderer.
+                    let path = CGMutablePath()
+                    path.addRect(rect)
+                    let blockPx = max(2, CGFloat(annotation.aux))
+                    let bw = blockPx / CGFloat(cropW) * sel.width
+                    let bh = blockPx / CGFloat(cropH) * sel.height
+                    if bw >= 1, bh >= 1 {
+                        var x = rect.minX + bw
+                        while x < rect.maxX { path.move(to: CGPoint(x: x, y: rect.minY)); path.addLine(to: CGPoint(x: x, y: rect.maxY)); x += bw }
+                        var y = rect.minY + bh
+                        while y < rect.maxY { path.move(to: CGPoint(x: rect.minX, y: y)); path.addLine(to: CGPoint(x: rect.maxX, y: y)); y += bh }
+                    }
+                    shape.path = path
+                    shape.fillColor = CGColor(srgbRed: 0.45, green: 0.45, blue: 0.45, alpha: 0.35)
+                    shape.strokeColor = rgbaColor(annotation.rgba)
+                    shape.lineWidth = max(1, lineWidth * 0.35)
+                    shape.lineCap = .butt
+                    shape.lineJoin = .miter
+                    inlineVectorLayer.addSublayer(shape)
+                    continue
+                }
                 shape.path = vectorPath(for: annotation, cropW: cropW, cropH: cropH, sel: sel)
-                shape.fillColor = nil
+                shape.fillColor = annotation.fillRGBA.map(rgbaColor)
                 shape.strokeColor = rgbaColor(annotation.rgba)
-                shape.lineWidth = annotation.strokeWidthPx * sel.width / CGFloat(cropW)
+                shape.lineWidth = lineWidth
                 shape.lineCap = .round
                 shape.lineJoin = .round
                 inlineVectorLayer.addSublayer(shape)
@@ -2154,8 +2343,7 @@ final class SelectionView: NSView {
             return
         }
         var handlePoints: [InlinePoint] = []
-        switch selected.kind {
-        case .rectangle:
+        if selected.handlesAreCorners {
             let b = selected.bounds
             handlePoints = [
                 InlinePoint(x16: b.minX, y16: b.minY),
@@ -2163,10 +2351,8 @@ final class SelectionView: NSView {
                 InlinePoint(x16: b.maxX, y16: b.maxY),
                 InlinePoint(x16: b.minX, y16: b.maxY),
             ]
-        case .line, .arrow:
+        } else if selected.kind == .line || selected.kind == .arrow {
             handlePoints = [selected.start, selected.end]
-        case .pen:
-            handlePoints = []
         }
         guard !handlePoints.isEmpty else {
             inlineHandlesLayer.path = nil
@@ -2199,8 +2385,7 @@ final class SelectionView: NSView {
         let cropW = cropPixelWidth, cropH = cropPixelHeight
         guard cropW > 0, cropH > 0 else { return nil }
         var points: [(InlineHandle, InlinePoint)] = []
-        switch a.kind {
-        case .rectangle:
+        if a.handlesAreCorners {
             let b = a.bounds
             points = [
                 (.corner(0), InlinePoint(x16: b.minX, y16: b.minY)),
@@ -2208,9 +2393,9 @@ final class SelectionView: NSView {
                 (.corner(2), InlinePoint(x16: b.maxX, y16: b.maxY)),
                 (.corner(3), InlinePoint(x16: b.minX, y16: b.maxY)),
             ]
-        case .line, .arrow:
+        } else if a.kind == .line || a.kind == .arrow {
             points = [(.start, a.start), (.end, a.end)]
-        case .pen:
+        } else {
             return nil
         }
         var best: (InlineHandle, CGFloat)?
@@ -2228,10 +2413,19 @@ final class SelectionView: NSView {
         guard cropW > 0, cropH > 0 else { return nil }
         let scaleFactor = sel.width / CGFloat(cropW)
         let list = inlineAnnotations
+        func localRect(_ a: InlineAnnotation) -> CGRect {
+            let b = a.bounds
+            let p0 = inlineViewPoint(InlinePoint(x16: b.minX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
+            let p1 = inlineViewPoint(InlinePoint(x16: b.maxX, y16: b.maxY), sel: sel, cropW: cropW, cropH: cropH)
+            return CGRect(x: min(p0.x, p1.x), y: min(p0.y, p1.y),
+                          width: abs(p1.x - p0.x), height: abs(p0.y - p1.y))
+        }
         for a in list.reversed() {
-            let tol = max(4.0, a.strokeWidthPx * scaleFactor / 2 + 3.0)
             switch a.kind {
+            case .ellipse, .highlight, .mosaic, .step, .text:
+                if localRect(a).insetBy(dx: -3, dy: -3).contains(point) { return a }
             case .rectangle:
+                let tol = max(4.0, a.strokeWidthPx * scaleFactor / 2 + 3.0)
                 let b = a.bounds
                 let tl = inlineViewPoint(InlinePoint(x16: b.minX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
                 let tr = inlineViewPoint(InlinePoint(x16: b.maxX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
@@ -2239,12 +2433,14 @@ final class SelectionView: NSView {
                 let bl = inlineViewPoint(InlinePoint(x16: b.minX, y16: b.maxY), sel: sel, cropW: cropW, cropH: cropH)
                 let d = min(min(distanceToSegment(point, tl, tr), distanceToSegment(point, tr, br)),
                             min(distanceToSegment(point, br, bl), distanceToSegment(point, bl, tl)))
-                if d <= tol { return a }
+                if d <= tol || localRect(a).contains(point) { return a }
             case .line, .arrow:
+                let tol = max(4.0, a.strokeWidthPx * scaleFactor / 2 + 3.0)
                 let s = inlineViewPoint(a.start, sel: sel, cropW: cropW, cropH: cropH)
                 let e = inlineViewPoint(a.end, sel: sel, cropW: cropW, cropH: cropH)
                 if distanceToSegment(point, s, e) <= tol { return a }
             case .pen:
+                let tol = max(4.0, a.strokeWidthPx * scaleFactor / 2 + 3.0)
                 if a.points.count == 1 {
                     let v = inlineViewPoint(a.points[0], sel: sel, cropW: cropW, cropH: cropH)
                     if hypot(point.x - v.x, point.y - v.y) <= tol { return a }
@@ -2259,14 +2455,6 @@ final class SelectionView: NSView {
                     if best <= tol { return a }
                 }
             }
-        }
-        for a in list.reversed() where a.kind == .rectangle {
-            let b = a.bounds
-            let tl = inlineViewPoint(InlinePoint(x16: b.minX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
-            let br = inlineViewPoint(InlinePoint(x16: b.maxX, y16: b.maxY), sel: sel, cropW: cropW, cropH: cropH)
-            let rect = CGRect(x: min(tl.x, br.x), y: min(tl.y, br.y),
-                              width: abs(br.x - tl.x), height: abs(tl.y - br.y))
-            if rect.contains(point) { return a }
         }
         return nil
     }
@@ -2308,9 +2496,9 @@ final class SelectionView: NSView {
     private func constrainedDrawingPoint(tool: InlineTool, start: InlinePoint, candidate: InlinePoint, shift: Bool) -> InlinePoint {
         let W = cropW16, H = cropH16
         switch tool {
-        case .rectangle:
+        case .rectangle, .ellipse, .highlight, .mosaic:
             var ex = candidate.x16, ey = candidate.y16
-            if shift {
+            if shift && tool != .mosaic {
                 let dx = ex - start.x16, dy = ey - start.y16
                 let sx: Int64 = dx >= 0 ? 1 : -1
                 let sy: Int64 = dy >= 0 ? 1 : -1
@@ -2327,7 +2515,7 @@ final class SelectionView: NSView {
         case .line, .arrow:
             if shift { return constrainedLineEnd(from: start, candidate: candidate) }
             return candidate
-        case .pen:
+        case .pen, .text, .step:
             return candidate
         }
     }
@@ -2338,15 +2526,25 @@ final class SelectionView: NSView {
         if shift {
             if abs(dx) >= abs(dy) { dy = 0 } else { dx = 0 }
         }
+        if original.kind == .text {
+            // Text boxes must stay whole-pixel aligned so the stored mask origin
+            // continues to match the Rust geometry exactly.
+            dx = Int64((Double(dx) / 16.0).rounded()) * 16
+            dy = Int64((Double(dy) / 16.0).rounded()) * 16
+        }
         let b = original.bounds
         dx = clamp64(dx, -b.minX, W - b.maxX)
         dy = clamp64(dy, -b.minY, H - b.maxY)
+        if original.kind == .text {
+            dx = Int64((Double(dx) / 16.0).rounded()) * 16
+            dy = Int64((Double(dy) / 16.0).rounded()) * 16
+        }
         return original.translated(dx: dx, dy: dy)
     }
 
     private func resizedAnnotation(_ original: InlineAnnotation, handle: InlineHandle, delta: (Int64, Int64), shift: Bool) -> InlineAnnotation {
         let W = cropW16, H = cropH16
-        if original.kind == .rectangle {
+        if original.kind.isResizable {
             guard case .corner(let idx) = handle, idx >= 0, idx < 4 else { return original }
             let b = original.bounds
             let corners = [
@@ -2373,8 +2571,7 @@ final class SelectionView: NSView {
                 if my == opposite.y16 { my = clamp64(my + (my < H ? 1 : -1), 0, H) }
                 if mx == opposite.x16 || my == opposite.y16 { return original }
             }
-            return InlineAnnotation(
-                index: original.index, kind: .rectangle, rgba: original.rgba, width16: original.width16,
+            return original.replacing(
                 start: InlinePoint(x16: min(mx, opposite.x16), y16: min(my, opposite.y16)),
                 end: InlinePoint(x16: max(mx, opposite.x16), y16: max(my, opposite.y16)),
                 points: []
@@ -2409,6 +2606,11 @@ final class SelectionView: NSView {
     private func selectTool(_ tool: InlineTool, toggle: Bool) {
         guard !hasConfirmed, !inlineOutputInFlight, deferredInlineOutput == nil, !inlineDragActive else { return }
         if toggle, activeTool == tool { activeTool = nil } else { activeTool = tool }
+        if activeTool == .mosaic {
+            inlineNoticeText = L10n.mosaicNotRedaction
+        } else if inlineNoticeText == L10n.mosaicNotRedaction {
+            inlineNoticeText = nil
+        }
         liveDraft = nil
         liveDraftReplacesIndex = nil
         rebuildHUD()
@@ -2464,9 +2666,224 @@ final class SelectionView: NSView {
 
     // MARK: Inline pointer handling
 
-    private func mouseDownInline(at loc: CGPoint) {
+    private func performPendingInlineClickIfNeeded() {
+        guard let pending = pendingInlineClick else { return }
+        pendingInlineClick = nil
+        guard inlineActive, inlineReady, inlineEditingEnabled else { return }
+        switch pending.tool {
+        case .text:
+            if let hit = hitAnnotation(at: inlineViewPoint(pending.local)) , hit.kind == .text {
+                beginInlineTextEdit(textIndex: hit.index, stepIndex: nil, at: nil)
+            } else {
+                beginInlineTextEdit(textIndex: nil, stepIndex: nil, at: pending.local)
+            }
+        case .step:
+            placeStep(at: pending.local)
+        default:
+            break
+        }
+    }
+
+    private func placeStep(at local: InlinePoint) {
+        guard inlineActive, inlineReady, inlineEditingEnabled else { return }
+        guard Self.nextStepNumber(in: effectiveAnnotations()) != nil else {
+            inlineNoticeText = L10n.stepLimitReached
+            rebuildHUD()
+            return
+        }
+        guard let draft = draftAnnotation(tool: .step, rgba: currentRGBA, width16: currentWidth16,
+                                          start: local, end: local, points: []) else {
+            inlineNoticeText = L10n.stepLimitReached
+            rebuildHUD()
+            return
+        }
+        let id = nextDraftID
+        nextDraftID += 1
+        pendingDrafts.append(PendingInlineDraft(id: id, annotation: draft, replacesIndex: nil))
+        inlinePendingOps.append(.append(kind: .step, payload: InlinePayload(annotation: draft), draftID: id))
+        dispatchNextInlineEdit()
+        updateInlineVectorOverlay()
+        rebuildHUD()
+    }
+
+    private func beginInlineTextEdit(textIndex: Int?, stepIndex: Int?, at local: InlinePoint?) {
+        guard inlineActive, inlineReady, inlineEditingEnabled else { return }
+        inlineTextField?.removeFromSuperview()
+        inlineTextField = nil
+        inlineEditingTextIndex = textIndex
+        inlineEditingStepIndex = stepIndex
+        let editing: InlineAnnotation?
+        if let textIndex {
+            editing = inlineAnnotations.first(where: { $0.index == textIndex && $0.kind == .text })
+        } else if let stepIndex {
+            editing = inlineAnnotations.first(where: { $0.index == stepIndex && $0.kind == .step })
+        } else {
+            editing = nil
+        }
+        if textIndex != nil && editing == nil { inlineEditingTextIndex = nil; return }
+        if stepIndex != nil && editing == nil { inlineEditingStepIndex = nil; return }
+        guard let sel = selectedViewRect else { return }
+        let field: NSTextField
+        if let step = editing {
+            let cx = inlineViewPoint(InlinePoint(x16: (step.start.x16 + step.end.x16) / 2,
+                                                 y16: (step.start.y16 + step.end.y16) / 2),
+                                     sel: sel, cropW: cropPixelWidth, cropH: cropPixelHeight)
+            field = NSTextField(frame: CGRect(x: cx.x - 36, y: cx.y - 12, width: 72, height: 24))
+            field.stringValue = "\(step.aux)"
+            field.setAccessibilityLabel(L10n.stepEditorAccessibility)
+        } else if let text = editing {
+            let b = text.bounds
+            let topLeft = InlinePoint(x16: b.minX, y16: b.minY)
+            let p = inlineViewPoint(topLeft, sel: sel, cropW: cropPixelWidth, cropH: cropPixelHeight)
+            field = NSTextField(frame: CGRect(x: p.x, y: p.y - 26, width: min(320, max(120, sel.maxX - p.x)), height: 26))
+            field.stringValue = text.text
+            field.setAccessibilityLabel(L10n.textEditorAccessibility)
+        } else {
+            let raw = local ?? InlinePoint(x16: 0, y16: 0)
+            let px = min(max(raw.x16 / 16, 0), Int64(max(0, cropPixelWidth - 1)))
+            let py = min(max(raw.y16 / 16, 0), Int64(max(0, cropPixelHeight - 1)))
+            inlineTextOrigin = InlinePoint(x16: px * 16, y16: py * 16)
+            let p = inlineViewPoint(inlineTextOrigin, sel: sel, cropW: cropPixelWidth, cropH: cropPixelHeight)
+            let maxWidth = max(120, sel.maxX - p.x)
+            field = NSTextField(frame: CGRect(x: p.x, y: p.y - 26, width: min(280, maxWidth), height: 26))
+            field.stringValue = ""
+            field.placeholderString = L10n.toolText
+            field.setAccessibilityLabel(L10n.textEditorAccessibility)
+        }
+        field.font = NSFont.systemFont(ofSize: 13)
+        field.isEditable = true
+        field.isSelectable = true
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.focusRingType = .default
+        field.delegate = self
+        addSubview(field)
+        window?.makeFirstResponder(field)
+        field.currentEditor()?.moveToEndOfLine(nil)
+        inlineTextField = field
+    }
+
+    private func cancelInlineTextEditor() {
+        guard let field = inlineTextField else { return }
+        field.delegate = nil
+        field.removeFromSuperview()
+        inlineTextField = nil
+        inlineEditingTextIndex = nil
+        inlineEditingStepIndex = nil
+        window?.makeFirstResponder(self)
+    }
+
+    private func commitInlineTextEditor() {
+        guard let field = inlineTextField else { return }
+        let raw = field.stringValue
+        let textIndex = inlineEditingTextIndex
+        let stepIndex = inlineEditingStepIndex
+        field.delegate = nil
+        field.removeFromSuperview()
+        inlineTextField = nil
+        inlineEditingTextIndex = nil
+        inlineEditingStepIndex = nil
+        window?.makeFirstResponder(self)
+        guard inlineActive, inlineReady, inlineEditingEnabled else { return }
+        if let stepIndex {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let original = inlineAnnotations.first(where: { $0.index == stepIndex && $0.kind == .step }) else { return }
+            guard let value = Int(trimmed), (1...999).contains(value) else {
+                inlineNoticeText = (Int(trimmed) ?? 0) > 999 ? L10n.stepLimitReached : L10n.stepInvalid
+                rebuildHUD()
+                return
+            }
+            if UInt32(value) == original.aux { rebuildHUD(); return }
+            let modified = original.replacing(aux: UInt32(value))
+            let id = nextDraftID; nextDraftID += 1
+            pendingDrafts.append(PendingInlineDraft(id: id, annotation: modified, replacesIndex: stepIndex))
+            inlinePendingOps.append(.replace(index: stepIndex, kind: .step,
+                                             payload: InlinePayload(annotation: modified), draftID: id))
+            dispatchNextInlineEdit(); updateInlineVectorOverlay(); rebuildHUD()
+            return
+        }
+        let original = textIndex.flatMap { idx in
+            inlineAnnotations.first(where: { $0.index == idx && $0.kind == .text })
+        }
+        if raw.isEmpty { rebuildHUD(); return }
+        if let original, raw == original.text { rebuildHUD(); return }
+        if raw.count > 256 || raw.utf8.count > 1024 {
+            inlineNoticeText = L10n.textTooLong; rebuildHUD(); return
+        }
+        let fontPx = CGFloat(original.map { $0.aux } ?? UInt32(TextMask.defaultFontSize * 16)) / 16.0
+        let mask: TextMask.Result
+        do {
+            mask = try TextMask.make(text: raw, fontSize: fontPx)
+        } catch {
+            inlineNoticeText = error.localizedDescription
+            rebuildHUD()
+            return
+        }
+        let maskW16 = Int64(mask.width) * 16, maskH16 = Int64(mask.height) * 16
+        guard maskW16 <= cropW16, maskH16 <= cropH16 else {
+            inlineNoticeText = L10n.textTooLarge; rebuildHUD(); return
+        }
+        var x0 = original?.bounds.minX ?? inlineTextOrigin.x16
+        var y0 = original?.bounds.minY ?? inlineTextOrigin.y16
+        x0 = clamp64(x0, 0, max(0, cropW16 - maskW16))
+        y0 = clamp64(y0, 0, max(0, cropH16 - maskH16))
+        // Keep the text box whole-pixel aligned for mask identity.
+        x0 = (x0 / 16) * 16
+        y0 = (y0 / 16) * 16
+        let origin = InlinePoint(x16: x0, y16: y0)
+        let corner = InlinePoint(x16: x0 + maskW16, y16: y0 + maskH16)
+        let font16 = UInt32((fontPx * 16).rounded())
+        let annotation = InlineAnnotation(
+            index: original?.index ?? -1, kind: .text,
+            rgba: original?.rgba ?? currentRGBA, width16: original?.width16 ?? currentWidth16,
+            start: origin, end: corner, points: [origin, corner],
+            fillRGBA: nil, aux: font16, text: raw,
+            maskWidth: mask.width, maskHeight: mask.height, maskData: mask.data
+        )
+        let id = nextDraftID; nextDraftID += 1
+        if let original {
+            pendingDrafts.append(PendingInlineDraft(id: id, annotation: annotation, replacesIndex: original.index))
+            inlinePendingOps.append(.replace(index: original.index, kind: .text,
+                                             payload: InlinePayload(annotation: annotation, uploadMask: true),
+                                             draftID: id))
+        } else {
+            pendingDrafts.append(PendingInlineDraft(id: id, annotation: annotation, replacesIndex: nil))
+            inlinePendingOps.append(.append(kind: .text,
+                                            payload: InlinePayload(annotation: annotation, uploadMask: true),
+                                            draftID: id))
+        }
+        inlineNoticeText = nil
+        dispatchNextInlineEdit(); updateInlineVectorOverlay(); rebuildHUD()
+    }
+
+    private func mouseDownInline(at loc: CGPoint, clickCount: Int) {
         guard let sel = selectedViewRect, let px = selectedPixels else { return }
         let local = inlinePoint(from: loc)
+        if clickCount >= 2 {
+            if let hit = hitAnnotation(at: loc), hit.kind == .text {
+                selectedAnnotationIndex = hit.index
+                beginInlineTextEdit(textIndex: hit.index, stepIndex: nil, at: nil)
+                return
+            }
+            if let hit = hitAnnotation(at: loc), hit.kind == .step {
+                selectedAnnotationIndex = hit.index
+                beginInlineTextEdit(textIndex: nil, stepIndex: hit.index, at: nil)
+                return
+            }
+        }
+        if let tool = activeTool, tool == .text {
+            if let hit = hitAnnotation(at: loc), hit.kind == .text {
+                selectedAnnotationIndex = hit.index
+                beginInlineTextEdit(textIndex: hit.index, stepIndex: nil, at: nil)
+            } else {
+                beginInlineTextEdit(textIndex: nil, stepIndex: nil, at: local)
+            }
+            return
+        }
+        if let tool = activeTool, tool == .step {
+            placeStep(at: local)
+            return
+        }
         if sel.insetBy(dx: -10, dy: -10).contains(loc),
            let index = selectedAnnotationIndex,
            let annotation = inlineAnnotations.first(where: { $0.index == index }),
@@ -2491,8 +2908,13 @@ final class SelectionView: NSView {
             return
         }
         if let tool = activeTool {
+            guard let draft = makeDraft(tool: tool, start: local, end: local, points: [local]) else {
+                inlineNoticeText = L10n.stepLimitReached
+                rebuildHUD()
+                return
+            }
             interaction = .drawing(tool: tool, start: local, current: local, points: [local], opened: true)
-            liveDraft = makeDraft(tool: tool, start: local, end: local, points: [local])
+            liveDraft = draft
             liveDraftReplacesIndex = nil
             applyCursor(at: loc)
             updateInlineVectorOverlay()
@@ -2530,6 +2952,7 @@ final class SelectionView: NSView {
         interaction = .drawing(tool: tool, start: start, current: end, points: nextPoints, opened: opened)
         liveDraft = makeDraft(tool: tool, start: start, end: end, points: nextPoints)
         liveDraftReplacesIndex = nil
+        if liveDraft == nil { inlineNoticeText = L10n.stepLimitReached }
         updateInlineVectorOverlay()
         applyCursor(at: endView)
     }
@@ -2568,12 +2991,14 @@ final class SelectionView: NSView {
         liveDraftReplacesIndex = nil
         let valid: Bool
         switch tool {
-        case .rectangle:
+        case .rectangle, .ellipse, .highlight, .mosaic, .step:
             valid = draft.end.x16 > draft.start.x16 && draft.end.y16 > draft.start.y16
         case .line, .arrow:
             valid = draft.start != draft.end
         case .pen:
             valid = draft.points.count >= 2 && zip(draft.points, draft.points.dropFirst()).allSatisfy { $0 != $1 }
+        case .text:
+            valid = false
         }
         guard valid else {
             updateInlineVectorOverlay()
@@ -2583,8 +3008,7 @@ final class SelectionView: NSView {
         let id = nextDraftID
         nextDraftID += 1
         pendingDrafts.append(PendingInlineDraft(id: id, annotation: draft, replacesIndex: nil))
-        inlinePendingOps.append(.append(kind: tool, rgba: draft.rgba, width16: draft.width16,
-                                        start: draft.start, end: draft.end, points: draft.points, draftID: id))
+        inlinePendingOps.append(.append(kind: tool, payload: InlinePayload(annotation: draft, uploadMask: false), draftID: id))
         dispatchNextInlineEdit()
         updateInlineVectorOverlay()
         rebuildHUD()
@@ -2609,13 +3033,18 @@ final class SelectionView: NSView {
         }
         let valid: Bool
         switch original.kind {
-        case .rectangle:
+        case .rectangle, .ellipse, .highlight, .mosaic, .step:
             valid = modified.end.x16 > modified.start.x16 && modified.end.y16 > modified.start.y16
         case .line, .arrow:
             valid = modified.start != modified.end
         case .pen:
             valid = modified.points.count >= 2
                 && zip(modified.points, modified.points.dropFirst()).allSatisfy { $0 != $1 }
+        case .text:
+            valid = modified.text == original.text && modified.maskWidth == original.maskWidth
+                && modified.maskHeight == original.maskHeight
+                && modified.start.x16 % 16 == 0 && modified.start.y16 % 16 == 0
+                && modified.end.x16 > modified.start.x16 && modified.end.y16 > modified.start.y16
         }
         guard valid else {
             updateInlineVectorOverlay()
@@ -2625,9 +3054,9 @@ final class SelectionView: NSView {
         let id = nextDraftID
         nextDraftID += 1
         pendingDrafts.append(PendingInlineDraft(id: id, annotation: modified, replacesIndex: index))
-        inlinePendingOps.append(.replace(index: index, kind: original.kind, rgba: original.rgba,
-                                         width16: original.width16, start: modified.start,
-                                         end: modified.end, points: modified.points, draftID: id))
+        inlinePendingOps.append(.replace(index: index, kind: original.kind,
+                                         payload: InlinePayload(annotation: modified, uploadMask: false),
+                                         draftID: id))
         dispatchNextInlineEdit()
         updateInlineVectorOverlay()
         rebuildHUD()
@@ -2654,8 +3083,11 @@ final class SelectionView: NSView {
         guard !hasConfirmed else { return }
         let loc = convert(event.locationInWindow, from: nil)
         hoverPoint = loc
+        if inlineTextField != nil {
+            commitInlineTextEditor()
+        }
         scrollNoticeText = nil
-        if inlineNoticeText != nil {
+        if inlineNoticeText != nil && activeTool != .mosaic {
             inlineNoticeText = nil
             rebuildHUD()
         }
@@ -2672,7 +3104,7 @@ final class SelectionView: NSView {
 
         if inlineActive {
             guard !inlineOutputInFlight, deferredInlineOutput == nil else { return }
-            mouseDownInline(at: loc)
+            mouseDownInline(at: loc, clickCount: event.clickCount)
             return
         }
 
@@ -2697,6 +3129,14 @@ final class SelectionView: NSView {
         if let sel = selectedViewRect, let anchor = selectedPixels, sel.contains(loc) {
             if let tool = activeTool {
                 let local = inlinePoint(from: loc)
+                if tool == .text || tool == .step {
+                    pendingInlineClick = (tool, local)
+                    liveDraft = nil
+                    liveDraftReplacesIndex = nil
+                    beginInlineOpenIfNeeded()
+                    applyCursor(at: loc)
+                    return
+                }
                 interaction = .drawing(tool: tool, start: local, current: local, points: [local], opened: false)
                 liveDraft = nil
                 liveDraftReplacesIndex = nil
@@ -2898,6 +3338,7 @@ final class SelectionView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard !hasConfirmed else { return }
+        if inlineTextField != nil { super.keyDown(with: event); return }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
         switch event.keyCode {
         case 53: // Esc: roll back active drag first, then dismiss transient notice, else cancel capture.
@@ -2982,7 +3423,7 @@ final class SelectionView: NSView {
             manualToolbarOrigin = nil
             scrollNoticeText = nil
             rebuildHUD()
-        case 18, 19, 20, 21: // 1-4 drawing tools.
+        case 18, 19, 20, 21, 22, 23, 24, 25, 26: // 1-9 annotation tools.
             guard flags.isEmpty else { return }
             if let tool = InlineTool(rawValue: UInt32(event.keyCode - 17)) {
                 selectTool(tool, toggle: true)
@@ -3004,6 +3445,7 @@ final class SelectionView: NSView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if inlineTextField != nil { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
         let key = event.charactersIgnoringModifiers?.lowercased()
         if flags == .command, key == "s" {
@@ -3019,5 +3461,24 @@ final class SelectionView: NSView {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+}
+
+extension SelectionView: NSTextFieldDelegate {
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            cancelInlineTextEditor()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            commitInlineTextEditor()
+            return true
+        }
+        return false
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, field === inlineTextField else { return }
+        commitInlineTextEditor()
     }
 }

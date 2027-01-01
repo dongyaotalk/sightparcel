@@ -19,7 +19,7 @@ MAX_RESOURCES = 128
 MAX_RESOURCE_BYTES = 160 * 1024 * 1024
 MAX_TOTAL_RESOURCE_BYTES = 512 * 1024 * 1024
 SUBPIXEL_SCALE = 16
-SUPPORTED_FEATURES = frozenset({"annotations-1", "composite-1", "scroll-1"})
+SUPPORTED_FEATURES = frozenset({"annotations-1", "annotations-2", "composite-1", "scroll-1"})
 
 
 class InvalidManifestError(ValueError):
@@ -238,6 +238,13 @@ def validate_manifest_semantics(manifest):
         deriv = res["derivation"]
         if role == "source" and deriv is not None:
             raise InvalidManifestError("source resource cannot have derivation")
+        if role == "mask" and deriv is not None:
+            raise InvalidManifestError("mask resource cannot have derivation")
+        if kind == "flattened_share" and role == "mask":
+            raise InvalidManifestError("flattened_share must not retain mask resources")
+        if role == "mask":
+            if kind != "editable" or not (1 <= res["width"] <= 4096 and 1 <= res["height"] <= 4096 and res["width"] * res["height"] <= 4 * 1024 * 1024):
+                raise InvalidManifestError("mask resource dimensions out of range")
         if kind == "flattened_share" and role == "rendered" and deriv is not None:
             raise InvalidManifestError("flattened_share cannot retain derivation")
         if (kind == "editable" and role in ("rendered", "derived")) or (
@@ -302,6 +309,8 @@ def validate_manifest_semantics(manifest):
         max_y = (src["bounds"]["y"] + src["bounds"]["height"]) * SUBPIXEL_SCALE
         seen_ann = set()
         points = 0
+        mask_refs = set()
+        new_kinds = {"ellipse", "highlight", "mosaic", "step", "text"}
         for idx, ann in enumerate(manifest["annotations"]):
             if ann["id"] in seen_ann:
                 raise InvalidManifestError("duplicate annotation id")
@@ -312,11 +321,13 @@ def validate_manifest_semantics(manifest):
             if c[3] == 0 and (c[0] or c[1] or c[2]):
                 raise InvalidManifestError("transparent annotation color must clear RGB")
             g = ann["geometry"]
+            kind_g = g["kind"]
             fill = ann["fill"]
-            if fill is not None and (g["kind"] != "rect" or (fill[3] == 0 and any(fill[:3]))):
-                raise InvalidManifestError("invalid fill")
-            if g["kind"] in ("line", "arrow", "pen"):
-                vertices = (g["points_p16"] if g["kind"] == "pen" else
+            if fill is not None:
+                if kind_g not in ("rect", "ellipse", "highlight") or (fill[3] == 0 and any(fill[:3])):
+                    raise InvalidManifestError("invalid fill")
+            if kind_g in ("line", "arrow", "pen"):
+                vertices = (g["points_p16"] if kind_g == "pen" else
                             [[g["start_x_16"], g["start_y_16"]], [g["end_x_16"], g["end_y_16"]]])
                 points += len(vertices)
                 for n, (px, py) in enumerate(vertices):
@@ -330,6 +341,33 @@ def validate_manifest_semantics(manifest):
                 x1, y1 = x0 + g["width_16"], y0 + g["height_16"]
                 if x0 < min_x or y0 < min_y or x1 > max_x or y1 > max_y:
                     raise InvalidManifestError("annotation box outside source bounds")
+                if kind_g == "step":
+                    if g["width_16"] != g["height_16"] or not (1 <= g["number"] <= 999):
+                        raise InvalidManifestError("invalid step geometry")
+                if kind_g == "mosaic":
+                    if not (2 <= g["block_size_px"] <= 128):
+                        raise InvalidManifestError("invalid mosaic block size")
+                if kind_g == "text":
+                    text = g["text"]
+                    if (not text or len(text) > 256 or len(text.encode("utf-8")) > 1024
+                            or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)):
+                        raise InvalidManifestError("invalid text content")
+                    if (x0 % 16 or y0 % 16 or g["width_16"] % 16 or g["height_16"] % 16):
+                        raise InvalidManifestError("text box must align to whole pixels")
+                    if not (128 <= g["font_size_p16"] <= 8192):
+                        raise InvalidManifestError("text size out of range")
+                    mask = by_id.get(g["mask_resource_id"])
+                    if mask is None or mask["role"] != "mask":
+                        raise InvalidManifestError("text mask reference missing or wrong role")
+                    if mask["width"] * 16 != g["width_16"] or mask["height"] * 16 != g["height_16"]:
+                        raise InvalidManifestError("text mask dimensions mismatch")
+                    mask_refs.add(g["mask_resource_id"])
+        for res in resources:
+            if res["role"] == "mask" and res["id"] not in mask_refs:
+                raise InvalidManifestError("unreferenced mask resource")
+        needs_v2 = any(a["geometry"]["kind"] in new_kinds for a in manifest["annotations"])
+        if ("annotations-2" in manifest["required_features"]) != needs_v2:
+            raise InvalidManifestError("annotations-2 must match extended annotation geometry")
     else:
         if manifest["source"] is not None:
             raise InvalidManifestError("flattened_share must not retain source")
@@ -348,7 +386,7 @@ def validate_manifest_semantics(manifest):
 
     # Feature support check runs ONLY after structure, limits, graph, geometry, and leakage checks.
     for ann in manifest["annotations"]:
-        if ann["stroke_width_p16"] < 16 or ann["geometry"]["kind"] in ("highlight", "redact"):
+        if ann["stroke_width_p16"] < 16 or ann["geometry"]["kind"] == "redact":
             raise UnsupportedFeatureError("unsupported stroke or geometry")
     for feature in manifest["required_features"]:
         if feature not in SUPPORTED_FEATURES:

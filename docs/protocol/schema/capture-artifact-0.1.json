@@ -37,7 +37,10 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["editable", "flattened_share"]
+      "enum": [
+        "editable",
+        "flattened_share"
+      ]
     },
     "required_features": {
       "type": "array",
@@ -49,8 +52,12 @@
     },
     "source": {
       "oneOf": [
-        { "type": "null" },
-        { "$ref": "#/definitions/source" }
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/source"
+        }
       ]
     },
     "crop": {
@@ -73,16 +80,55 @@
     }
   },
   "if": {
-    "properties": { "required_features": { "contains": { "const": "scroll-1" } } }
+    "properties": {
+      "required_features": {
+        "contains": {
+          "const": "scroll-1"
+        }
+      }
+    }
   },
   "then": {
     "properties": {
-      "kind": { "const": "editable" },
-      "source": { "required": ["scroll"], "not": { "anyOf": [{ "type": "null" }, { "required": ["composite"] }] } }
+      "kind": {
+        "const": "editable"
+      },
+      "source": {
+        "required": [
+          "scroll"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "required": [
+                "composite"
+              ]
+            }
+          ]
+        }
+      }
     }
   },
   "else": {
-    "properties": { "source": { "anyOf": [{ "type": "null" }, { "not": { "required": ["scroll"] } }] } }
+    "properties": {
+      "source": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "not": {
+              "required": [
+                "scroll"
+              ]
+            }
+          }
+        ]
+      }
+    }
   },
   "definitions": {
     "uuid_v4": {
@@ -104,7 +150,12 @@
     "rect": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["x", "y", "width", "height"],
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
       "properties": {
         "x": {
           "type": "integer",
@@ -129,33 +180,88 @@
       }
     },
     "positive_u32": {
-      "type": "integer", "minimum": 1, "maximum": 4294967295
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
     },
     "segment": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["index", "source_rect_px", "dest_rect_px", "rotation", "scale_num", "scale_den", "resampling"],
+      "required": [
+        "index",
+        "source_rect_px",
+        "dest_rect_px",
+        "rotation",
+        "scale_num",
+        "scale_den",
+        "resampling"
+      ],
       "properties": {
-        "index": { "type": "integer", "minimum": 0, "maximum": 31 },
-        "source_rect_px": { "$ref": "#/definitions/rect" },
-        "dest_rect_px": { "$ref": "#/definitions/rect" },
-        "rotation": { "type": "integer", "enum": [0, 90, 180, 270] },
-        "scale_num": { "$ref": "#/definitions/positive_u32" },
-        "scale_den": { "$ref": "#/definitions/positive_u32" },
-        "resampling": { "type": "string", "enum": ["none", "nearest"] }
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31
+        },
+        "source_rect_px": {
+          "$ref": "#/definitions/rect"
+        },
+        "dest_rect_px": {
+          "$ref": "#/definitions/rect"
+        },
+        "rotation": {
+          "type": "integer",
+          "enum": [
+            0,
+            90,
+            180,
+            270
+          ]
+        },
+        "scale_num": {
+          "$ref": "#/definitions/positive_u32"
+        },
+        "scale_den": {
+          "$ref": "#/definitions/positive_u32"
+        },
+        "resampling": {
+          "type": "string",
+          "enum": [
+            "none",
+            "nearest"
+          ]
+        }
       }
     },
     "composite": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mapping", "scale_num", "scale_den", "segments"],
+      "required": [
+        "mapping",
+        "scale_num",
+        "scale_den",
+        "segments"
+      ],
       "properties": {
-        "mapping": { "type": "string", "enum": ["same_density_composite", "resampled_composite"] },
-        "scale_num": { "$ref": "#/definitions/positive_u32" },
-        "scale_den": { "$ref": "#/definitions/positive_u32" },
+        "mapping": {
+          "type": "string",
+          "enum": [
+            "same_density_composite",
+            "resampled_composite"
+          ]
+        },
+        "scale_num": {
+          "$ref": "#/definitions/positive_u32"
+        },
+        "scale_den": {
+          "$ref": "#/definitions/positive_u32"
+        },
         "segments": {
-          "type": "array", "minItems": 2, "maxItems": 32,
-          "items": { "$ref": "#/definitions/segment" }
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/definitions/segment"
+          }
         }
       }
     },
@@ -175,16 +281,50 @@
         "min_confidence_bp"
       ],
       "properties": {
-        "method": { "const": "scroll" },
-        "mapping": { "const": "stitched" },
-        "direction": { "const": "down" },
-        "viewport_width": { "type": "integer", "minimum": 32, "maximum": 32768 },
-        "viewport_height": { "type": "integer", "minimum": 32, "maximum": 32768 },
-        "frames_merged": { "type": "integer", "minimum": 1, "maximum": 4096 },
-        "segment_index": { "type": "integer", "minimum": 0, "maximum": 4095 },
-        "sticky_top_px": { "type": "integer", "minimum": 0, "maximum": 10922 },
-        "sticky_bottom_px": { "type": "integer", "minimum": 0, "maximum": 10922 },
-        "min_confidence_bp": { "type": "integer", "minimum": 1, "maximum": 10000 }
+        "method": {
+          "const": "scroll"
+        },
+        "mapping": {
+          "const": "stitched"
+        },
+        "direction": {
+          "const": "down"
+        },
+        "viewport_width": {
+          "type": "integer",
+          "minimum": 32,
+          "maximum": 32768
+        },
+        "viewport_height": {
+          "type": "integer",
+          "minimum": 32,
+          "maximum": 32768
+        },
+        "frames_merged": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "segment_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4095
+        },
+        "sticky_top_px": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10922
+        },
+        "sticky_bottom_px": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10922
+        },
+        "min_confidence_bp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        }
       }
     },
     "source": {
@@ -206,22 +346,41 @@
         "color_space": {
           "const": "srgb_straight_rgba8"
         },
-        "composite": { "$ref": "#/definitions/composite" },
-        "scroll": { "$ref": "#/definitions/scroll" },
+        "composite": {
+          "$ref": "#/definitions/composite"
+        },
+        "scroll": {
+          "$ref": "#/definitions/scroll"
+        },
         "conversion_confidence": {
           "type": "string",
-          "enum": ["verified", "assumed_srgb", "converted"]
+          "enum": [
+            "verified",
+            "assumed_srgb",
+            "converted"
+          ]
         }
       }
     },
     "box_geometry": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "x_16", "y_16", "width_16", "height_16"],
+      "required": [
+        "kind",
+        "x_16",
+        "y_16",
+        "width_16",
+        "height_16"
+      ],
       "properties": {
         "kind": {
           "type": "string",
-          "enum": ["rect", "highlight", "redact"]
+          "enum": [
+            "rect",
+            "ellipse",
+            "highlight",
+            "redact"
+          ]
         },
         "x_16": {
           "type": "integer",
@@ -248,10 +407,19 @@
     "segment_geometry": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "start_x_16", "start_y_16", "end_x_16", "end_y_16"],
+      "required": [
+        "kind",
+        "start_x_16",
+        "start_y_16",
+        "end_x_16",
+        "end_y_16"
+      ],
       "properties": {
         "kind": {
-          "enum": ["arrow", "line"]
+          "enum": [
+            "arrow",
+            "line"
+          ]
         },
         "start_x_16": {
           "type": "integer",
@@ -278,9 +446,14 @@
     "pen_geometry": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "points_p16"],
+      "required": [
+        "kind",
+        "points_p16"
+      ],
       "properties": {
-        "kind": { "const": "pen" },
+        "kind": {
+          "const": "pen"
+        },
         "points_p16": {
           "type": "array",
           "minItems": 2,
@@ -289,7 +462,11 @@
             "type": "array",
             "minItems": 2,
             "maxItems": 2,
-            "items": { "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 }
+            "items": {
+              "type": "integer",
+              "minimum": -9223372036854775808,
+              "maximum": 9223372036854775807
+            }
           }
         }
       }
@@ -297,7 +474,17 @@
     "annotation": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "order", "visible", "stroke_width_p16", "color", "fill", "cap", "join", "geometry"],
+      "required": [
+        "id",
+        "order",
+        "visible",
+        "stroke_width_p16",
+        "color",
+        "fill",
+        "cap",
+        "join",
+        "geometry"
+      ],
       "properties": {
         "id": {
           "$ref": "#/definitions/identifier"
@@ -310,13 +497,31 @@
         "visible": {
           "type": "boolean"
         },
-        "stroke_width_p16": { "type": "integer", "minimum": 1, "maximum": 4096 },
-        "cap": { "enum": ["round", "butt"] },
-        "join": { "enum": ["round", "bevel"] },
+        "stroke_width_p16": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "cap": {
+          "enum": [
+            "round",
+            "butt"
+          ]
+        },
+        "join": {
+          "enum": [
+            "round",
+            "bevel"
+          ]
+        },
         "fill": {
           "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/annotation/properties/color" }
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/definitions/annotation/properties/color"
+            }
           ]
         },
         "color": {
@@ -331,9 +536,24 @@
         },
         "geometry": {
           "oneOf": [
-            { "$ref": "#/definitions/box_geometry" },
-            { "$ref": "#/definitions/segment_geometry" },
-            { "$ref": "#/definitions/pen_geometry" }
+            {
+              "$ref": "#/definitions/box_geometry"
+            },
+            {
+              "$ref": "#/definitions/segment_geometry"
+            },
+            {
+              "$ref": "#/definitions/pen_geometry"
+            },
+            {
+              "$ref": "#/definitions/mosaic_geometry"
+            },
+            {
+              "$ref": "#/definitions/step_geometry"
+            },
+            {
+              "$ref": "#/definitions/text_geometry"
+            }
           ]
         }
       }
@@ -341,7 +561,11 @@
     "derivation": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["inputs", "recipe", "revision"],
+      "required": [
+        "inputs",
+        "recipe",
+        "revision"
+      ],
       "properties": {
         "inputs": {
           "type": "array",
@@ -382,7 +606,12 @@
         },
         "role": {
           "type": "string",
-          "enum": ["source", "rendered", "derived"]
+          "enum": [
+            "source",
+            "rendered",
+            "derived",
+            "mask"
+          ]
         },
         "media_type": {
           "const": "image/png"
@@ -412,9 +641,165 @@
         },
         "derivation": {
           "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/derivation" }
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/definitions/derivation"
+            }
           ]
+        }
+      }
+    },
+    "mosaic_geometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "x_16",
+        "y_16",
+        "width_16",
+        "height_16",
+        "block_size_px"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "mosaic"
+          ]
+        },
+        "x_16": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "y_16": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "width_16": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "height_16": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "block_size_px": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 128
+        }
+      }
+    },
+    "step_geometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "x_16",
+        "y_16",
+        "width_16",
+        "height_16",
+        "number"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "step"
+          ]
+        },
+        "x_16": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "y_16": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "width_16": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "height_16": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 999
+        }
+      }
+    },
+    "text_geometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "x_16",
+        "y_16",
+        "width_16",
+        "height_16",
+        "text",
+        "font_family",
+        "font_size_p16",
+        "mask_resource_id"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "text"
+          ]
+        },
+        "x_16": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "y_16": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "width_16": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "height_16": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "font_family": {
+          "type": "string",
+          "enum": [
+            "system"
+          ]
+        },
+        "font_size_p16": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 8192
+        },
+        "mask_resource_id": {
+          "$ref": "#/definitions/identifier"
         }
       }
     }

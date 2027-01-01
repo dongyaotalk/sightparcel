@@ -140,6 +140,7 @@ pub enum ResourceRole {
     Source,
     Rendered,
     Derived,
+    Mask,
 }
 
 impl ResourceRole {
@@ -148,6 +149,7 @@ impl ResourceRole {
             Self::Source => "source",
             Self::Rendered => "rendered",
             Self::Derived => "derived",
+            Self::Mask => "mask",
         }
     }
 
@@ -156,6 +158,7 @@ impl ResourceRole {
             "source" => Ok(Self::Source),
             "rendered" => Ok(Self::Rendered),
             "derived" => Ok(Self::Derived),
+            "mask" => Ok(Self::Mask),
             _ => Err(Error::InvalidManifest("unknown resource role")),
         }
     }
@@ -301,6 +304,12 @@ impl Manifest {
                 "annotations-1 must match the annotation list",
             ));
         }
+        let needs_v2 = self.annotations.iter().any(|a| a.uses_annotations_v2());
+        if seen_features.contains("annotations-2") != needs_v2 {
+            return Err(Error::InvalidManifest(
+                "annotations-2 must match extended annotation geometry",
+            ));
+        }
         if self.resources.is_empty() || self.resources.len() > MAX_RESOURCES {
             return Err(Error::InvalidManifest("resource count out of range"));
         }
@@ -361,6 +370,16 @@ impl Manifest {
                         "source resource cannot have a derivation",
                     ));
                 }
+                (_, ResourceRole::Mask, Some(_)) => {
+                    return Err(Error::InvalidManifest(
+                        "mask resource cannot have a derivation",
+                    ));
+                }
+                (ArtifactKind::FlattenedShare, ResourceRole::Mask, None) => {
+                    return Err(Error::InvalidManifest(
+                        "flattened_share must not retain mask resources",
+                    ));
+                }
                 (ArtifactKind::FlattenedShare, ResourceRole::Rendered, Some(_)) => {
                     return Err(Error::InvalidManifest(
                         "flattened_share cannot retain derivation metadata",
@@ -371,6 +390,16 @@ impl Manifest {
                     return Err(Error::InvalidManifest(
                         "derived or editable rendered resource requires derivation",
                     ));
+                }
+                (ArtifactKind::Editable, ResourceRole::Mask, None) => {
+                    if res.width == 0
+                        || res.height == 0
+                        || res.width > 4096
+                        || res.height > 4096
+                        || u64::from(res.width) * u64::from(res.height) > 4 * 1024 * 1024
+                    {
+                        return Err(Error::InvalidManifest("mask dimensions out of range"));
+                    }
                 }
                 (_, _, Some(deriv)) => {
                     if deriv.inputs.is_empty() || deriv.inputs.len() > MAX_DERIVATION_INPUTS {
@@ -445,6 +474,7 @@ impl Manifest {
                     ));
                 }
                 validate_annotations(&self.annotations, src.bounds)?;
+                self.validate_mask_references()?;
             }
             ArtifactKind::FlattenedShare => {
                 if self.source.is_some() {
@@ -476,17 +506,49 @@ impl Manifest {
         Ok(())
     }
 
+    fn validate_mask_references(&self) -> Result<(), Error> {
+        let mut referenced = BTreeSet::new();
+        for item in &self.annotations {
+            if let AnnotationGeometry::Text {
+                rect,
+                mask_resource_id,
+                ..
+            } = &item.geometry
+            {
+                let res = self
+                    .resources
+                    .iter()
+                    .find(|r| r.id == *mask_resource_id)
+                    .ok_or(Error::InvalidReference)?;
+                if res.role != ResourceRole::Mask
+                    || i64::from(res.width) * 16 != i64::from(rect.width_16)
+                    || i64::from(res.height) * 16 != i64::from(rect.height_16)
+                    || !referenced.insert(mask_resource_id.as_str())
+                {
+                    return Err(Error::InvalidManifest("invalid text mask reference"));
+                }
+            }
+        }
+        for res in &self.resources {
+            if res.role == ResourceRole::Mask && !referenced.contains(res.id.as_str()) {
+                return Err(Error::InvalidManifest("unreferenced mask resource"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_supported_features(&self) -> Result<(), Error> {
         if self.annotations.iter().any(|a| !a.supported()) {
             return Err(Error::UnsupportedFeature(
                 "annotation style or geometry".into(),
             ));
         }
-        if let Some(first) = self
-            .required_features
-            .iter()
-            .find(|f| !matches!(f.as_str(), "annotations-1" | "composite-1" | "scroll-1"))
-        {
+        if let Some(first) = self.required_features.iter().find(|f| {
+            !matches!(
+                f.as_str(),
+                "annotations-1" | "annotations-2" | "composite-1" | "scroll-1"
+            )
+        }) {
             return Err(Error::UnsupportedFeature(first.clone()));
         }
         Ok(())
@@ -664,10 +726,14 @@ fn validate_annotations(annotations: &[Annotation], bounds: Rect) -> Result<(), 
 }
 
 pub(crate) fn features_for(mut features: Vec<String>, annotations: &[Annotation]) -> Vec<String> {
-    if annotations.is_empty() {
-        features.retain(|f| f != "annotations-1");
-    } else if !features.iter().any(|f| f == "annotations-1") {
-        features.push("annotations-1".into());
+    features.retain(|f| f != "annotations-1" && f != "annotations-2");
+    if !annotations.is_empty() {
+        if !features.iter().any(|f| f == "annotations-1") {
+            features.push("annotations-1".into());
+        }
+        if annotations.iter().any(|a| a.uses_annotations_v2()) {
+            features.push("annotations-2".into());
+        }
     }
     features
 }
@@ -725,6 +791,10 @@ fn annotation_to_json(ann: &Annotation) -> JsonValue {
             geom.insert("kind".into(), JsonValue::Str("rect".into()));
             insert_subpixel_rect(&mut geom, r);
         }
+        AnnotationGeometry::Ellipse(r) => {
+            geom.insert("kind".into(), JsonValue::Str("ellipse".into()));
+            insert_subpixel_rect(&mut geom, r);
+        }
         AnnotationGeometry::Highlight(r) => {
             geom.insert("kind".into(), JsonValue::Str("highlight".into()));
             insert_subpixel_rect(&mut geom, r);
@@ -732,6 +802,41 @@ fn annotation_to_json(ann: &Annotation) -> JsonValue {
         AnnotationGeometry::Redact(r) => {
             geom.insert("kind".into(), JsonValue::Str("redact".into()));
             insert_subpixel_rect(&mut geom, r);
+        }
+        AnnotationGeometry::Mosaic {
+            rect,
+            block_size_px,
+        } => {
+            geom.insert("kind".into(), JsonValue::Str("mosaic".into()));
+            insert_subpixel_rect(&mut geom, rect);
+            geom.insert(
+                "block_size_px".into(),
+                JsonValue::Uint(u64::from(block_size_px)),
+            );
+        }
+        AnnotationGeometry::Step { rect, number } => {
+            geom.insert("kind".into(), JsonValue::Str("step".into()));
+            insert_subpixel_rect(&mut geom, rect);
+            geom.insert("number".into(), JsonValue::Uint(u64::from(number)));
+        }
+        AnnotationGeometry::Text {
+            rect,
+            ref text,
+            font_size_16,
+            ref mask_resource_id,
+        } => {
+            geom.insert("kind".into(), JsonValue::Str("text".into()));
+            insert_subpixel_rect(&mut geom, rect);
+            geom.insert("text".into(), JsonValue::Str(text.clone()));
+            geom.insert("font_family".into(), JsonValue::Str("system".into()));
+            geom.insert(
+                "font_size_p16".into(),
+                JsonValue::Uint(u64::from(font_size_16)),
+            );
+            geom.insert(
+                "mask_resource_id".into(),
+                JsonValue::Str(mask_resource_id.clone()),
+            );
         }
         AnnotationGeometry::Pen(ref points) => {
             geom.insert("kind".into(), JsonValue::Str("pen".into()));
@@ -967,7 +1072,7 @@ fn parse_annotations(val: Option<&JsonValue>) -> Result<Vec<Annotation>, Error> 
             .and_then(JsonValue::as_object)
             .ok_or(Error::InvalidManifest("annotation geometry must be object"))?;
         let geometry = match req_str(geom_obj, "kind")? {
-            kind @ ("rect" | "highlight" | "redact") => {
+            kind @ ("rect" | "ellipse" | "highlight" | "redact") => {
                 require_exact_keys(geom_obj, &["height_16", "kind", "width_16", "x_16", "y_16"])?;
                 let rect = SubPixelRect {
                     x_16: req_i64(geom_obj, "x_16")?,
@@ -977,8 +1082,79 @@ fn parse_annotations(val: Option<&JsonValue>) -> Result<Vec<Annotation>, Error> 
                 };
                 match kind {
                     "rect" => AnnotationGeometry::Rect(rect),
+                    "ellipse" => AnnotationGeometry::Ellipse(rect),
                     "highlight" => AnnotationGeometry::Highlight(rect),
                     _ => AnnotationGeometry::Redact(rect),
+                }
+            }
+            "mosaic" => {
+                require_exact_keys(
+                    geom_obj,
+                    &[
+                        "block_size_px",
+                        "height_16",
+                        "kind",
+                        "width_16",
+                        "x_16",
+                        "y_16",
+                    ],
+                )?;
+                let rect = SubPixelRect {
+                    x_16: req_i64(geom_obj, "x_16")?,
+                    y_16: req_i64(geom_obj, "y_16")?,
+                    width_16: req_u32(geom_obj, "width_16")?,
+                    height_16: req_u32(geom_obj, "height_16")?,
+                };
+                AnnotationGeometry::Mosaic {
+                    rect,
+                    block_size_px: req_u32(geom_obj, "block_size_px")?,
+                }
+            }
+            "step" => {
+                require_exact_keys(
+                    geom_obj,
+                    &["height_16", "kind", "number", "width_16", "x_16", "y_16"],
+                )?;
+                let rect = SubPixelRect {
+                    x_16: req_i64(geom_obj, "x_16")?,
+                    y_16: req_i64(geom_obj, "y_16")?,
+                    width_16: req_u32(geom_obj, "width_16")?,
+                    height_16: req_u32(geom_obj, "height_16")?,
+                };
+                AnnotationGeometry::Step {
+                    rect,
+                    number: req_u32(geom_obj, "number")?,
+                }
+            }
+            "text" => {
+                require_exact_keys(
+                    geom_obj,
+                    &[
+                        "font_family",
+                        "font_size_p16",
+                        "height_16",
+                        "kind",
+                        "mask_resource_id",
+                        "text",
+                        "width_16",
+                        "x_16",
+                        "y_16",
+                    ],
+                )?;
+                if req_str(geom_obj, "font_family")? != "system" {
+                    return Err(Error::InvalidManifest("unsupported text font_family"));
+                }
+                let rect = SubPixelRect {
+                    x_16: req_i64(geom_obj, "x_16")?,
+                    y_16: req_i64(geom_obj, "y_16")?,
+                    width_16: req_u32(geom_obj, "width_16")?,
+                    height_16: req_u32(geom_obj, "height_16")?,
+                };
+                AnnotationGeometry::Text {
+                    rect,
+                    text: req_str(geom_obj, "text")?.to_owned(),
+                    font_size_16: req_u32(geom_obj, "font_size_p16")?,
+                    mask_resource_id: req_str(geom_obj, "mask_resource_id")?.to_owned(),
                 }
             }
             kind @ ("line" | "arrow") => {

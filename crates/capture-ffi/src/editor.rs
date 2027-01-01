@@ -4,12 +4,13 @@ use crate::{
     *,
 };
 use sightparcel_artifact::{
-    commit_directory, prepare_directory, prepare_revision, read_canvas, ArtifactKind, ArtifactSpec,
-    ConversionConfidence, Manifest, Revision, UuidV4,
+    commit_directory, prepare_directory, prepare_revision_with_masks, read_canvas_with_masks,
+    ArtifactKind, ArtifactSpec, ConversionConfidence, Manifest, MaskResourceSpec, Revision, UuidV4,
 };
 use sightparcel_core::{
-    estimate_work, Annotation, AnnotationGeometry as Shape, Cap, Editor, Join, Rect, SubPixelPoint,
-    SubPixelRect,
+    estimate_work, Annotation, AnnotationGeometry as Shape, Cap, Editor, Join, Pixels, Rect,
+    SubPixelPoint, SubPixelRect, MAX_FONT_SIZE_16, MAX_MASK_PIXELS, MAX_MASK_SIDE,
+    MAX_MOSAIC_BLOCK_PX, MAX_STEP_NUMBER, MAX_TEXT_BYTES, MIN_FONT_SIZE_16, MIN_MOSAIC_BLOCK_PX,
 };
 use std::{
     io::Read,
@@ -74,6 +75,72 @@ pub struct CaptureAnnotation {
     pub point_count: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CaptureEditV2 {
+    pub abi_major: u32,
+    pub abi_minor: u32,
+    pub struct_size: u32,
+    pub command: u32,
+    pub index: u32,
+    pub rgba: u32,
+    pub fill_rgba: u32,
+    pub width16: u32,
+    pub flags: u32,
+    pub aux: u32,
+    pub reserved: u32,
+    pub reserved2: u32,
+    pub generation: u64,
+    pub version: u64,
+    pub count: u64,
+    pub text_len: u64,
+    pub mask_len: u64,
+    pub mask_width: u32,
+    pub mask_height: u32,
+    pub reserved3: u32,
+    pub reserved4: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CaptureGeometryInfoV2 {
+    pub version: u64,
+    pub items: u64,
+    pub points: u64,
+    pub text_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub assumed_srgb: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CaptureAnnotationV2 {
+    pub kind: u32,
+    pub stroke_width16: u32,
+    pub rgba: u32,
+    pub fill_rgba: u32,
+    pub index: u32,
+    pub flags: u32,
+    pub aux: u32,
+    pub reserved: u32,
+    pub x0_16: i64,
+    pub y0_16: i64,
+    pub x1_16: i64,
+    pub y1_16: i64,
+    pub point_offset: u64,
+    pub point_count: u64,
+    pub text_offset: u64,
+    pub text_count: u64,
+    pub mask_width: u32,
+    pub mask_height: u32,
+    pub reserved2: u32,
+    pub reserved3: u32,
+}
+
+const FILL_FLAG: u32 = 1;
+
 const RECT: u32 = 1;
 const LINE: u32 = 2;
 const ARROW: u32 = 3;
@@ -81,6 +148,11 @@ const PEN: u32 = 4;
 const UNDO: u32 = 5;
 const REDO: u32 = 6;
 const REMOVE: u32 = 7;
+const ELLIPSE: u32 = 8;
+const HIGHLIGHT: u32 = 9;
+const MOSAIC: u32 = 10;
+const STEP: u32 = 11;
+const TEXT: u32 = 12;
 
 pub(crate) struct Document {
     pub(crate) editor: Editor,
@@ -125,6 +197,18 @@ fn kind(a: &Annotation) -> u32 {
         Shape::Line { .. } => LINE,
         Shape::Arrow { .. } => ARROW,
         Shape::Pen(_) => PEN,
+        Shape::Ellipse(_) => ELLIPSE,
+        Shape::Highlight(_) => HIGHLIGHT,
+        Shape::Mosaic { .. } => MOSAIC,
+        Shape::Step { .. } => STEP,
+        Shape::Text { .. } => TEXT,
+        _ => 0,
+    }
+}
+
+fn kind_v1(a: &Annotation) -> u32 {
+    match kind(a) {
+        RECT | LINE | ARROW | PEN => kind(a),
         _ => 0,
     }
 }
@@ -188,6 +272,25 @@ impl CaptureEdit {
                     .collect::<Call<Vec<_>>>()?,
             ),
             _ => return Err(INVALID),
+        })
+    }
+}
+
+impl CaptureEditV2 {
+    fn box_rect(&self, crop: Rect, points: &[CapturePoint]) -> Call<SubPixelRect> {
+        let (a, b) = (points[0].source(crop)?, points[1].source(crop)?);
+        let x = a.x_16.min(b.x_16);
+        let y = a.y_16.min(b.y_16);
+        let width = u32::try_from(a.x_16.abs_diff(b.x_16)).map_err(|_| LIMIT)?;
+        let height = u32::try_from(a.y_16.abs_diff(b.y_16)).map_err(|_| LIMIT)?;
+        if width == 0 || height == 0 {
+            return Err(INVALID);
+        }
+        Ok(SubPixelRect {
+            x_16: x,
+            y_16: y,
+            width_16: width,
+            height_16: height,
         })
     }
 }
@@ -269,9 +372,266 @@ impl Document {
         .map_err(core_error)
     }
 
+    fn apply_v2(
+        &mut self,
+        t: &CaptureToken,
+        d: &CaptureEditV2,
+        points: &[CapturePoint],
+        text: &[u8],
+        mask: &[u8],
+    ) -> Call {
+        if self.editor.version() != d.version {
+            return Err(STALE);
+        }
+        let index = d.index as usize;
+        let items = self.editor.annotations();
+        if matches!(d.command, UNDO | REDO) {
+            let mode = t.mode.lock().map_err(|_| PANIC)?;
+            if *mode != Mode::Preparing {
+                return Err(CANCELLED);
+            }
+            return match d.command {
+                UNDO => self.editor.undo().map_err(core_error),
+                _ => self.editor.redo().map_err(core_error),
+            };
+        }
+        if d.command == REMOVE {
+            if items.get(index).is_none_or(|a| !a.visible) {
+                return Err(INVALID);
+            }
+            let mode = t.mode.lock().map_err(|_| PANIC)?;
+            if *mode != Mode::Preparing {
+                return Err(CANCELLED);
+            }
+            return self.editor.remove(index).map_err(core_error);
+        }
+        if d.flags & !FILL_FLAG != 0 {
+            return Err(INVALID);
+        }
+        let has_fill = d.flags & FILL_FLAG != 0;
+        let append = d.index == u32::MAX;
+        let existing = if append {
+            None
+        } else {
+            Some(
+                items
+                    .get(index)
+                    .filter(|a| kind(a) == d.command)
+                    .ok_or(INVALID)?
+                    .clone(),
+            )
+        };
+        let (geometry, new_mask): (Shape, Option<(String, Pixels)>) = match d.command {
+            RECT => {
+                let r = d.box_rect(self.crop, points)?;
+                (Shape::Rect(r), None)
+            }
+            ELLIPSE => {
+                let r = d.box_rect(self.crop, points)?;
+                (Shape::Ellipse(r), None)
+            }
+            HIGHLIGHT => {
+                let r = d.box_rect(self.crop, points)?;
+                (Shape::Highlight(r), None)
+            }
+            LINE | ARROW => {
+                let start = points[0].source(self.crop)?;
+                let end = points[1].source(self.crop)?;
+                if start == end || has_fill {
+                    return Err(INVALID);
+                }
+                (
+                    if d.command == LINE {
+                        Shape::Line { start, end }
+                    } else {
+                        Shape::Arrow { start, end }
+                    },
+                    None,
+                )
+            }
+            PEN => {
+                if has_fill {
+                    return Err(INVALID);
+                }
+                let pts = points
+                    .iter()
+                    .map(|p| p.source(self.crop))
+                    .collect::<Call<Vec<_>>>()?;
+                (Shape::Pen(pts), None)
+            }
+            MOSAIC => {
+                if has_fill {
+                    return Err(INVALID);
+                }
+                let r = d.box_rect(self.crop, points)?;
+                if d.aux == 0
+                    || d.aux == u32::MAX
+                    || !(MIN_MOSAIC_BLOCK_PX..=MAX_MOSAIC_BLOCK_PX).contains(&d.aux)
+                {
+                    return Err(INVALID);
+                }
+                (
+                    Shape::Mosaic {
+                        rect: r,
+                        block_size_px: d.aux,
+                    },
+                    None,
+                )
+            }
+            STEP => {
+                if has_fill {
+                    return Err(INVALID);
+                }
+                let r = d.box_rect(self.crop, points)?;
+                if r.width_16 != r.height_16 || d.aux == 0 || d.aux > MAX_STEP_NUMBER {
+                    return Err(INVALID);
+                }
+                (
+                    Shape::Step {
+                        rect: r,
+                        number: d.aux,
+                    },
+                    None,
+                )
+            }
+            TEXT => {
+                if has_fill || d.aux < MIN_FONT_SIZE_16 || d.aux > MAX_FONT_SIZE_16 {
+                    return Err(INVALID);
+                }
+                let r = d.box_rect(self.crop, points)?;
+                if r.x_16.rem_euclid(16) != 0
+                    || r.y_16.rem_euclid(16) != 0
+                    || r.width_16 % 16 != 0
+                    || r.height_16 % 16 != 0
+                {
+                    return Err(INVALID);
+                }
+                let value = std::str::from_utf8(text).map_err(|_| INVALID)?.to_owned();
+                let (mask_id, created) = if d.mask_len > 0 {
+                    let w = d.mask_width as usize;
+                    if d.mask_width == 0
+                        || d.mask_height == 0
+                        || d.mask_width > MAX_MASK_SIDE
+                        || d.mask_height > MAX_MASK_SIDE
+                        || u64::from(d.mask_width) * u64::from(d.mask_height) > MAX_MASK_PIXELS
+                        || r.width_16 / 16 != d.mask_width
+                        || r.height_16 / 16 != d.mask_height
+                        || d.mask_len != u64::from(d.mask_width) * u64::from(d.mask_height) * 4
+                    {
+                        return Err(INVALID);
+                    }
+                    let bounds =
+                        Rect::new(0, 0, d.mask_width, d.mask_height).map_err(core_error)?;
+                    let pixels =
+                        Pixels::from_rgba(&BUDGET, bounds, w * 4, mask, t.op.cancellation())
+                            .map_err(core_error)?;
+                    let id = format!("mask-{}", fresh()?.as_str());
+                    (id.clone(), Some((id, pixels)))
+                } else {
+                    match existing.as_ref().map(|a| &a.geometry) {
+                        Some(Shape::Text {
+                            rect: prev_rect,
+                            text: prev_text,
+                            font_size_16: prev_size,
+                            mask_resource_id,
+                        }) if *prev_text == value
+                            && *prev_size == d.aux
+                            && prev_rect.width_16 == r.width_16
+                            && prev_rect.height_16 == r.height_16 =>
+                        {
+                            (mask_resource_id.clone(), None)
+                        }
+                        _ => return Err(INVALID),
+                    }
+                };
+                (
+                    Shape::Text {
+                        rect: r,
+                        text: value,
+                        font_size_16: d.aux,
+                        mask_resource_id: mask_id,
+                    },
+                    created,
+                )
+            }
+            _ => return Err(INVALID),
+        };
+        let fill = if has_fill {
+            if !matches!(
+                geometry,
+                Shape::Rect(_) | Shape::Ellipse(_) | Shape::Highlight(_)
+            ) {
+                return Err(INVALID);
+            }
+            Some(d.fill_rgba.to_be_bytes())
+        } else {
+            None
+        };
+        let mut item = if let Some(mut previous) = existing {
+            previous.geometry = geometry;
+            previous
+        } else {
+            if items.len() >= 4096 {
+                return Err(LIMIT);
+            }
+            Annotation {
+                id: fresh()?.as_str().to_owned(),
+                order: items.len() as u32,
+                visible: true,
+                stroke_width_16: d.width16,
+                color: d.rgba.to_be_bytes(),
+                cap: Cap::Round,
+                join: Join::Round,
+                fill: None,
+                geometry,
+            }
+        };
+        item.stroke_width_16 = d.width16;
+        item.color = d.rgba.to_be_bytes();
+        item.fill = fill;
+        let _charge = layer_storage(items)?;
+        let mut next = Vec::with_capacity(items.len() + 1);
+        next.extend_from_slice(items);
+        if append {
+            next.push(item.clone());
+        } else {
+            next[index] = item.clone();
+        }
+        estimate_work(
+            self.editor.source().bounds(),
+            self.crop,
+            &next,
+            t.op.cancellation(),
+            Default::default(),
+        )
+        .map_err(core_error)?;
+        if let Some((id, pixels)) = new_mask {
+            self.editor.insert_mask(id, pixels).map_err(core_error)?;
+        }
+        let mode = t.mode.lock().map_err(|_| PANIC)?;
+        if *mode != Mode::Preparing {
+            return Err(CANCELLED);
+        }
+        drop(mode);
+        if append {
+            self.editor.push(item).map_err(core_error)
+        } else {
+            self.editor.replace(index, item).map_err(core_error)
+        }
+    }
+
     fn write(&self, a: &mut Action, t: &CaptureToken, share: bool, dest: &Path) -> Call {
         let _charge = layer_storage(self.editor.annotations())?;
         let id = fresh()?;
+        let mask_specs: Vec<MaskResourceSpec<'_>> = self
+            .editor
+            .masks()
+            .iter()
+            .map(|(id, pixels)| MaskResourceSpec {
+                id: id.clone(),
+                pixels,
+            })
+            .collect();
         let artifact = if share {
             let spec = ArtifactSpec::FlattenedShare {
                 artifact_id: fresh()?,
@@ -289,7 +649,15 @@ impl Document {
                 crop: self.crop,
                 annotations: self.editor.annotations().to_vec(),
             };
-            prepare_revision(&mut a.core, &t.op, original, expected, next, &BUDGET)
+            prepare_revision_with_masks(
+                &mut a.core,
+                &t.op,
+                original,
+                expected,
+                next,
+                mask_specs,
+                &BUDGET,
+            )
         } else if let Some(scroll) = self.scroll {
             let spec = ArtifactSpec::Scroll {
                 artifact_id: fresh()?,
@@ -299,6 +667,7 @@ impl Document {
                 scroll,
                 crop: self.crop,
                 annotations: self.editor.annotations().to_vec(),
+                masks: mask_specs,
             };
             prepare_directory(&mut a.core, &t.op, spec)
         } else {
@@ -312,6 +681,7 @@ impl Document {
                 conversion_confidence: self.confidence,
                 crop: self.crop,
                 annotations: self.editor.annotations().to_vec(),
+                masks: mask_specs,
                 derived: vec![],
             };
             prepare_directory(&mut a.core, &t.op, spec)
@@ -373,7 +743,8 @@ pub unsafe extern "C" fn capture_editor_load(
                 return Err(BUSY);
             }
             let cancel = t.op.cancellation();
-            let (manifest, source) = read_canvas(path, &BUDGET, cancel).map_err(artifact_error)?;
+            let (manifest, source, masks) =
+                read_canvas_with_masks(path, &BUDGET, cancel).map_err(artifact_error)?;
             if manifest.kind != ArtifactKind::Editable {
                 return Err(INVALID);
             }
@@ -384,7 +755,8 @@ pub unsafe extern "C" fn capture_editor_load(
                 .conversion_confidence;
             let crop = manifest.crop;
             let lease = layer_storage(&manifest.annotations)?;
-            let editor = Editor::open(source, manifest.annotations.clone()).map_err(core_error)?;
+            let editor = Editor::open_with_masks(source, manifest.annotations.clone(), masks)
+                .map_err(core_error)?;
             estimate_work(
                 editor.source().bounds(),
                 crop,
@@ -420,7 +792,7 @@ pub unsafe extern "C" fn capture_editor_apply(
         // SAFETY: caller guarantees aligned, complete inputs.
         let (s, t, d) = unsafe { (input(s)?, input(t)?, input(desc)?) };
         if d.abi_major != 1
-            || !(1..=5).contains(&d.abi_minor)
+            || !(1..=6).contains(&d.abi_minor)
             || d.struct_size as usize != size_of::<CaptureEdit>()
         {
             return Err(VERSION);
@@ -448,6 +820,453 @@ pub unsafe extern "C" fn capture_editor_apply(
                 return Err(STALE);
             }
             doc.as_mut().ok_or(STALE)?.apply(t, d, pts)
+        })
+    })
+}
+
+fn box_local(b: &SubPixelRect, ox: i128, oy: i128) -> Call<(i64, i64, i64, i64)> {
+    let local = |v: i64, origin: i128| -> Call<i64> {
+        i64::try_from(i128::from(v) - origin).map_err(|_| LIMIT)
+    };
+    let x0 = local(b.x_16, ox)?;
+    let y0 = local(b.y_16, oy)?;
+    let x1 = x0.checked_add(i64::from(b.width_16)).ok_or(LIMIT)?;
+    let y1 = y0.checked_add(i64::from(b.height_16)).ok_or(LIMIT)?;
+    Ok((x0, y0, x1, y1))
+}
+
+/// # Safety
+/// Supply live handles, a full POD and bounded aligned points, UTF-8 and mask bytes.
+#[no_mangle]
+pub unsafe extern "C" fn capture_editor_apply_v2(
+    s: *mut CaptureSession,
+    t: *const CaptureToken,
+    desc: *const CaptureEditV2,
+    points: *const CapturePoint,
+    text: *const u8,
+    mask: *const u8,
+) -> FfiStatus {
+    guard(|| {
+        // SAFETY: caller guarantees aligned, complete inputs for the declared lengths.
+        let (s, t, d) = unsafe { (input(s)?, input(t)?, input(desc)?) };
+        if d.abi_major != 1
+            || d.abi_minor != 6
+            || d.struct_size as usize != size_of::<CaptureEditV2>()
+        {
+            return Err(VERSION);
+        }
+        if d.reserved != 0
+            || d.reserved2 != 0
+            || d.reserved3 != 0
+            || d.reserved4 != 0
+            || d.flags & !FILL_FLAG != 0
+        {
+            return Err(INVALID);
+        }
+        match d.command {
+            RECT | ELLIPSE | HIGHLIGHT | LINE | ARROW | MOSAIC | STEP | TEXT if d.count == 2 => {}
+            PEN if (2..=8192).contains(&d.count) => {}
+            REMOVE | UNDO | REDO if d.count == 0 => {}
+            _ => return Err(INVALID),
+        }
+        let pts = if d.count == 0 {
+            &[][..]
+        } else {
+            if points.is_null() || !points.is_aligned() {
+                return Err(INVALID);
+            }
+            // SAFETY: bounded by command validation above and caller-owned.
+            unsafe { std::slice::from_raw_parts(points, d.count as usize) }
+        };
+        if d.command != TEXT {
+            if d.text_len != 0 || d.mask_len != 0 || d.mask_width != 0 || d.mask_height != 0 {
+                return Err(INVALID);
+            }
+        } else {
+            if d.text_len == 0 || d.text_len > MAX_TEXT_BYTES as u64 {
+                return Err(INVALID);
+            }
+            if d.mask_len == 0 {
+                if d.index == u32::MAX || d.mask_width != 0 || d.mask_height != 0 {
+                    return Err(INVALID);
+                }
+            } else if d.mask_width == 0
+                || d.mask_height == 0
+                || d.mask_width > MAX_MASK_SIDE
+                || d.mask_height > MAX_MASK_SIDE
+                || u64::from(d.mask_width) * u64::from(d.mask_height) > MAX_MASK_PIXELS
+                || d.mask_len != u64::from(d.mask_width) * u64::from(d.mask_height) * 4
+            {
+                return Err(INVALID);
+            }
+        }
+        let text_bytes: &[u8] = if d.text_len == 0 {
+            &[]
+        } else {
+            if text.is_null() || !text.is_aligned() {
+                return Err(INVALID);
+            }
+            let len = length(d.text_len)?;
+            // SAFETY: checked length and aligned readable caller storage.
+            unsafe { std::slice::from_raw_parts(text, len) }
+        };
+        let mask_bytes: &[u8] = if d.mask_len == 0 {
+            &[]
+        } else {
+            if mask.is_null() || !mask.is_aligned() {
+                return Err(INVALID);
+            }
+            let len = length(d.mask_len)?;
+            // SAFETY: checked length and aligned readable caller storage.
+            unsafe { std::slice::from_raw_parts(mask, len) }
+        };
+        s.editing(t, d.generation, |a, doc| {
+            if a.has_selection() || !a.staged_frames.is_empty() {
+                return Err(STALE);
+            }
+            doc.as_mut()
+                .ok_or(STALE)?
+                .apply_v2(t, d, pts, text_bytes, mask_bytes)
+        })
+    })
+}
+
+/// # Safety
+/// Supply live handles and one exclusive output slot of info_size bytes.
+#[no_mangle]
+pub unsafe extern "C" fn capture_editor_geometry_info_v2(
+    s: *mut CaptureSession,
+    t: *const CaptureToken,
+    generation: u64,
+    info_size: u32,
+    out: *mut CaptureGeometryInfoV2,
+) -> FfiStatus {
+    guard(|| {
+        if info_size as usize != size_of::<CaptureGeometryInfoV2>() {
+            return Err(VERSION);
+        }
+        // SAFETY: full independent output slot and live handles.
+        let (out, s, t) = unsafe { (initialize(out)?, input(s)?, input(t)?) };
+        s.editing(t, generation, |a, doc| {
+            let doc = doc.as_ref().ok_or(STALE)?;
+            if a.preview != Some(doc.editor.version()) {
+                return Err(STALE);
+            }
+            let items = doc.editor.annotations();
+            let mut points = 0u64;
+            let mut text_bytes = 0u64;
+            for a in items {
+                let k = kind(a);
+                if k == 0 {
+                    continue;
+                }
+                points = points
+                    .checked_add(geometry_point_count(a) as u64)
+                    .ok_or(LIMIT)?;
+                if let Shape::Text { text, .. } = &a.geometry {
+                    text_bytes = text_bytes.checked_add(text.len() as u64).ok_or(LIMIT)?;
+                }
+            }
+            *out = CaptureGeometryInfoV2 {
+                version: doc.editor.version(),
+                items: items.len() as u64,
+                points,
+                text_bytes,
+                width: doc.crop.width(),
+                height: doc.crop.height(),
+                assumed_srgb: u32::from(doc.confidence == ConversionConfidence::AssumedSrgb),
+                reserved: 0,
+            };
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// Provide live handles, distinct output slots and exclusive storage for the
+/// capacities reported by geometry_info_v2.
+#[no_mangle]
+pub unsafe extern "C" fn capture_editor_geometry_copy_v2(
+    s: *mut CaptureSession,
+    t: *const CaptureToken,
+    generation: u64,
+    items: *mut CaptureAnnotationV2,
+    item_capacity: u64,
+    points: *mut CapturePoint,
+    point_capacity: u64,
+    text: *mut u8,
+    text_capacity: u64,
+    out_items: *mut u64,
+    out_points: *mut u64,
+    out_text: *mut u64,
+) -> FfiStatus {
+    guard(|| {
+        // SAFETY: caller provides independent writable length slots and handles.
+        let (out_items, out_points, out_text, s, t) = unsafe {
+            (
+                initialize(out_items)?,
+                initialize(out_points)?,
+                initialize(out_text)?,
+                input(s)?,
+                input(t)?,
+            )
+        };
+        s.editing(t, generation, |a, doc| {
+            let doc = doc.as_ref().ok_or(STALE)?;
+            if a.preview != Some(doc.editor.version()) {
+                return Err(STALE);
+            }
+            let list = doc.editor.annotations();
+            let count = list.len();
+            let mut total_points = 0u64;
+            let mut total_text = 0u64;
+            for a in list {
+                if kind(a) == 0 {
+                    continue;
+                }
+                total_points = total_points
+                    .checked_add(geometry_point_count(a) as u64)
+                    .ok_or(LIMIT)?;
+                if let Shape::Text { text, .. } = &a.geometry {
+                    total_text = total_text.checked_add(text.len() as u64).ok_or(LIMIT)?;
+                }
+            }
+            *out_items = count as u64;
+            *out_points = total_points;
+            *out_text = total_text;
+            let item_cap = length(item_capacity)?;
+            let point_cap = length(point_capacity)?;
+            let text_cap = length(text_capacity)?;
+            if item_cap < count
+                || point_cap < total_points as usize
+                || text_cap < total_text as usize
+            {
+                return Err(CAPACITY);
+            }
+            let item_bytes = count
+                .checked_mul(size_of::<CaptureAnnotationV2>())
+                .ok_or(LIMIT)?;
+            let point_bytes = (total_points as usize)
+                .checked_mul(size_of::<CapturePoint>())
+                .ok_or(LIMIT)?;
+            let text_bytes = total_text as usize;
+            if item_bytes > 0 {
+                if items.is_null() || !items.is_aligned() {
+                    return Err(INVALID);
+                }
+                let p = items.cast::<u8>();
+                output::disjoint(p, item_bytes, out_items)?;
+                output::disjoint(p, item_bytes, out_points)?;
+                output::disjoint(p, item_bytes, out_text)?;
+                if point_bytes > 0 {
+                    if points.is_null() || !points.is_aligned() {
+                        return Err(INVALID);
+                    }
+                    output::disjoint(p, item_bytes, points)?;
+                }
+                if text_bytes > 0 {
+                    if text.is_null() || !text.is_aligned() {
+                        return Err(INVALID);
+                    }
+                    output::disjoint(p, item_bytes, text)?;
+                }
+            }
+            if point_bytes > 0 {
+                if points.is_null() || !points.is_aligned() {
+                    return Err(INVALID);
+                }
+                output::disjoint(points.cast::<u8>(), point_bytes, out_items)?;
+                output::disjoint(points.cast::<u8>(), point_bytes, out_points)?;
+                output::disjoint(points.cast::<u8>(), point_bytes, out_text)?;
+                if text_bytes > 0 {
+                    if text.is_null() || !text.is_aligned() {
+                        return Err(INVALID);
+                    }
+                    output::disjoint(points.cast::<u8>(), point_bytes, text)?;
+                }
+            }
+            if text_bytes > 0 {
+                if text.is_null() || !text.is_aligned() {
+                    return Err(INVALID);
+                }
+                output::disjoint(text, text_bytes, out_items)?;
+                output::disjoint(text, text_bytes, out_points)?;
+                output::disjoint(text, text_bytes, out_text)?;
+            }
+            let ox = i128::from(doc.crop.x()) * 16;
+            let oy = i128::from(doc.crop.y()) * 16;
+            let local = |v: i64, origin: i128| -> Call<i64> {
+                i64::try_from(i128::from(v) - origin).map_err(|_| LIMIT)
+            };
+            let mut point_written = 0usize;
+            let mut text_written = 0usize;
+            if count > 0 {
+                // SAFETY: caller supplies capacity for `count` items and disjoint storage.
+                let dst = unsafe { std::slice::from_raw_parts_mut(items, count) };
+                for (index, a) in list.iter().enumerate() {
+                    let k = kind(a);
+                    let mut rec = CaptureAnnotationV2 {
+                        kind: k,
+                        stroke_width16: a.stroke_width_16,
+                        rgba: u32::from_be_bytes(a.color),
+                        index: index as u32,
+                        ..CaptureAnnotationV2::default()
+                    };
+                    if k == 0 {
+                        dst[index] = rec;
+                        continue;
+                    }
+                    if let Some(fill) = a.fill {
+                        rec.fill_rgba = u32::from_be_bytes(fill);
+                        rec.flags |= FILL_FLAG;
+                    }
+                    match &a.geometry {
+                        Shape::Rect(r) | Shape::Ellipse(r) | Shape::Highlight(r) => {
+                            let (x0, y0, x1, y1) = box_local(r, ox, oy)?;
+                            rec.x0_16 = x0;
+                            rec.y0_16 = y0;
+                            rec.x1_16 = x1;
+                            rec.y1_16 = y1;
+                        }
+                        Shape::Mosaic {
+                            rect,
+                            block_size_px,
+                        } => {
+                            let (x0, y0, x1, y1) = box_local(rect, ox, oy)?;
+                            rec.x0_16 = x0;
+                            rec.y0_16 = y0;
+                            rec.x1_16 = x1;
+                            rec.y1_16 = y1;
+                            rec.aux = *block_size_px;
+                        }
+                        Shape::Step { rect, number } => {
+                            let (x0, y0, x1, y1) = box_local(rect, ox, oy)?;
+                            rec.x0_16 = x0;
+                            rec.y0_16 = y0;
+                            rec.x1_16 = x1;
+                            rec.y1_16 = y1;
+                            rec.aux = *number;
+                        }
+                        Shape::Text {
+                            rect,
+                            text: value,
+                            font_size_16,
+                            mask_resource_id,
+                        } => {
+                            let (x0, y0, x1, y1) = box_local(rect, ox, oy)?;
+                            rec.x0_16 = x0;
+                            rec.y0_16 = y0;
+                            rec.x1_16 = x1;
+                            rec.y1_16 = y1;
+                            rec.aux = *font_size_16;
+                            let mask = doc.editor.mask(mask_resource_id).ok_or(INVALID)?;
+                            rec.mask_width = mask.bounds().width();
+                            rec.mask_height = mask.bounds().height();
+                            rec.text_offset = text_written as u64;
+                            rec.text_count = value.len() as u64;
+                            if text_written + value.len() > text_cap {
+                                return Err(CAPACITY);
+                            }
+                            if !value.is_empty() {
+                                // SAFETY: capacity checked above and disjoint storage validated.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        value.as_ptr(),
+                                        text.add(text_written),
+                                        value.len(),
+                                    );
+                                }
+                                text_written += value.len();
+                            }
+                        }
+                        Shape::Line { start, end } | Shape::Arrow { start, end } => {
+                            rec.x0_16 = local(start.x_16, ox)?;
+                            rec.y0_16 = local(start.y_16, oy)?;
+                            rec.x1_16 = local(end.x_16, ox)?;
+                            rec.y1_16 = local(end.y_16, oy)?;
+                        }
+                        Shape::Pen(p) => {
+                            if point_written + p.len() > point_cap {
+                                return Err(CAPACITY);
+                            }
+                            rec.point_offset = point_written as u64;
+                            rec.point_count = p.len() as u64;
+                            if let (Some(first), Some(last)) = (p.first(), p.last()) {
+                                rec.x0_16 = local(first.x_16, ox)?;
+                                rec.y0_16 = local(first.y_16, oy)?;
+                                rec.x1_16 = local(last.x_16, ox)?;
+                                rec.y1_16 = local(last.y_16, oy)?;
+                            }
+                            // SAFETY: capacity checked above and disjoint storage validated.
+                            let out = unsafe {
+                                std::slice::from_raw_parts_mut(points.add(point_written), p.len())
+                            };
+                            for (slot, point) in out.iter_mut().zip(p) {
+                                *slot = CapturePoint {
+                                    x16: local(point.x_16, ox)?,
+                                    y16: local(point.y_16, oy)?,
+                                };
+                            }
+                            point_written += p.len();
+                        }
+                        Shape::Redact(_) => {}
+                    }
+                    dst[index] = rec;
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// Supply live handles, one exclusive length slot and disjoint writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn capture_editor_mask_copy(
+    s: *mut CaptureSession,
+    t: *const CaptureToken,
+    generation: u64,
+    index: u32,
+    dst: *mut u8,
+    capacity: u64,
+    out: *mut u64,
+) -> FfiStatus {
+    guard(|| {
+        // SAFETY: full independent output slots and live handles.
+        let (out, s, t) = unsafe { (initialize(out)?, input(s)?, input(t)?) };
+        s.editing(t, generation, |a, doc| {
+            let doc = doc.as_ref().ok_or(STALE)?;
+            if a.preview != Some(doc.editor.version()) {
+                return Err(STALE);
+            }
+            let item = doc
+                .editor
+                .annotations()
+                .get(index as usize)
+                .ok_or(INVALID)?;
+            if kind(item) != TEXT {
+                return Err(INVALID);
+            }
+            let id = match &item.geometry {
+                Shape::Text {
+                    mask_resource_id, ..
+                } => mask_resource_id,
+                _ => return Err(INVALID),
+            };
+            let mask = doc.editor.mask(id).ok_or(INVALID)?;
+            let bytes = mask.bytes();
+            *out = bytes.len() as u64;
+            let cap = length(capacity)?;
+            if cap < bytes.len() {
+                return Err(CAPACITY);
+            }
+            if dst.is_null() || !dst.is_aligned() {
+                return Err(INVALID);
+            }
+            output::disjoint(dst, bytes.len(), out)?;
+            // SAFETY: capacity and disjointness checked; caller owns destination.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            Ok(())
         })
     })
 }
@@ -644,7 +1463,7 @@ pub unsafe extern "C" fn capture_editor_geometry_copy(
                 // SAFETY: caller supplies capacity for `count` items and disjoint storage.
                 let dst = unsafe { std::slice::from_raw_parts_mut(items, count) };
                 for (index, a) in list.iter().enumerate() {
-                    let k = kind(a);
+                    let k = kind_v1(a);
                     let mut item = CaptureAnnotation {
                         kind: k,
                         stroke_width16: a.stroke_width_16,

@@ -19,6 +19,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private(set) var working = false
     private(set) var reviewing = false
     private(set) var snapshot: EditorFrame?
+    private var annotations: [InlineAnnotation] = []
     #if DEVICE_TRIALS
     private(set) var publishedChange: Int?
     #endif
@@ -116,26 +117,35 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
             for view in views { stack.addArrangedSubview(view) }
         }
 
-        let toolSpecs: [(String, ActionIcon, String, String)] = [
-            ("editor.tool.rect", .toolRect, L10n.toolRectangle, "1"),
-            ("editor.tool.line", .toolLine, L10n.toolLine, "2"),
-            ("editor.tool.arrow", .toolArrow, L10n.toolArrow, "3"),
-            ("editor.tool.pen", .toolPen, L10n.toolPen, "4"),
+        let toolSpecs: [(String, ActionIcon)] = [
+            ("editor.tool.rect", .toolRect),
+            ("editor.tool.line", .toolLine),
+            ("editor.tool.arrow", .toolArrow),
+            ("editor.tool.pen", .toolPen),
+            ("editor.tool.ellipse", .toolEllipse),
+            ("editor.tool.mosaic", .toolMosaic),
+            ("editor.tool.text", .toolText),
+            ("editor.tool.step", .toolStep),
+            ("editor.tool.highlight", .toolHighlight),
         ]
         toolButtons = toolSpecs.enumerated().map { idx, spec in
+            let tool = InlineTool(rawValue: UInt32(idx + 1)) ?? .rectangle
             let btn = ToolbarActionButton(
                 id: spec.0,
                 icon: spec.1,
-                title: spec.2,
-                shortcut: spec.3,
+                title: L10n.toolName(Int(tool.command)),
+                shortcut: "\(idx + 1)",
                 role: .toolToggle(selected: idx == selectedToolIndex),
                 target: self,
                 action: #selector(toolButtonClicked(_:))
             )
             btn.tag = idx
+            if tool == .mosaic {
+                btn.toolTip = L10n.tooltip(L10n.toolMosaic, shortcut: "\(idx + 1)", reason: L10n.mosaicNotRedaction)
+            }
             return btn
         }
-        canvas.tool = UInt32(selectedToolIndex + 1)
+        canvas.tool = selectedInlineTool.command
 
         layers.addItem(withTitle: L10n.editorNewAnnotation)
         layers.widthAnchor.constraint(equalToConstant: 158).isActive = true
@@ -191,6 +201,14 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         footer.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         canvas.commit = { [weak self] points in self?.draw(points) }
         canvas.overflow = { [weak self] in self?.message(L10n.editorStrokeOverflow) }
+        canvas.textCommit = { [weak self] text, origin, existing, fontSize in
+            self?.commitText(text, origin: origin, existing: existing, fontSize: fontSize)
+        }
+        canvas.stepPlace = { [weak self] local in self?.placeStep(local) }
+        canvas.stepCommit = { [weak self] step, raw in self?.commitStepNumber(step, raw: raw) }
+        canvas.moveCommit = { [weak self] original, modified, isHandle in
+            self?.commitMove(original, modified, isHandle: isHandle)
+        }
         controls()
     }
 
@@ -199,11 +217,21 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         status.toolTip = text
     }
 
+    private var selectedInlineTool: InlineTool {
+        InlineTool(rawValue: UInt32(selectedToolIndex + 1)) ?? .rectangle
+    }
+
+    private static func toolIndex(forCommand kind: Int) -> Int? {
+        guard let tool = InlineTool(command: UInt32(kind)) else { return nil }
+        return Int(tool.rawValue) - 1
+    }
+
     private func updateToolVisuals() {
         for (i, btn) in toolButtons.enumerated() {
             let selected = (i == selectedToolIndex)
+            let tool = InlineTool(rawValue: UInt32(i + 1)) ?? .rectangle
             btn.buttonRole = .toolToggle(selected: selected)
-            btn.applyContent(title: L10n.toolName(i + 1), shortcut: "\(i + 1)")
+            btn.applyContent(title: L10n.toolName(Int(tool.command)), shortcut: "\(i + 1)")
         }
     }
 
@@ -265,37 +293,51 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     @objc func pickTool() {
         canvas.abortDrag()
         layers.selectItem(at: 0)
-        canvas.tool = UInt32(selectedToolIndex + 1)
-        message(L10n.editorHintDraw)
+        let tool = selectedInlineTool
+        canvas.tool = tool.command
+        if tool == .mosaic {
+            message(L10n.mosaicNotRedaction)
+        } else if tool == .text {
+            message(L10n.editorTextHint)
+        } else {
+            message(L10n.editorHintDraw)
+        }
         controls()
     }
 
     @objc func pickLayer() {
         canvas.abortDrag()
         if let item = layers.selectedItem, layers.indexOfSelectedItem > 0, let snapshot {
-            selectedToolIndex = max(0, min(toolButtons.count - 1, Int(snapshot.layers[item.tag]) - 1))
+            selectedToolIndex = Self.toolIndex(forCommand: Int(snapshot.layers[item.tag])) ?? 0
             message(L10n.editorHintReplaceLayer(item.title))
         } else {
             message(L10n.editorHintAddLayer)
         }
-        canvas.tool = UInt32(selectedToolIndex + 1)
+        canvas.tool = selectedInlineTool.command
         controls()
     }
 
-    private func display(_ frame: EditorFrame) throws {
+    private func display(_ frame: EditorFrame, annotations list: [InlineAnnotation]) throws {
         try canvas.show(frame)
+        annotations = list
+        canvas.showAnnotations(list)
         snapshot = frame
         sizeLabel.stringValue = "\(frame.size.width) × \(frame.size.height) px"
             + (frame.assumedSRGB ? L10n.editorAssumedSrgbSuffix : "")
         layers.removeAllItems()
         layers.addItem(withTitle: L10n.editorNewAnnotation)
-        for (i, kind) in frame.layers.enumerated() where kind >= 1 && kind <= 4 {
+        let validKinds = Set([1, 2, 3, 4, 8, 9, 10, 11, 12])
+        for (i, kind) in frame.layers.enumerated() where validKinds.contains(Int(kind)) {
             layers.addItem(withTitle: "\(L10n.toolName(Int(kind))) #\(i + 1)")
             layers.lastItem?.tag = i
         }
         layers.selectItem(at: 0)
         isDocumentEdited = frame.version != saved
-        message(L10n.editorHintDraw)
+        if selectedInlineTool == .mosaic {
+            message(L10n.mosaicNotRedaction)
+        } else {
+            message(L10n.editorHintDraw)
+        }
     }
 
     // Creation and retirement stay on the worker. Deliver the ticket to
@@ -339,7 +381,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     func start(_ ticket: Ticket, assumed: Bool) {
         run(ticket, { bridge, t in
             try bridge.startEditing(t, assumed: assumed)
-            return try bridge.preview(t)
+            return try bridge.previewSnapshot(t)
         }, done: loaded)
     }
 
@@ -347,7 +389,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     func startExisting(undoCount: Int, redoCount: Int) {
         self.undoCount = max(0, min(256, undoCount))
         self.redoCount = max(0, min(256, redoCount))
-        run(nil, { bridge, t in try bridge.preview(t) }, done: loaded)
+        run(nil, { bridge, t in try bridge.previewSnapshot(t) }, done: loaded)
     }
 
     func open(_ url: URL) {
@@ -355,7 +397,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         pinButton.applyContent(title: L10n.actionPin, shortcut: "⌘P")
         run(nil, { bridge, t in
             try bridge.openDocument(t, url)
-            return try bridge.preview(t)
+            return try bridge.previewSnapshot(t)
         }, done: loaded)
     }
 
@@ -364,7 +406,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         pinButton.applyContent(title: closePin ? L10n.actionPin : L10n.actionUpdatePin, shortcut: "⌘P")
         run(nil, { bridge, t in
             try bridge.reeditPin(t, pinId: pinId, closePin: closePin)
-            return try bridge.preview(t)
+            return try bridge.previewSnapshot(t)
         }, done: loaded)
     }
 
@@ -395,8 +437,11 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         }
     }
 
-    private func loaded(_ result: Result<EditorFrame, Error>, _ ticket: Ticket?) {
-        do { try display(result.get()) }
+    private func loaded(_ result: Result<EditorSnapshot, Error>, _ ticket: Ticket?) {
+        do {
+            let snap = try result.get()
+            try display(snap.frame, annotations: snap.annotations)
+        }
         catch {
             message(error.localizedDescription)
             if snapshot == nil {
@@ -408,30 +453,128 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     }
 
     @objc private func retry() {
-        run(nil, { try $0.preview($1) }) { result, _ in
-            do { try self.display(result.get()) }
-            catch { self.message(error.localizedDescription) }
+        run(nil, { try $0.previewSnapshot($1) }) { result, _ in
+            do {
+                let snap = try result.get()
+                try self.display(snap.frame, annotations: snap.annotations)
+            } catch { self.message(error.localizedDescription) }
         }
     }
 
     private func draw(_ points: [CapturePoint]) {
         let index = layers.indexOfSelectedItem == 0 ? UInt32.max : UInt32(layers.selectedTag())
+        let tool = selectedInlineTool
+        guard tool != .text && tool != .step else { return }
         let rgba = paletteValues[colorSwatchBar.selectedIndex]
-        change(Drawing(command: canvas.tool, index: index, rgba: rgba,
-                       width16: strokeWidthBar.selectedWidth16, points: points))
+        var drawing = Drawing(command: tool.command, index: index, rgba: rgba,
+                              width16: strokeWidthBar.selectedWidth16, points: points)
+        if tool == .highlight {
+            let rgb = rgba & 0xffffff00
+            drawing.rgba = rgb | 0xb3
+            drawing.fillRGBA = rgb | 0x66
+        } else if tool == .mosaic {
+            drawing.aux = 12
+        }
+        change(drawing)
+    }
+
+    private func placeStep(_ local: InlinePoint) {
+        guard canvas.enabled, let snapshot else { return }
+        guard let number = SelectionView.nextStepNumber(in: annotations) else {
+            message(L10n.stepLimitReached)
+            return
+        }
+        let W = Int64(snapshot.size.width) * 16, H = Int64(snapshot.size.height) * 16
+        let side = min(44 * 16, W, H)
+        guard side > 0 else { return }
+        let x0 = min(max(local.x16 - side / 2, 0), max(0, W - side))
+        let y0 = min(max(local.y16 - side / 2, 0), max(0, H - side))
+        let start = InlinePoint(x16: x0, y16: y0)
+        let end = InlinePoint(x16: x0 + side, y16: y0 + side)
+        var drawing = Drawing(command: InlineTool.step.command, index: UInt32.max,
+                              rgba: paletteValues[colorSwatchBar.selectedIndex],
+                              width16: strokeWidthBar.selectedWidth16,
+                              points: [start.capturePoint, end.capturePoint])
+        drawing.aux = number
+        change(drawing)
+    }
+
+    private func commitText(_ raw: String, origin: InlinePoint, existing: InlineAnnotation?, fontSize: CGFloat) {
+        guard canvas.enabled, let snapshot else { return }
+        if raw.isEmpty { return }
+        if let existing, raw == existing.text { return }
+        if raw.count > 256 || raw.utf8.count > 1024 {
+            message(L10n.textTooLong); return
+        }
+        let mask: TextMask.Result
+        do { mask = try TextMask.make(text: raw, fontSize: fontSize) }
+        catch { message(error.localizedDescription); return }
+        let W = Int64(snapshot.size.width) * 16, H = Int64(snapshot.size.height) * 16
+        let mw = Int64(mask.width) * 16, mh = Int64(mask.height) * 16
+        guard mw <= W, mh <= H else { message(L10n.textTooLarge); return }
+        var x0 = existing?.bounds.minX ?? origin.x16
+        var y0 = existing?.bounds.minY ?? origin.y16
+        x0 = min(max(x0, 0), max(0, W - mw))
+        y0 = min(max(y0, 0), max(0, H - mh))
+        x0 = (x0 / 16) * 16
+        y0 = (y0 / 16) * 16
+        let start = InlinePoint(x16: x0, y16: y0)
+        let end = InlinePoint(x16: x0 + mw, y16: y0 + mh)
+        let rgba = existing?.rgba ?? paletteValues[colorSwatchBar.selectedIndex]
+        let width16 = existing?.width16 ?? strokeWidthBar.selectedWidth16
+        let index: UInt32 = existing.map { UInt32($0.index) } ?? UInt32.max
+        var drawing = Drawing(command: InlineTool.text.command, index: index, rgba: rgba,
+                              width16: width16, points: [start.capturePoint, end.capturePoint])
+        drawing.aux = UInt32((fontSize * 16).rounded())
+        drawing.text = raw
+        drawing.mask = mask.data
+        drawing.maskWidth = UInt32(mask.width)
+        drawing.maskHeight = UInt32(mask.height)
+        change(drawing)
+    }
+
+    private func commitStepNumber(_ step: InlineAnnotation, raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int(trimmed), (1...999).contains(value) else {
+            message((Int(trimmed) ?? 0) > 999 ? L10n.stepLimitReached : L10n.stepInvalid)
+            return
+        }
+        guard UInt32(value) != step.aux else { return }
+        var drawing = Drawing(command: InlineTool.step.command, index: UInt32(step.index),
+                              rgba: step.rgba, width16: step.width16,
+                              points: [step.start.capturePoint, step.end.capturePoint])
+        drawing.aux = UInt32(value)
+        change(drawing)
+    }
+
+    private func commitMove(_ original: InlineAnnotation, _ modified: InlineAnnotation, isHandle: Bool) {
+        var drawing = Drawing(command: original.kind.command, index: UInt32(original.index),
+                              rgba: modified.rgba, width16: modified.width16)
+        drawing.points = original.kind == .pen
+            ? modified.points.map(\.capturePoint)
+            : [modified.start.capturePoint, modified.end.capturePoint]
+        drawing.fillRGBA = modified.fillRGBA
+        drawing.aux = modified.aux
+        if original.kind == .text {
+            drawing.text = modified.text
+            // Moving text omits the mask bytes; Rust verifies identical text/font/size
+            // and reuses the original mask resource id.
+        }
+        change(drawing)
     }
 
     private func change(_ drawing: Drawing) {
         guard canvas.enabled, let snapshot else { return }
         let version = snapshot.version
-        run(nil, { bridge, t -> Result<EditorFrame, Error> in
+        run(nil, { bridge, t -> Result<EditorSnapshot, Error> in
             try bridge.edit(t, at: version, drawing)
             // Once the command succeeds a cancelled repaint cannot roll back
             // the journal. Hide the obsolete image until a fresh read succeeds.
-            return Result { try bridge.preview(t) }
+            return Result { try bridge.previewSnapshot(t) }
         }) { result, _ in
             do {
                 let refresh = try result.get()
+                let refreshed = try refresh.get()
                 switch Int(drawing.command) {
                 case SP_UNDO: self.undoCount -= 1; self.redoCount += 1
                 case SP_REDO: self.undoCount += 1; self.redoCount -= 1
@@ -440,7 +583,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
                 self.snapshot = nil
                 self.isDocumentEdited = true
                 try self.canvas.show(nil)
-                try self.display(refresh.get())
+                try self.display(refreshed.frame, annotations: refreshed.annotations)
             } catch { self.message(error.localizedDescription) }
         }
     }
@@ -524,12 +667,13 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard picker == nil, attachedSheet == nil else { return super.performKeyEquivalent(with: event) }
+        if firstResponder is NSTextView { return super.performKeyEquivalent(with: event) }
         if event.keyCode == 53 { escape(); return true }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
         let key = event.charactersIgnoringModifiers?.lowercased()
         if flags == .command, key == "w" { performClose(nil); return true }
         guard canvas.enabled else { return super.performKeyEquivalent(with: event) }
-        if flags.isEmpty, let key, let n = Int(key), (1...4).contains(n) {
+        if flags.isEmpty, let key, let n = Int(key), (1...9).contains(n) {
             selectTool(n - 1)
             return true
         }
@@ -553,6 +697,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     @objc func escape() {
         if let picker { picker.cancel(nil); return }
         if working { cancelled = true; active?.cancel(); return }
+        if canvas.cancelEditorIfNeeded() { return }
         if canvas.abortDrag() { return }
         if reviewing { back(); return }
         performClose(nil)

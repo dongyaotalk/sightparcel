@@ -331,6 +331,7 @@ fn validate_export_and_verified_share_prevent_leakage_and_overwrite() {
             conversion_confidence: ConversionConfidence::AssumedSrgb,
             crop,
             annotations: vec![hidden_ann],
+            masks: vec![],
             derived: vec![DerivedResourceSpec {
                 id: "rendered".into(),
                 role: ResourceRole::Rendered,
@@ -716,6 +717,7 @@ fn scroll_export_preserves_pixels_and_share_strips_scroll_metadata() {
             scroll: ScrollMetadata::from_segment(seg),
             crop: seg.pixels.bounds(),
             annotations: vec![],
+            masks: vec![],
         },
     )
     .unwrap();
@@ -738,4 +740,205 @@ fn scroll_export_preserves_pixels_and_share_strips_scroll_metadata() {
         fs::read(output).unwrap(),
         fs::read(share.join(&manifest.resources[0].path)).unwrap()
     );
+}
+
+#[test]
+fn ux04_export_share_and_readback_keep_new_annotation_pixels() {
+    use sightparcel_artifact::{
+        import_png_file, read_canvas_with_masks, render_directory, MaskResourceSpec,
+    };
+    let tmp = TempDir::new("ux04");
+    let budget = Budget::default();
+    let cancel = Cancellation::default();
+    let src_frame = Rect::new(0, 0, 16, 16).unwrap();
+    let src_rgba = [30u8, 60, 90, 255].repeat(256);
+    let src = Pixels::from_rgba(&budget, src_frame, 64, &src_rgba, &cancel).unwrap();
+    let mask_rgba = [255u8, 255, 255, 255].repeat(16);
+    let mask = Pixels::from_rgba(
+        &Budget::default(),
+        Rect::new(0, 0, 4, 4).unwrap(),
+        16,
+        &mask_rgba,
+        &cancel,
+    )
+    .unwrap();
+    let ann = vec![
+        Annotation {
+            id: "a-ellipse".into(),
+            order: 0,
+            visible: true,
+            fill: Some([255, 255, 0, 128]),
+            cap: sightparcel_core::Cap::Round,
+            join: sightparcel_core::Join::Round,
+            stroke_width_16: 32,
+            color: [255, 0, 0, 255],
+            geometry: AnnotationGeometry::Ellipse(SubPixelRect {
+                x_16: 16,
+                y_16: 16,
+                width_16: 96,
+                height_16: 96,
+            }),
+        },
+        Annotation {
+            id: "a-mosaic".into(),
+            order: 1,
+            visible: true,
+            fill: None,
+            cap: sightparcel_core::Cap::Round,
+            join: sightparcel_core::Join::Round,
+            stroke_width_16: 32,
+            color: [255, 255, 255, 255],
+            geometry: AnnotationGeometry::Mosaic {
+                rect: SubPixelRect {
+                    x_16: 0,
+                    y_16: 128,
+                    width_16: 128,
+                    height_16: 128,
+                },
+                block_size_px: 8,
+            },
+        },
+        Annotation {
+            id: "a-step".into(),
+            order: 2,
+            visible: true,
+            fill: None,
+            cap: sightparcel_core::Cap::Round,
+            join: sightparcel_core::Join::Round,
+            stroke_width_16: 32,
+            color: [0, 128, 255, 255],
+            geometry: AnnotationGeometry::Step {
+                rect: SubPixelRect {
+                    x_16: 16,
+                    y_16: 160,
+                    width_16: 64,
+                    height_16: 64,
+                },
+                number: 1,
+            },
+        },
+        Annotation {
+            id: "a-highlight".into(),
+            order: 3,
+            visible: true,
+            fill: Some([0, 255, 255, 80]),
+            cap: sightparcel_core::Cap::Round,
+            join: sightparcel_core::Join::Round,
+            stroke_width_16: 32,
+            color: [0, 255, 255, 160],
+            geometry: AnnotationGeometry::Highlight(SubPixelRect {
+                x_16: 128,
+                y_16: 32,
+                width_16: 96,
+                height_16: 96,
+            }),
+        },
+        Annotation {
+            id: "a-text".into(),
+            order: 4,
+            visible: true,
+            fill: None,
+            cap: sightparcel_core::Cap::Round,
+            join: sightparcel_core::Join::Round,
+            stroke_width_16: 32,
+            color: [255, 0, 255, 255],
+            geometry: AnnotationGeometry::Text {
+                rect: SubPixelRect {
+                    x_16: 128,
+                    y_16: 160,
+                    width_16: 64,
+                    height_16: 64,
+                },
+                text: "验收文本".into(),
+                font_size_16: 320,
+                mask_resource_id: "mask-text".into(),
+            },
+        },
+    ];
+    let capart = tmp.path().join("ux04.capart");
+    let mut session = Session::default();
+    let ticket = session.acquire().unwrap();
+    session.acquired(&ticket).unwrap();
+    let op = session.prepare(&ticket).unwrap();
+    let prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::Editable {
+            artifact_id: UuidV4::from_random_bytes([0x51; 16]),
+            revision_id: UuidV4::from_random_bytes([0x52; 16]),
+            revision: 1,
+            required_features: vec![],
+            source_id: "src".into(),
+            source_pixels: &src,
+            conversion_confidence: ConversionConfidence::Verified,
+            crop: src_frame,
+            annotations: ann,
+            masks: vec![MaskResourceSpec {
+                id: "mask-text".into(),
+                pixels: &mask,
+            }],
+            derived: vec![],
+        },
+    )
+    .unwrap();
+    commit_directory(&mut session, &prepared, &capart).unwrap();
+    let (_, expected) = render_directory(&capart, &budget, &cancel).unwrap();
+
+    // CLI export-image decodes mask-backed text and all new layers identically.
+    let png = tmp.path().join("ux04.png");
+    let (code, _, stderr) = run_cli(&[
+        "export-image",
+        capart.to_str().unwrap(),
+        png.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    let imported = import_png_file(&png, &budget, &cancel).unwrap();
+    assert_eq!(imported.pixels.bounds(), expected.bounds());
+    assert_eq!(imported.pixels.bytes(), expected.bytes());
+    assert_ne!(imported.pixels.sample(8, 8).unwrap(), [30, 60, 90, 255]);
+    assert_eq!(imported.pixels.sample(8, 10).unwrap(), [255, 0, 255, 255]);
+
+    // CLI share to a flattened directory carries rendered pixels only, no mask/text/source.
+    let shared = tmp.path().join("ux04-share.capart");
+    let (code, stdout, stderr) =
+        run_cli(&["share", capart.to_str().unwrap(), shared.to_str().unwrap()]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("\"kind\":\"flattened_share\""));
+    let shared_manifest = validate_directory(&shared, &budget, &cancel).unwrap();
+    assert_eq!(shared_manifest.resources.len(), 1);
+    assert_eq!(shared_manifest.resources[0].role, ResourceRole::Rendered);
+    assert!(shared_manifest.source.is_none() && shared_manifest.annotations.is_empty());
+    let raw_manifest = fs::read_to_string(shared.join("manifest.json")).unwrap();
+    assert!(!raw_manifest.contains("验收文本"));
+    assert!(!raw_manifest.contains("mask-text"));
+    let (_, share_pixels) = render_directory(&shared, &budget, &cancel).unwrap();
+    assert_eq!(share_pixels.bytes(), expected.bytes());
+
+    // CLI share PNG is pixel-identical too.
+    let shared_png = tmp.path().join("ux04-share.png");
+    let (code, _, stderr) = run_cli(&[
+        "share",
+        capart.to_str().unwrap(),
+        shared_png.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    let shared_png_import = import_png_file(&shared_png, &budget, &cancel).unwrap();
+    assert_eq!(shared_png_import.pixels.bytes(), expected.bytes());
+
+    // Read back through artifact API also sees the mask resource.
+    let (m, _, masks) = read_canvas_with_masks(&capart, &budget, &cancel).unwrap();
+    assert!(m.required_features.contains(&"annotations-2".to_string()));
+    assert_eq!(masks.len(), 1);
+    drop((
+        src,
+        mask,
+        masks,
+        expected,
+        share_pixels,
+        imported,
+        shared_png_import,
+    ));
+    drop(prepared);
+    drop(session);
+    assert_eq!(budget.used(), 0);
 }

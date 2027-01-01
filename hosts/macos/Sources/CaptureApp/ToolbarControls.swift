@@ -7,6 +7,11 @@ enum ActionIcon: CaseIterable {
     case toolLine
     case toolArrow
     case toolPen
+    case toolEllipse
+    case toolMosaic
+    case toolText
+    case toolStep
+    case toolHighlight
     case annotate
     case undo
     case redo
@@ -30,6 +35,11 @@ enum ActionIcon: CaseIterable {
         case .toolLine: return ["line.diagonal"]
         case .toolArrow: return ["arrow.up.right"]
         case .toolPen: return ["pencil"]
+        case .toolEllipse: return ["circle"]
+        case .toolMosaic: return ["squareshape.split.3x3", "square.grid.3x3"]
+        case .toolText: return ["textformat"]
+        case .toolStep: return ["number.circle"]
+        case .toolHighlight: return ["highlighter"]
         case .annotate: return ["square.and.pencil", "pencil"]
         case .undo: return ["arrow.uturn.backward"]
         case .redo: return ["arrow.uturn.forward"]

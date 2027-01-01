@@ -322,6 +322,14 @@ final class DeviceProbe: NSObject {
             runUX03Fixture(worker: worker, nextTicket: nextTicket)
             return
         }
+        if mode == "ux04-fixture" {
+            guard let worker, let nextTicket else {
+                record("ux04_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            runUX04Fixture(worker: worker, nextTicket: nextTicket)
+            return
+        }
         if mode == "scroll-fixture" {
             guard let worker, let nextTicket else {
                 record("scroll_setup_failed"); quit(); return
@@ -1087,6 +1095,550 @@ final class DeviceProbe: NSObject {
     // ABI 1.5 inline document. Verifies crop-local first stroke geometry, endpoint replace,
     // undo/redo, retained objects after a failed copy, PNG copy parity (arrow visible), full-frame
     // reference release and ledger cleanup, then a fresh continuous capture with no stale objects.
+    private func runUX04Fixture(worker: CaptureWorker, nextTicket: @escaping () -> (UInt64, UInt64)?) {
+        sample()
+        func spin(_ condition: @escaping () -> Bool, timeout: TimeInterval = 8) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+            }
+            return condition()
+        }
+        func key(_ code: UInt16, chars: String = "", flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0, context: nil, characters: chars,
+                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code
+            )!
+        }
+        func mouse(_ type: NSEvent.EventType, at pt: CGPoint, clickCount: Int = 1) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: pt, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                context: nil, eventNumber: 1, clickCount: clickCount, pressure: 1
+            )!
+        }
+        func drag(_ view: SelectionView, _ points: [CGPoint], clickCount: Int = 1) {
+            guard let first = points.first, let last = points.last else { return }
+            view.mouseDown(with: mouse(.leftMouseDown, at: first, clickCount: clickCount))
+            for pt in points.dropFirst() { view.mouseDragged(with: mouse(.leftMouseDragged, at: pt)) }
+            view.mouseUp(with: mouse(.leftMouseUp, at: last, clickCount: clickCount))
+        }
+        func click(_ view: SelectionView, at pt: CGPoint, clickCount: Int = 1) {
+            view.mouseDown(with: mouse(.leftMouseDown, at: pt, clickCount: clickCount))
+            view.mouseUp(with: mouse(.leftMouseUp, at: pt, clickCount: clickCount))
+        }
+        func makeFrame(_ w: Int, _ h: Int) throws -> Frozen {
+            let size = try PixelSize(w, h)
+            var rgba = Data(count: size.bytes)
+            rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                for y in 0..<h {
+                    let rule = (y % 32 == 0)
+                    for x in 0..<w {
+                        let i = (y * w + x) * 4
+                        if rule || (x % 32 == 0) {
+                            raw[i] = 236; raw[i + 1] = 240; raw[i + 2] = 244; raw[i + 3] = 255
+                        } else {
+                            raw[i] = UInt8(((x * 5 + y * 3) & 0x7F) + 65)
+                            raw[i + 1] = UInt8(((x * 3 + y * 7) & 0x7F) + 45)
+                            raw[i + 2] = UInt8((((x ^ y) * 5) & 0x5F) + 30)
+                            raw[i + 3] = 255
+                        }
+                    }
+                }
+            }
+            let bmp = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            let img = CGImage(
+                width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size.stride,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: bmp),
+                provider: CGDataProvider(data: rgba as CFData)!, decode: nil, shouldInterpolate: false,
+                intent: .defaultIntent
+            )!
+            return try Frozen(img, size: size, lease: Lease(size.bytes))
+        }
+        func viewPoint(_ p: InlinePoint, in sel: CGRect, cropW: Int, cropH: Int) -> CGPoint {
+            CGPoint(
+                x: sel.minX + CGFloat(Double(p.x16) / 16.0) / CGFloat(cropW) * sel.width,
+                y: sel.maxY - CGFloat(Double(p.y16) / 16.0) / CGFloat(cropH) * sel.height
+            )
+        }
+        final class InlineState {
+            var picks: [(CGRect, Destination)] = []
+            var copyData: Data?
+            var copyEnded = false
+            var editError: String?
+        }
+        func makeInlinePanel(px: CGRect, takeHandoff: @escaping () -> Frozen?, clearHandoff: @escaping () -> Void,
+                             state: InlineState, board: NSPasteboard,
+                             disp: Display) -> (Overlay, SelectionView)? {
+            var panelRef: Overlay?
+            let panel = Overlay(
+                display: disp,
+                frozen: takeHandoff()!,
+                restorablePixels: px,
+                scrollPrecheck: { _ in nil },
+                openInline: { rect, completion in
+                    guard let (g, e) = nextTicket() else {
+                        completion(.failure(CaptureFailure(4))); return
+                    }
+                    worker.enqueue({ bridge -> InlineSnapshot in
+                        let t = try bridge.begin(g, epoch: e)
+                        do {
+                            try t.check()
+                            guard let src = takeHandoff() else { throw ScreenError.frame }
+                            let cw = Int(rect.width), ch = Int(rect.height)
+                            let compact = try src.compact(rect, ticket: t)
+                            clearHandoff()
+                            try bridge.stageDisplayFrame(
+                                t, index: 0, rgba: compact, width: cw, height: ch, color: .verifiedSrgb,
+                                startUs: 1, endUs: 2, update: .staticContent,
+                                stampKind: .none, stampUs: 0
+                            )
+                            let local = try LogicalRect(x: 0, y: 0, width: cw, height: ch)
+                            let desc = CaptureDisplay(
+                                logical_x: 0, logical_y: 0, logical_w: UInt32(cw), logical_h: UInt32(ch),
+                                scale_num: 1, scale_den: 1, rotation: UInt32(SP_ROTATE_0), reserved: 0
+                            )
+                            _ = try bridge.composeDisplays(
+                                t, displays: [desc], selection: local,
+                                filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+                            )
+                            let snap = try bridge.startInline(t, assumed: false)
+                            try bridge.end(t)
+                            return snap
+                        } catch {
+                            _ = try? bridge.end(t)
+                            throw error
+                        }
+                    }) { result in completion(result) }
+                },
+                editInline: { version, drawing, completion in
+                    guard let (g, e) = nextTicket() else {
+                        completion(.failure(CaptureFailure(4))); return
+                    }
+                    worker.enqueue({ bridge -> InlineSnapshot in
+                        let t = try bridge.begin(g, epoch: e)
+                        do {
+                            try bridge.edit(t, at: version, drawing)
+                            let snap = try bridge.inlineSnapshot(t)
+                            try bridge.end(t)
+                            return snap
+                        } catch {
+                            _ = try? bridge.end(t)
+                            throw error
+                        }
+                    }) { result in
+                        if case .failure(let error) = result { state.editError = error.localizedDescription }
+                        completion(result)
+                    }
+                },
+                confirm: { _, _ in },
+                confirmInline: { rect, destination in
+                    state.picks.append((rect, destination))
+                    guard destination == .copy, let (g, e) = nextTicket() else { return }
+                    worker.enqueue({ bridge -> (Data, Ticket) in
+                        let t = try bridge.begin(g, epoch: e)
+                        try bridge.renderForOutput(t)
+                        try bridge.prepare(t)
+                        return (try bridge.png(t), t)
+                    }) { result in
+                        switch result {
+                        case .success(let (data, ticket)):
+                            do {
+                                try Clipboard.publish(data, ticket: ticket, to: board)
+                                state.copyData = data
+                            } catch {
+                                state.editError = error.localizedDescription
+                                panelRef?.inlineOutputFailed(error.localizedDescription)
+                            }
+                            worker.enqueue({ bridge in try bridge.end(ticket) }) { end in
+                                if case .failure(let error) = end { state.editError = "end: \(error)" }
+                                state.copyEnded = true
+                            }
+                        case .failure(let error):
+                            state.editError = error.localizedDescription
+                            panelRef?.inlineOutputFailed(error.localizedDescription)
+                            state.copyEnded = true
+                        }
+                    }
+                },
+                cancel: {}
+            )
+            panelRef = panel
+            guard let sv = panel.contentView as? SelectionView else { return nil }
+            return (panel, sv)
+        }
+        var allOk = false
+        var detail = ""
+        do {
+            let w = 2560, h = 1440
+            let fullBytes = w * h * 4
+            let viewSize = CGSize(width: 1280, height: 720)
+            let spec = try DesktopLayout.normalize([
+                DesktopLayout.RawScreen(id: 1, appKitFrame: CGRect(origin: .zero, size: viewSize),
+                                        uprightWidth: w, uprightHeight: h, rotationDegrees: 0)
+            ])[0]
+            let disp = Display(id: 1, size: try PixelSize(w, h), frame: spec.appKitFrame, spec: spec, totalDisplays: 1)
+            let px = CGRect(x: 1060, y: 572, width: 434, height: 296)
+            let cropW = 434, cropH = 296
+
+            // Phase A: inline overlay with all five UX04 tools, Chinese text re-edit,
+            // step numbering incl. 999 rejection, translucent highlight, mosaic warning, copy.
+            let stateA = InlineState()
+            let board = NSPasteboard(name: NSPasteboard.Name("sightparcel.ux04.fixture.\(UUID().uuidString)"))
+            var handoffA: Frozen? = try makeFrame(w, h)
+            let startBudget = capture_budget_used()
+            guard let (panelA, sv) = makeInlinePanel(
+                px: px, takeHandoff: { handoffA }, clearHandoff: { handoffA = nil },
+                state: stateA, board: board, disp: disp
+            ) else { record("ux04_fixture_error canvas"); quit(); return }
+            defer {
+                panelA.detach()
+                stateA.copyData = nil
+                board.clearContents()
+                board.releaseGlobally()
+            }
+            sv.keyDown(with: key(15, chars: "r"))
+            precondition(sv.selectedPixels == px, "restored UX04 selection must match restorable pixels")
+            let sel = sv.selectedViewRect!
+            precondition(startBudget == fullBytes)
+
+            // Ellipse (5): drag; highlight (9): translucent fill preserves alpha.
+            sv.keyDown(with: key(22, chars: "5"))
+            precondition(sv.activeToolForTest == .ellipse)
+            let ellA = viewPoint(InlinePoint(x16: 50 * 16, y16: 240 * 16), in: sel, cropW: cropW, cropH: cropH)
+            let ellB = viewPoint(InlinePoint(x16: 150 * 16, y16: 140 * 16), in: sel, cropW: cropW, cropH: cropH)
+            drag(sv, [ellA, CGPoint(x: (ellA.x + ellB.x) / 2, y: (ellA.y + ellB.y) / 2), ellB])
+            let ellipseOk = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .ellipse } }
+            let frozenReleased = !sv.hasFrozenReferenceForTest
+            let afterOpenBudget = capture_budget_used()
+            record("ux04_inline_open frozen_released \(frozenReleased) budget \(afterOpenBudget) full \(fullBytes)")
+
+            sv.keyDown(with: key(26, chars: "9"))
+            precondition(sv.activeToolForTest == .highlight)
+            let hlA = viewPoint(InlinePoint(x16: 190 * 16, y16: 80 * 16), in: sel, cropW: cropW, cropH: cropH)
+            let hlB = viewPoint(InlinePoint(x16: 330 * 16, y16: 40 * 16), in: sel, cropW: cropW, cropH: cropH)
+            drag(sv, [hlA, CGPoint(x: (hlA.x + hlB.x) / 2, y: (hlA.y + hlB.y) / 2), hlB])
+            let highlightOk = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .highlight } }
+                && sv.inlineAnnotationsForTest.first { $0.kind == .highlight }.map {
+                    $0.fillRGBA != nil && ($0.fillRGBA! & 0xff) == 0x66 && ($0.rgba & 0xff) == 0xb3
+                } == true
+
+            // Text (7): Chinese input, double-click re-edit, mask persisted through undo/redo.
+            sv.keyDown(with: key(24, chars: "7"))
+            let textPt = viewPoint(InlinePoint(x16: 40 * 16, y16: 60 * 16), in: sel, cropW: cropW, cropH: cropH)
+            click(sv, at: textPt)
+            let textEditorOpened = spin { sv.inlineEditorActiveForTest }
+            sv.inlineCommitEditorForTest("你好 UX04")
+            let textAdded = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .text && $0.text == "你好 UX04" } }
+            let text0 = sv.inlineAnnotationsForTest.first { $0.kind == .text }
+            let textMaskOk = text0.map { $0.maskWidth > 0 && $0.maskData != nil && $0.start.x16 % 16 == 0 } == true
+            let mask0 = text0?.maskData
+            sv.keyDown(with: key(6, chars: "z", flags: .command))
+            let textUndoOk = spin { !sv.inlineAnnotationsForTest.contains { $0.kind == .text } }
+            sv.keyDown(with: key(6, chars: "z", flags: [.command, .shift]))
+            let textRedoOk = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .text && $0.maskData == mask0 } }
+            if let t = sv.inlineAnnotationsForTest.first(where: { $0.kind == .text }) {
+                let c = viewPoint(InlinePoint(x16: (t.start.x16 + t.end.x16) / 2,
+                                              y16: (t.start.y16 + t.end.y16) / 2), in: sel, cropW: cropW, cropH: cropH)
+                click(sv, at: c, clickCount: 2)
+                let editOpen = spin { sv.inlineEditorActiveForTest }
+                sv.inlineCommitEditorForTest("世界")
+                let editOk = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .text && $0.text == "世界" } }
+                    && editOpen
+                record("ux04_text editor_open \(textEditorOpened) added \(textAdded) mask \(textMaskOk) undo \(textUndoOk) redo \(textRedoOk) reedit \(editOk)")
+                record("ux04_text_ok \(textEditorOpened && textAdded && textMaskOk && textUndoOk && textRedoOk && editOk)")
+                if !(textEditorOpened && textAdded && textMaskOk && textUndoOk && textRedoOk && editOk) { detail = "text" }
+            } else { detail = "text_missing" }
+
+            // Steps (8): 1,2,3; undo to 1; new step derives 2; double-click edit; 999 limit rejects.
+            sv.keyDown(with: key(25, chars: "8"))
+            precondition(sv.activeToolForTest == .step)
+            let stepPts = [viewPoint(InlinePoint(x16: 260 * 16, y16: 250 * 16), in: sel, cropW: cropW, cropH: cropH),
+                           viewPoint(InlinePoint(x16: 310 * 16, y16: 250 * 16), in: sel, cropW: cropW, cropH: cropH),
+                           viewPoint(InlinePoint(x16: 360 * 16, y16: 250 * 16), in: sel, cropW: cropW, cropH: cropH)]
+            for p in stepPts { click(sv, at: p) }
+            let steps3 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.count == 3 }
+            let stepSeq = sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux)
+            let next4 = sv.inlineNextStepForTest() == 4
+            sv.keyDown(with: key(6, chars: "z", flags: .command))
+            let undoStepOk = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [1, 2] && sv.inlineNextStepForTest() == 3 }
+            sv.keyDown(with: key(6, chars: "z", flags: .command))
+            let undoTwoOk = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [1] && sv.inlineNextStepForTest() == 2 }
+            click(sv, at: viewPoint(InlinePoint(x16: 340 * 16, y16: 220 * 16), in: sel, cropW: cropW, cropH: cropH))
+            let derived2 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [1, 2] }
+            // Switch tool so single clicks select/move existing steps; double-click edits.
+            sv.keyDown(with: key(18, chars: "1"))
+            if let s1 = sv.inlineAnnotationsForTest.first(where: { $0.kind == .step && $0.aux == 1 }) {
+                let c = viewPoint(InlinePoint(x16: (s1.start.x16 + s1.end.x16) / 2,
+                                              y16: (s1.start.y16 + s1.end.y16) / 2), in: sel, cropW: cropW, cropH: cropH)
+                click(sv, at: c, clickCount: 2)
+                let editOpen = spin { sv.inlineEditorActiveForTest }
+                sv.inlineCommitEditorForTest("999")
+                let edited = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .step && $0.aux == 999 } }
+                let limitNext = sv.inlineNextStepForTest() == nil
+                let countBefore = sv.inlineAnnotationsForTest.count
+                sv.keyDown(with: key(25, chars: "8"))
+                click(sv, at: viewPoint(InlinePoint(x16: 220 * 16, y16: 200 * 16), in: sel, cropW: cropW, cropH: cropH))
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+                let limitBlocked = sv.inlineAnnotationsForTest.count == countBefore
+                    && (sv.inlineNoticeForTest ?? "").contains(L10n.stepLimitReached)
+                let noPin = !stateA.picks.contains { $0.1 == .pin }
+                record("ux04_step seq \(stepSeq) next4 \(next4) undo \(undoStepOk) undo2 \(undoTwoOk) derived2 \(derived2) edit \(editOpen && edited) limit \(limitNext && limitBlocked) nopin \(noPin)")
+                let stepOk = steps3 && stepSeq == [1, 2, 3] && next4 && undoStepOk && undoTwoOk
+                    && derived2 && editOpen && edited && limitNext && limitBlocked && noPin
+                record("ux04_step_ok \(stepOk)")
+                if !stepOk { detail = "step" }
+            } else { detail = "step_missing" }
+
+            // Mosaic (6): explicit warning remains visible through drawing.
+            sv.keyDown(with: key(23, chars: "6"))
+            let mosaicWarn = (sv.inlineNoticeForTest ?? "").contains(L10n.mosaicNotRedaction)
+            let mosA = viewPoint(InlinePoint(x16: 200 * 16, y16: 200 * 16), in: sel, cropW: cropW, cropH: cropH)
+            let mosB = viewPoint(InlinePoint(x16: 280 * 16, y16: 260 * 16), in: sel, cropW: cropW, cropH: cropH)
+            drag(sv, [mosA, CGPoint(x: (mosA.x + mosB.x) / 2, y: (mosA.y + mosB.y) / 2), mosB])
+            let mosaicOk = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .mosaic && $0.aux == 12 } }
+                && (sv.inlineNoticeForTest ?? "").contains(L10n.mosaicNotRedaction)
+            record("ux04_mosaic warn \(mosaicWarn) ok \(mosaicOk)")
+
+            // Copy immediately; all objects stay and PNG is produced through the shared renderer.
+            sv.keyDown(with: key(36, chars: "\r"))
+            let copied = spin { stateA.copyData != nil && stateA.copyEnded && stateA.picks.count == 1 }
+            var pngOk = false
+            autoreleasepool {
+                if let data = stateA.copyData, copied {
+                    let decoded = NSBitmapImageRep(data: data)
+                    pngOk = board.data(forType: .png) == data
+                        && decoded?.pixelsWide == cropW && decoded?.pixelsHigh == cropH
+                        && stateA.picks[0].0 == px && stateA.picks[0].1 == .copy
+                        && sv.inlineAnnotationsForTest.count >= 5
+                }
+            }
+            record("ux04_copy copied \(copied) png \(pngOk) objects \(sv.inlineAnnotationsForTest.count) bytes \(stateA.copyData?.count ?? 0)")
+            stateA.copyData = nil
+            board.clearContents()
+            board.releaseGlobally()
+
+            panelA.detach()
+            var closedA = false
+            worker.enqueue({ bridge in try bridge.closeDocument() }) { result in
+                if case .failure(let error) = result { detail += " close:\(error)" }
+                closedA = true
+            }
+            let cleanA = spin { closedA && capture_budget_used() == 0 }
+            record("ux04_inline_cleanup \(cleanA) budget \(capture_budget_used()) error \(stateA.editError ?? "-")")
+
+            // Phase B: fresh capture right after copy with no leaked layers or masks.
+            var freshOk = false
+            do {
+                let px2 = CGRect(x: 320, y: 400, width: 300, height: 200)
+                let cropW2 = 300, cropH2 = 200
+                let stateB = InlineState()
+                let boardB = NSPasteboard(name: NSPasteboard.Name("sightparcel.ux04.fresh.\(UUID().uuidString)"))
+                var handoffB: Frozen? = try makeFrame(w, h)
+                guard let (panelB, svB) = makeInlinePanel(
+                    px: px2, takeHandoff: { handoffB }, clearHandoff: { handoffB = nil },
+                    state: stateB, board: boardB, disp: disp
+                ) else { detail = "fresh_canvas"; quit(); return }
+                svB.keyDown(with: key(15, chars: "r"))
+                let selB = svB.selectedViewRect!
+                svB.keyDown(with: key(24, chars: "7"))
+                let fpt = viewPoint(InlinePoint(x16: 50 * 16, y16: 50 * 16), in: selB, cropW: cropW2, cropH: cropH2)
+                click(svB, at: fpt)
+                let openB = spin { svB.inlineEditorActiveForTest }
+                svB.inlineCommitEditorForTest("新截图")
+                let readyB = spin { svB.inlineAnnotationsForTest.count == 1 }
+                let onlyNew = readyB && svB.inlineAnnotationsForTest[0].kind == .text
+                    && svB.inlineAnnotationsForTest[0].text == "新截图"
+                    && svB.inlineAnnotationsForTest[0].maskData != nil
+                    && svB.inlineAnnotationsForTest[0].maskData != mask0
+                freshOk = openB && onlyNew
+                panelB.detach()
+                var closedB = false
+                worker.enqueue({ bridge in try bridge.closeDocument() }) { _ in closedB = true }
+                let cleanB = spin { closedB && capture_budget_used() == 0 }
+                boardB.clearContents(); boardB.releaseGlobally()
+                record("ux04_continuous fresh \(freshOk) closed \(cleanB) budget \(capture_budget_used())")
+                freshOk = freshOk && cleanB
+            } catch {
+                detail += " fresh:\(error.localizedDescription)"
+            }
+
+            // Phase C: full editor with ellipse, highlight, step, text, double-click edit, move, undo/redo.
+            var editorOk = false
+            let docDir = FileManager.default.temporaryDirectory.appendingPathComponent("sightparcel-ux04-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: docDir, withIntermediateDirectories: false)
+            let docURL = docDir.appendingPathComponent("editor.capart")
+            var docReady = false
+            var docErr = ""
+            worker.enqueue({ bridge -> Void in
+                guard let (g, e) = nextTicket() else { throw CaptureFailure(4) }
+                let t = try bridge.begin(g, epoch: e)
+                do {
+                    try t.check()
+                    let side = 128
+                    var rgba = Data(count: side * side * 4)
+                    rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                        for y in 0..<side { for x in 0..<side {
+                            let i = (y * side + x) * 4
+                            raw[i] = UInt8((x * 2) & 0xff)
+                            raw[i + 1] = UInt8((y * 2) & 0xff)
+                            raw[i + 2] = 120
+                            raw[i + 3] = 255
+                        }}
+                    }
+                    try bridge.ingest(t, rgba: rgba, width: side, height: side)
+                    try bridge.startEditing(t, assumed: true)
+                    _ = try bridge.previewSnapshot(t)
+                    try bridge.writeDocument(t, to: docURL, version: 0, share: false)
+                    try bridge.end(t)
+                } catch {
+                    _ = try? bridge.end(t)
+                    throw error
+                }
+            }) { result in
+                if case .failure(let error) = result { docErr = error.localizedDescription }
+                docReady = true
+            }
+            guard spin({ docReady }), docErr.isEmpty else {
+                record("ux04_fixture_error doc \(docErr)"); quit(); return
+            }
+            var docClosed = false
+            var docCloseErr = ""
+            worker.enqueue({ bridge in try bridge.closeDocument() }) { result in
+                if case .failure(let error) = result { docCloseErr = error.localizedDescription }
+                docClosed = true
+            }
+            guard spin({ docClosed }), docCloseErr.isEmpty, capture_budget_used() == 0 else {
+                record("ux04_fixture_error doc_close \(docCloseErr) budget \(capture_budget_used())")
+                quit(); return
+            }
+            var editorFinished = false
+            var editorError: String?
+            let win = EditorWindow(worker: worker, next: nextTicket, finished: { error in
+                if let error { editorError = error.localizedDescription }
+                editorFinished = true
+            })
+            win.layoutIfNeeded()
+            win.open(docURL)
+            guard spin({ win.snapshot != nil && win.canvas.enabled && win.canvas.imageBox.width > 0 }, timeout: 10) else {
+                record("ux04_fixture_error editor_open snapshot \(win.snapshot != nil) enabled \(win.canvas.enabled) box \(win.canvas.imageBox.width) err \(editorError ?? "-")")
+                win.shutDown(); quit(); return
+            }
+            win.layoutIfNeeded()
+            let canvas = win.canvas
+            let box = canvas.imageBox
+            func ep(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: box.minX + x / 128.0 * box.width, y: box.maxY - y / 128.0 * box.height)
+            }
+            func cevent(_ type: NSEvent.EventType, _ pt: CGPoint, clickCount: Int = 1) -> NSEvent {
+                NSEvent.mouseEvent(
+                    with: type, location: canvas.convert(pt, to: nil), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: clickCount, pressure: 1
+                )!
+            }
+            func cdrag(_ a: CGPoint, _ b: CGPoint) {
+                canvas.mouseDown(with: cevent(.leftMouseDown, a))
+                canvas.mouseDragged(with: cevent(.leftMouseDragged, CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)))
+                canvas.mouseDragged(with: cevent(.leftMouseDragged, b))
+                canvas.mouseUp(with: cevent(.leftMouseUp, b))
+            }
+            func cclick(_ pt: CGPoint, clickCount: Int = 1) {
+                canvas.mouseDown(with: cevent(.leftMouseDown, pt, clickCount: clickCount))
+                canvas.mouseUp(with: cevent(.leftMouseUp, pt, clickCount: clickCount))
+            }
+            // Ellipse
+            win.selectTool(4)
+            cdrag(ep(20, 90), ep(60, 50))
+            let edEllipse = spin { canvas.annotationsForTest.contains { $0.kind == .ellipse } }
+            // Highlight
+            win.selectTool(8)
+            cdrag(ep(70, 90), ep(110, 60))
+            let edHighlight = spin { canvas.annotationsForTest.contains { $0.kind == .highlight && $0.fillRGBA != nil } }
+            // Step 1, 2 then edit first to 999 and verify limit rejects new step.
+            win.selectTool(7)
+            cclick(ep(100, 25))
+            let s1ok = spin { canvas.annotationsForTest.contains { $0.kind == .step && $0.aux == 1 } }
+            cclick(ep(30, 25))
+            let s2ok = spin { canvas.annotationsForTest.filter { $0.kind == .step }.count == 2 }
+            let edStep1 = canvas.annotationsForTest.first { $0.kind == .step && $0.aux == 1 }
+            if let st = edStep1 {
+                let c = ep(CGFloat(st.start.x16 + st.end.x16) / 32.0, CGFloat(st.start.y16 + st.end.y16) / 32.0)
+                cclick(c, clickCount: 2)
+                let opened = spin { canvas.editorActiveForTest }
+                canvas.commitEditorForTest("999")
+                let edited = spin { canvas.annotationsForTest.contains { $0.kind == .step && $0.aux == 999 } }
+                let count = canvas.annotationsForTest.count
+                win.selectTool(7)
+                cclick(ep(65, 25))
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+                let limitOk = canvas.annotationsForTest.count == count && opened && edited
+                record("ux04_editor_step1 \(s1ok) step2 \(s2ok) edit \(opened && edited) limit \(limitOk)")
+            }
+            // Text create + double-click re-edit
+            win.selectTool(6)
+            cclick(ep(12, 115))
+            let textOpen = spin { canvas.editorActiveForTest }
+            canvas.commitEditorForTest("全编辑器")
+            let edText1 = spin { canvas.annotationsForTest.contains { $0.kind == .text && $0.text == "全编辑器" } }
+            var edText2 = false
+            if let t = canvas.annotationsForTest.first(where: { $0.kind == .text }) {
+                let c = ep(CGFloat(t.start.x16 + t.end.x16) / 32.0, CGFloat(t.start.y16 + t.end.y16) / 32.0)
+                cclick(c, clickCount: 2)
+                let reopen = spin { canvas.editorActiveForTest }
+                canvas.commitEditorForTest("重编辑")
+                edText2 = spin { canvas.annotationsForTest.contains { $0.kind == .text && $0.text == "重编辑" && $0.maskData != nil } } && reopen
+            }
+            // Move ellipse then undo/redo through window key equivalents.
+            win.selectTool(2)
+            let beforeMove = canvas.annotationsForTest.first { $0.kind == .ellipse }
+            if let e = beforeMove {
+                let c = ep(CGFloat(e.start.x16 + e.end.x16) / 32.0, CGFloat(e.start.y16 + e.end.y16) / 32.0)
+                cdrag(c, CGPoint(x: c.x + 14, y: c.y - 10))
+                let moved = spin {
+                    canvas.annotationsForTest.first { $0.kind == .ellipse }?.start != e.start
+                }
+                let movedEll = canvas.annotationsForTest.first { $0.kind == .ellipse }
+                let undoEvent = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: .command,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                    context: nil, characters: "z", charactersIgnoringModifiers: "z", isARepeat: false, keyCode: 6
+                )!
+                let undoHandled = win.performKeyEquivalent(with: undoEvent)
+                let undone = spin { canvas.annotationsForTest.first { $0.kind == .ellipse }?.start == e.start }
+                let redoEvent = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                    context: nil, characters: "z", charactersIgnoringModifiers: "z", isARepeat: false, keyCode: 6
+                )!
+                let redoHandled = win.performKeyEquivalent(with: redoEvent)
+                let redone = spin { canvas.annotationsForTest.first { $0.kind == .ellipse }?.start == movedEll?.start }
+                record("ux04_editor_move moved \(moved) undo \(undoHandled && undone) redo \(redoHandled && redone)")
+                editorOk = edEllipse && edHighlight && s1ok && s2ok && textOpen && edText1 && edText2
+                    && moved && undoHandled && undone && redoHandled && redone && win.isDocumentEdited
+            }
+            win.shutDown()
+            let editorClean = spin({ editorFinished && capture_budget_used() == 0 }, timeout: 10)
+            record("ux04_editor_clean \(editorClean) error \(editorError ?? "-")")
+            editorOk = editorOk && editorClean
+            win.orderOut(nil)
+            try? FileManager.default.removeItem(at: docDir)
+
+            let ok = ellipseOk && highlightOk && frozenReleased && afterOpenBudget > 0 && afterOpenBudget < fullBytes / 2
+                && copied && pngOk && cleanA && freshOk && editorOk
+                && detail.isEmpty
+            allOk = ok
+            sample()
+        } catch {
+            detail += " \(error.localizedDescription)"
+        }
+        record("ux04_fixture_ok \(allOk) detail \(detail)")
+        record("ux04_fixture \(allOk)")
+        quit()
+    }
+
     private func runUX03Fixture(worker: CaptureWorker, nextTicket: @escaping () -> (UInt64, UInt64)?) {
         sample()
         func spin(_ condition: @escaping () -> Bool, timeout: TimeInterval = 8) -> Bool {
@@ -1298,7 +1850,7 @@ final class DeviceProbe: NSObject {
                 quit(); return
             }
             let arrow0 = sv.inlineAnnotationsForTest[0]
-            var geometryOk = arrow0.kind == .arrow && arrow0.index == 0
+            let geometryOk = arrow0.kind == .arrow && arrow0.index == 0
                 && arrow0.start == expectedPoint(start, in: sel, cropW: cropW, cropH: cropH)
                 && arrow0.end == expectedPoint(end, in: sel, cropW: cropW, cropH: cropH)
                 && sv.selectedPixels == px && sv.selectedViewRect == sel
@@ -1609,10 +2161,13 @@ private func receive() {
 enum BridgeHarness {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--receive-grid" { receive(); return }
-        precondition(capture_api_version() == 65541)
+        precondition(capture_api_version() == 65542)
         precondition(MemoryLayout<CaptureInput>.size == 48 && MemoryLayout<CaptureInput>.alignment == 8)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.generation) == 24)
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
+        precondition(MemoryLayout<CaptureEditV2>.size == 104 && MemoryLayout<CaptureEditV2>.offset(of: \.generation) == 48 && MemoryLayout<CaptureEditV2>.offset(of: \.mask_len) == 80)
+        precondition(MemoryLayout<CaptureGeometryInfoV2>.size == 48 && MemoryLayout<CaptureGeometryInfoV2>.offset(of: \.width) == 32)
+        precondition(MemoryLayout<CaptureAnnotationV2>.size == 112 && MemoryLayout<CaptureAnnotationV2>.offset(of: \.point_offset) == 64)
         try coordinateTests()
         try overlayTests()
         try menuToolbarTests()

@@ -547,14 +547,14 @@ fn inline_geometry_is_local_bounded_and_versioned() {
         assert_eq!(capture_session_end(s, t4, 4), OK);
         assert_eq!(capture_cancel_token_release(t4), OK);
 
-        // Ticket 5: a newer minor is rejected while ABI 1.5 is accepted.
+        // Ticket 5: a newer minor is rejected while earlier minors stay accepted.
         let mut t5 = ptr::null();
         assert_eq!(capture_cancel_token_new(s, 5, 0, &mut t5), OK);
         d.command = 6;
         d.version = 6;
         d.generation = 5;
         assert_eq!(
-            capture_editor_apply(s, t5, &CaptureEdit { abi_minor: 6, ..d }, pts.as_ptr()),
+            capture_editor_apply(s, t5, &CaptureEdit { abi_minor: 7, ..d }, pts.as_ptr()),
             VERSION
         );
         assert_eq!(capture_editor_apply(s, t5, &d, std::ptr::null()), OK);
@@ -565,4 +565,504 @@ fn inline_geometry_is_local_bounded_and_versioned() {
         assert_eq!(capture_session_close(s), OK);
         assert_eq!(capture_session_free(s), OK);
     }
+}
+
+fn edit_v2(command: u32, generation: u64, version: u64) -> CaptureEditV2 {
+    CaptureEditV2 {
+        abi_major: 1,
+        abi_minor: 6,
+        struct_size: size_of::<CaptureEditV2>() as u32,
+        command,
+        index: u32::MAX,
+        rgba: 0xff8000ff,
+        fill_rgba: 0,
+        width16: 48,
+        flags: 0,
+        aux: 0,
+        reserved: 0,
+        reserved2: 0,
+        generation,
+        version,
+        count: 2,
+        text_len: 0,
+        mask_len: 0,
+        mask_width: 0,
+        mask_height: 0,
+        reserved3: 0,
+        reserved4: 0,
+    }
+}
+
+#[test]
+fn ux04_v2_annotations_text_masks_undo_save_and_reopen() {
+    let root = std::env::temp_dir().join(format!("sp-mac-ux04-ffi-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let editable = root.join("tools.capart");
+    let (ed_path, ed_len) = path(&editable);
+    let pixels = vec![[20u8, 40, 60, 255]; 64 * 64].concat();
+    let desc = CaptureInput {
+        abi_major: 1,
+        abi_minor: 6,
+        struct_size: 48,
+        width: 64,
+        height: 64,
+        reserved: 0,
+        generation: 1,
+        stride: 64 * 4,
+        len: pixels.len() as u64,
+    };
+    let mask_bytes = vec![255u8; 16];
+    let text_bytes = b"abc";
+    let mut s = ptr::null_mut();
+    let mut t = ptr::null();
+    unsafe {
+        assert_eq!(capture_session_new(1, 6, 48, &mut s), OK);
+        let mut gen = 1u64;
+        assert_eq!(capture_cancel_token_new(s, 1, 0, &mut t), OK);
+        assert_eq!(
+            capture_session_ingest_rgba(s, t, &desc, pixels.as_ptr()),
+            OK
+        );
+        assert_eq!(capture_editor_start(s, t, 1, 1), OK);
+        let mut version = 0u64;
+        let mut apply = |command: u32,
+                         index: u32,
+                         pts: &[CapturePoint],
+                         rgba: u32,
+                         fill: u32,
+                         aux: u32,
+                         text: &[u8],
+                         mask: &[u8],
+                         mw: u32,
+                         mh: u32| {
+            let mut d = edit_v2(command, gen, version);
+            d.index = index;
+            d.rgba = rgba;
+            d.flags = if fill != 0 { 1 } else { 0 };
+            d.fill_rgba = fill;
+            d.aux = aux;
+            d.count = pts.len() as u64;
+            d.text_len = text.len() as u64;
+            d.mask_len = mask.len() as u64;
+            d.mask_width = mw;
+            d.mask_height = mh;
+            let tp = if text.is_empty() {
+                ptr::null()
+            } else {
+                text.as_ptr()
+            };
+            let mp = if mask.is_empty() {
+                ptr::null()
+            } else {
+                mask.as_ptr()
+            };
+            assert_eq!(capture_editor_apply_v2(s, t, &d, pts.as_ptr(), tp, mp), OK);
+            version += 1;
+        };
+        // Ellipse, highlight, steps 1/2, mosaic, and text with mask.
+        apply(
+            8,
+            u32::MAX,
+            &[
+                CapturePoint { x16: 32, y16: 32 },
+                CapturePoint { x16: 128, y16: 128 },
+            ],
+            0xff0000ff,
+            0x0000ffff,
+            0,
+            &[],
+            &[],
+            0,
+            0,
+        );
+        apply(
+            9,
+            u32::MAX,
+            &[
+                CapturePoint { x16: 192, y16: 32 },
+                CapturePoint { x16: 320, y16: 160 },
+            ],
+            0xffff00b3,
+            0xffff0066,
+            0,
+            &[],
+            &[],
+            0,
+            0,
+        );
+        apply(
+            11,
+            u32::MAX,
+            &[
+                CapturePoint { x16: 384, y16: 32 },
+                CapturePoint { x16: 448, y16: 96 },
+            ],
+            0xff8000ff,
+            0,
+            1,
+            &[],
+            &[],
+            0,
+            0,
+        );
+        apply(
+            11,
+            u32::MAX,
+            &[
+                CapturePoint { x16: 480, y16: 32 },
+                CapturePoint { x16: 544, y16: 96 },
+            ],
+            0xff8000ff,
+            0,
+            2,
+            &[],
+            &[],
+            0,
+            0,
+        );
+        apply(
+            10,
+            u32::MAX,
+            &[
+                CapturePoint { x16: 32, y16: 192 },
+                CapturePoint { x16: 160, y16: 320 },
+            ],
+            0xff0000ff,
+            0,
+            4,
+            &[],
+            &[],
+            0,
+            0,
+        );
+        apply(
+            12,
+            u32::MAX,
+            &[
+                CapturePoint { x16: 800, y16: 800 },
+                CapturePoint { x16: 832, y16: 832 },
+            ],
+            0x00ff00ff,
+            0,
+            320,
+            text_bytes,
+            &mask_bytes,
+            2,
+            2,
+        );
+
+        // Geometry v2 requires a rendered preview of this exact version.
+        let mut info = CaptureEditorInfo::default();
+        let isz = size_of::<CaptureEditorInfo>() as u32;
+        assert_eq!(capture_editor_render(s, t, gen, isz, &mut info), OK);
+        // Geometry v2 reports all six layers, masks and UTF-8 text.
+        let mut g = CaptureGeometryInfoV2::default();
+        let gs = size_of::<CaptureGeometryInfoV2>() as u32;
+        assert_eq!(capture_editor_geometry_info_v2(s, t, gen, gs, &mut g), OK);
+        assert_eq!(
+            (g.version, g.items, g.points, g.text_bytes),
+            (version, 6, 0, 3)
+        );
+        assert_eq!((g.width, g.height, g.assumed_srgb), (64, 64, 1));
+        let mut records = vec![CaptureAnnotationV2::default(); g.items as usize];
+        let mut text_out = vec![0u8; g.text_bytes as usize];
+        let mut got_items = 0u64;
+        let mut got_points = 0u64;
+        let mut got_text = 0u64;
+        assert_eq!(
+            capture_editor_geometry_copy_v2(
+                s,
+                t,
+                gen,
+                records.as_mut_ptr(),
+                g.items,
+                ptr::null_mut(),
+                0,
+                text_out.as_mut_ptr(),
+                g.text_bytes,
+                &mut got_items,
+                &mut got_points,
+                &mut got_text
+            ),
+            OK
+        );
+        assert_eq!((got_items, got_points, got_text), (6, 0, 3));
+        assert_eq!(
+            records.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            vec![8, 9, 11, 11, 10, 12]
+        );
+        assert!(records[0].flags & 1 != 0 && records[0].fill_rgba == 0x0000ffff);
+        assert_eq!(records[2].aux, 1);
+        assert_eq!(records[3].aux, 2);
+        assert_eq!(records[4].aux, 4);
+        assert_eq!(
+            (
+                records[5].aux,
+                records[5].mask_width,
+                records[5].mask_height
+            ),
+            (320, 2, 2)
+        );
+        assert_eq!(&text_out, text_bytes);
+        // Mask copy capacity probe and exact bytes.
+        let mut mask_out = 0u64;
+        assert_eq!(
+            capture_editor_mask_copy(s, t, gen, 5, ptr::null_mut(), 0, &mut mask_out),
+            CAPACITY
+        );
+        assert_eq!(mask_out, 16);
+        let mut mask_copy = vec![0u8; 16];
+        assert_eq!(
+            capture_editor_mask_copy(s, t, gen, 5, mask_copy.as_mut_ptr(), 16, &mut mask_out),
+            OK
+        );
+        assert_eq!(mask_copy, mask_bytes);
+        assert_eq!(
+            capture_editor_mask_copy(s, t, gen, 0, mask_copy.as_mut_ptr(), 16, &mut mask_out),
+            INVALID
+        );
+
+        // Inspect rendered pixel effects + raw copy from the render above.
+        assert_eq!((info.version, info.layers), (version, 6));
+        let mut raw = vec![0u8; 64 * 64 * 4];
+        let mut n = 0u64;
+        assert_eq!(
+            capture_result_copy_rgba(s, t, gen, raw.as_mut_ptr(), raw.len() as u64, &mut n),
+            OK
+        );
+        assert_eq!(n as usize, raw.len());
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            buf[i..i + 4].try_into().unwrap()
+        };
+        assert_eq!(px(&raw, 50, 50), [0, 255, 0, 255]);
+        assert_eq!(px(&raw, 0, 0), [20, 40, 60, 255]);
+        let after_text = raw.clone();
+        // Rotate the ticket (as the worker does per command) before mutating again.
+        assert_eq!(capture_session_end(s, t, gen), OK);
+        assert_eq!(capture_cancel_token_release(t), OK);
+        gen += 1;
+        assert_eq!(capture_cancel_token_new(s, gen, 0, &mut t), OK);
+
+        // Invalid v2 requests do not mutate history: step >999, non-square step,
+        // mosaic block out of range, fill on mosaic, text missing/wrong mask.
+        let mut bad = edit_v2(11, gen, version);
+        bad.aux = 1000;
+        let sq = [
+            CapturePoint { x16: 0, y16: 0 },
+            CapturePoint { x16: 64, y16: 64 },
+        ];
+        assert_eq!(
+            capture_editor_apply_v2(s, t, &bad, sq.as_ptr(), ptr::null(), ptr::null()),
+            INVALID
+        );
+        bad.aux = 1;
+        bad.count = 2;
+        let nonsq = [
+            CapturePoint { x16: 0, y16: 0 },
+            CapturePoint { x16: 64, y16: 80 },
+        ];
+        assert_eq!(
+            capture_editor_apply_v2(s, t, &bad, nonsq.as_ptr(), ptr::null(), ptr::null()),
+            INVALID
+        );
+        let mut bad = edit_v2(10, gen, version);
+        bad.aux = 1;
+        assert_eq!(
+            capture_editor_apply_v2(s, t, &bad, sq.as_ptr(), ptr::null(), ptr::null()),
+            INVALID
+        );
+        bad.aux = 4;
+        bad.flags = 1;
+        bad.fill_rgba = 0xff00ffff;
+        assert_eq!(
+            capture_editor_apply_v2(s, t, &bad, sq.as_ptr(), ptr::null(), ptr::null()),
+            INVALID
+        );
+        let mut bad = edit_v2(12, gen, version);
+        bad.aux = 320;
+        bad.text_len = 3;
+        bad.mask_len = 0;
+        bad.count = 2;
+        let tbox = [
+            CapturePoint { x16: 0, y16: 0 },
+            CapturePoint { x16: 32, y16: 32 },
+        ];
+        assert_eq!(
+            capture_editor_apply_v2(s, t, &bad, tbox.as_ptr(), text_bytes.as_ptr(), ptr::null()),
+            INVALID
+        );
+        bad.mask_len = 16;
+        bad.mask_width = 2;
+        bad.mask_height = 3;
+        assert_eq!(
+            capture_editor_apply_v2(
+                s,
+                t,
+                &bad,
+                tbox.as_ptr(),
+                text_bytes.as_ptr(),
+                mask_bytes.as_ptr()
+            ),
+            INVALID
+        );
+        // Undo removes the text, redo restores it with the same mask resource.
+        let mut d = edit_v2(5, gen, version);
+        d.count = 0;
+        d.text_len = 0;
+        d.mask_len = 0;
+        assert_eq!(
+            capture_editor_apply_v2(s, t, &d, ptr::null(), ptr::null(), ptr::null()),
+            OK
+        );
+        version += 1;
+        assert_eq!(capture_editor_render(s, t, gen, isz, &mut info), OK);
+        let mut raw2 = vec![0u8; raw.len()];
+        assert_eq!(
+            capture_result_copy_rgba(s, t, gen, raw2.as_mut_ptr(), raw2.len() as u64, &mut n),
+            OK
+        );
+        let i50 = (50 * 64 + 50) * 4;
+        assert_eq!(&raw2[i50..i50 + 4], &[20, 40, 60, 255]);
+        assert_eq!(capture_session_end(s, t, gen), OK);
+        assert_eq!(capture_cancel_token_release(t), OK);
+        gen += 1;
+        assert_eq!(capture_cancel_token_new(s, gen, 0, &mut t), OK);
+        let mut d = edit_v2(6, gen, version);
+        d.count = 0;
+        d.text_len = 0;
+        d.mask_len = 0;
+        assert_eq!(
+            capture_editor_apply_v2(s, t, &d, ptr::null(), ptr::null(), ptr::null()),
+            OK
+        );
+        version += 1;
+        assert_eq!(capture_editor_render(s, t, gen, isz, &mut info), OK);
+        assert_eq!(
+            capture_result_copy_rgba(s, t, gen, raw2.as_mut_ptr(), raw2.len() as u64, &mut n),
+            OK
+        );
+        assert_eq!(raw2, after_text);
+
+        assert_eq!(capture_session_end(s, t, gen), OK);
+        assert_eq!(capture_cancel_token_release(t), OK);
+        gen += 1;
+        assert_eq!(capture_cancel_token_new(s, gen, 0, &mut t), OK);
+        // Move text with mask_len == 0: same mask resource reused, pixels move.
+        let mut moved = edit_v2(12, gen, version);
+        moved.index = 5;
+        moved.rgba = 0x00ff00ff;
+        moved.aux = 320;
+        moved.text_len = 3;
+        let moved_box = [
+            CapturePoint { x16: 864, y16: 864 },
+            CapturePoint { x16: 896, y16: 896 },
+        ];
+        assert_eq!(
+            capture_editor_apply_v2(
+                s,
+                t,
+                &moved,
+                moved_box.as_ptr(),
+                text_bytes.as_ptr(),
+                ptr::null()
+            ),
+            OK
+        );
+        version += 1;
+        assert_eq!(capture_editor_render(s, t, gen, isz, &mut info), OK);
+        assert_eq!(
+            capture_result_copy_rgba(s, t, gen, raw.as_mut_ptr(), raw.len() as u64, &mut n),
+            OK
+        );
+        assert_eq!(px(&raw, 54, 54), [0, 255, 0, 255]);
+        assert_eq!(px(&raw, 50, 50), [20, 40, 60, 255]);
+        let moved_pixels = raw.clone();
+        let mut g2 = CaptureGeometryInfoV2::default();
+        assert_eq!(capture_editor_geometry_info_v2(s, t, gen, gs, &mut g2), OK);
+        let mut r2 = vec![CaptureAnnotationV2::default(); g2.items as usize];
+        let mut t2 = vec![0u8; g2.text_bytes as usize];
+        assert_eq!(
+            capture_editor_geometry_copy_v2(
+                s,
+                t,
+                gen,
+                r2.as_mut_ptr(),
+                g2.items,
+                ptr::null_mut(),
+                0,
+                t2.as_mut_ptr(),
+                g2.text_bytes,
+                &mut got_items,
+                &mut got_points,
+                &mut got_text
+            ),
+            OK
+        );
+        assert_eq!(r2[5].mask_width, 2);
+        let mut mc2 = vec![0u8; 16];
+        assert_eq!(
+            capture_editor_mask_copy(s, t, gen, 5, mc2.as_mut_ptr(), 16, &mut mask_out),
+            OK
+        );
+        assert_eq!(mc2, mask_bytes);
+
+        // Save editable, reopen, and verify geometry/mask/rendered pixels match.
+        assert_eq!(
+            capture_editor_save(s, t, gen, version, 0, ed_path, ed_len),
+            OK
+        );
+        assert_eq!(capture_session_end(s, t, gen), OK);
+        assert_eq!(capture_cancel_token_release(t), OK);
+        assert_eq!(capture_editor_close(s), OK);
+        gen += 1;
+        assert_eq!(capture_cancel_token_new(s, gen, 0, &mut t), OK);
+        assert_eq!(capture_editor_load(s, t, gen, ed_path, ed_len), OK);
+        assert_eq!(capture_editor_render(s, t, gen, isz, &mut info), OK);
+        let mut reopened = vec![0u8; moved_pixels.len()];
+        assert_eq!(
+            capture_result_copy_rgba(
+                s,
+                t,
+                gen,
+                reopened.as_mut_ptr(),
+                reopened.len() as u64,
+                &mut n
+            ),
+            OK
+        );
+        assert_eq!(reopened, moved_pixels, "reopen renders identical pixels");
+        assert_eq!(capture_editor_geometry_info_v2(s, t, gen, gs, &mut g2), OK);
+        assert_eq!(g2.items, 6);
+        let mut reopened_mask = vec![0u8; 16];
+        assert_eq!(
+            capture_editor_mask_copy(s, t, gen, 5, reopened_mask.as_mut_ptr(), 16, &mut mask_out),
+            OK
+        );
+        assert_eq!(reopened_mask, mask_bytes);
+        assert_eq!(
+            capture_editor_mask_copy(s, t, gen, 5, ptr::null_mut(), 0, &mut mask_out),
+            CAPACITY
+        );
+        assert_eq!(capture_session_end(s, t, gen), OK);
+        assert_eq!(capture_cancel_token_release(t), OK);
+        assert_eq!(capture_editor_close(s), OK);
+        let budget = Budget::default();
+        let (manifest, _, masks) = sightparcel_artifact::read_canvas_with_masks(
+            &editable,
+            &budget,
+            &Cancellation::default(),
+        )
+        .unwrap();
+        assert!(manifest
+            .required_features
+            .contains(&"annotations-2".to_string()));
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks.values().next().unwrap().bytes(), &mask_bytes[..]);
+        drop((raw, raw2, reopened, moved_pixels, manifest, masks));
+        assert_eq!(capture_session_close(s), OK);
+        assert_eq!(capture_session_free(s), OK);
+        assert_eq!(capture_budget_used(), 0);
+    }
+    fs::remove_dir_all(root).unwrap();
 }
