@@ -2,9 +2,10 @@
 //! Validation bounds the canvas to 32768 px before any local arithmetic.
 //! Products of two coordinates fit i64. Squared cross products use i128.
 use crate::{
-    validate_annotations, Annotation, AnnotationGeometry, Cancellation, Cap, Error, Join, Pixels,
-    Rect, RenderOptions, SubPixelPoint, Work,
+    validate_annotations, validate_masks, Annotation, AnnotationGeometry, Cancellation, Cap, Error,
+    Join, Pixels, Rect, RenderOptions, SubPixelPoint, Work,
 };
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
 struct P(i64, i64);
@@ -37,6 +38,8 @@ enum Piece {
     Disk(P, i64),
     Strip(P, P, i64),
     Triangle(P, P, P),
+    // center, outer rx/ry, inner hole rx/ry (zero inner radii = filled ellipse)
+    Ellipse(P, i64, i64, i64, i64),
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +69,12 @@ impl Piece {
             Self::Disk(a, r) => (a, a, a, r),
             Self::Strip(a, b, r) => (a, b, b, r),
             Self::Triangle(a, b, c) => (a, b, c, 0),
+            Self::Ellipse(a, rx, ry, _, _) => (
+                a,
+                P(a.0 - rx.max(0), a.1 - ry.max(0)),
+                P(a.0 + rx.max(0), a.1 + ry.max(0)),
+                0,
+            ),
         };
         let axis = |a: i64, b: i64, c: i64, limit: u32| {
             let start = (a.min(b).min(c) - r).max(0) / 32;
@@ -94,6 +103,19 @@ impl Piece {
                 let s = [side(a, b), side(b, c), side(c, a)];
                 b.sub(a).cross(c.sub(a)) != 0
                     && (s.iter().all(|v| *v >= 0) || s.iter().all(|v| *v <= 0))
+            }
+            Self::Ellipse(center, rx, ry, inner_x, inner_y) => {
+                let inside = |p: P, rx: i64, ry: i64| -> bool {
+                    if rx <= 0 || ry <= 0 {
+                        return false;
+                    }
+                    let dx = i128::from(p.0 - center.0);
+                    let dy = i128::from(p.1 - center.1);
+                    let rx = i128::from(rx);
+                    let ry = i128::from(ry);
+                    dx * dx * ry * ry + dy * dy * rx * rx <= rx * rx * ry * ry
+                };
+                inside(p, rx, ry) && !inside(p, inner_x, inner_y)
             }
         }
     }
@@ -149,33 +171,162 @@ fn path(
     Ok(())
 }
 
-fn pieces(a: &Annotation, crop: Rect, fill: bool, emit: &mut Emit<'_>) -> Result<(), Error> {
+fn ellipse_local(b: &crate::SubPixelRect, crop: Rect) -> (P, i64, i64) {
+    let x = ((i128::from(b.x_16) - i128::from(crop.x()) * 16) * 2) as i64;
+    let y = ((i128::from(b.y_16) - i128::from(crop.y()) * 16) * 2) as i64;
+    let rx = i64::from(b.width_16);
+    let ry = i64::from(b.height_16);
+    (P(x + rx, y + ry), rx, ry)
+}
+
+// 5x7 deterministic digit glyphs; no font dependency. Each row is a 5-bit mask.
+const DIGITS: [[u8; 7]; 10] = [
+    [
+        0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+    ],
+    [
+        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+    ],
+    [
+        0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+    ],
+    [
+        0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+    ],
+    [
+        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+    ],
+    [
+        0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110,
+    ],
+    [
+        0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+    ],
+    [
+        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+    ],
+    [
+        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+    ],
+    [
+        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+    ],
+];
+
+fn step_digits(
+    number: u32,
+    crop: Rect,
+    b: &crate::SubPixelRect,
+    emit: &mut Emit<'_>,
+) -> Result<(), Error> {
+    let (center, rx, ry) = ellipse_local(b, crop);
+    let d = rx.min(ry) * 2; // p32 diameter
+    let text: Vec<u8> = number.to_string().bytes().map(|c| c - b'0').collect();
+    let n = text.len() as i64;
+    let cols = n * 5 + (n - 1);
+    let max_w = (d * 78) / 100;
+    let max_h = (d * 62) / 100;
+    let cell = (max_w / cols).min(max_h / 7).max(1);
+    let w = cols * cell;
+    let h = 7 * cell;
+    let x0 = center.0 - w / 2;
+    let y0 = center.1 - h / 2;
+    for (i, digit) in text.into_iter().enumerate() {
+        let gx = x0 + i as i64 * 6 * cell;
+        for (row, bits) in DIGITS[digit as usize].iter().enumerate() {
+            for col in 0..5 {
+                if bits & (1 << (4 - col)) != 0 {
+                    let px = gx + col as i64 * cell;
+                    let py = y0 + row as i64 * cell;
+                    emit(Piece::Fill(P(px, py), P(px + cell, py + cell)))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Pass {
+    Fill,
+    Stroke,
+    Badge,
+    Digits(u32),
+    Mosaic,
+    Text,
+}
+
+fn contrast(color: [u8; 4]) -> [u8; 4] {
+    let lum =
+        (77 * u32::from(color[0]) + 150 * u32::from(color[1]) + 29 * u32::from(color[2])) >> 8;
+    if lum >= 150 {
+        [0, 0, 0, 255]
+    } else {
+        [255, 255, 255, 255]
+    }
+}
+
+fn pieces(a: &Annotation, crop: Rect, pass: Pass, emit: &mut Emit<'_>) -> Result<(), Error> {
     let local = |p: SubPixelPoint| {
         P(
             ((i128::from(p.x_16) - i128::from(crop.x()) * 16) * 2) as i64,
             ((i128::from(p.y_16) - i128::from(crop.y()) * 16) * 2) as i64,
         )
     };
-    use AnnotationGeometry::*;
-    match &a.geometry {
-        Rect(b) => {
+    let rect_pieces =
+        |b: &crate::SubPixelRect, fill: bool, emit: &mut Emit<'_>| -> Result<(), Error> {
             let p = local(SubPixelPoint {
                 x_16: b.x_16,
                 y_16: b.y_16,
             });
             let q = p.add(P(i64::from(b.width_16) * 2, i64::from(b.height_16) * 2));
             if fill {
-                return emit(Piece::Fill(p, q));
+                emit(Piece::Fill(p, q))
+            } else {
+                path(a, 4, |i| [p, P(q.0, p.1), q, P(p.0, q.1)][i], true, emit)
             }
-            path(a, 4, |i| [p, P(q.0, p.1), q, P(p.0, q.1)][i], true, emit)
+        };
+    use AnnotationGeometry::*;
+    match (&a.geometry, pass) {
+        (Rect(b) | Highlight(b), Pass::Fill) => rect_pieces(b, true, emit),
+        (Rect(b) | Highlight(b), Pass::Stroke) => rect_pieces(b, false, emit),
+        (Ellipse(b), Pass::Fill) => {
+            let (c, rx, ry) = ellipse_local(b, crop);
+            if rx > 0 && ry > 0 {
+                emit(Piece::Ellipse(c, rx, ry, 0, 0))?;
+            }
+            Ok(())
         }
-        Pen(points) => path(a, points.len(), |i| local(points[i]), false, emit),
-        Line { start, end } | Arrow { start, end } => {
+        (Ellipse(b), Pass::Stroke) => {
+            let (c, rx, ry) = ellipse_local(b, crop);
+            if rx > 0 && ry > 0 {
+                let h = i64::from(a.stroke_width_16);
+                emit(Piece::Ellipse(
+                    c,
+                    rx + h,
+                    ry + h,
+                    (rx - h).max(0),
+                    (ry - h).max(0),
+                ))?;
+            }
+            Ok(())
+        }
+        (Step { rect, .. }, Pass::Badge) => {
+            let (c, rx, ry) = ellipse_local(rect, crop);
+            if rx > 0 && ry > 0 {
+                emit(Piece::Ellipse(c, rx, ry, 0, 0))?;
+            }
+            Ok(())
+        }
+        (Step { rect, number }, Pass::Digits(n)) if *number == n => {
+            step_digits(*number, crop, rect, emit)
+        }
+        (Pen(points), Pass::Stroke) => path(a, points.len(), |i| local(points[i]), false, emit),
+        (Line { start, end } | Arrow { start, end }, Pass::Stroke) => {
             let (p, q) = (local(*start), local(*end));
             path(a, 2, |i| [p, q][i], false, emit)?;
             if matches!(a.geometry, Arrow { .. }) {
                 let u = q.sub(p);
-                // Open head. Limit its axial length to half the shaft.
                 let length = (6 * i64::from(a.stroke_width_16)).min(u.dot(u).isqrt() / 2);
                 let base = q.sub(u.unit_times(length));
                 let wing = u.normal().unit_times(length / 2);
@@ -191,13 +342,14 @@ fn pieces(a: &Annotation, crop: Rect, fill: bool, emit: &mut Emit<'_>) -> Result
             }
             Ok(())
         }
+        (Mosaic { .. }, Pass::Mosaic) | (Text { .. }, Pass::Text) => Ok(()),
         _ => Err(Error::UnsupportedAnnotation),
     }
 }
 
 fn layers(
     items: &[Annotation],
-    mut visit: impl FnMut(&Annotation, bool, [u8; 4]) -> Result<(), Error>,
+    mut visit: impl FnMut(&Annotation, Pass, [u8; 4]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     for a in items {
         if !a.supported() {
@@ -206,12 +358,50 @@ fn layers(
         if !a.visible {
             continue;
         }
-        if let Some(fill) = a.fill {
-            visit(a, true, fill)?;
+        match &a.geometry {
+            AnnotationGeometry::Redact(_) => return Err(Error::UnsupportedAnnotation),
+            AnnotationGeometry::Mosaic { .. } => visit(a, Pass::Mosaic, a.color)?,
+            AnnotationGeometry::Text { .. } => visit(a, Pass::Text, a.color)?,
+            AnnotationGeometry::Step { number, .. } => {
+                visit(a, Pass::Badge, a.color)?;
+                visit(a, Pass::Digits(*number), contrast(a.color))?;
+            }
+            _ => {
+                if let Some(fill) = a.fill {
+                    visit(a, Pass::Fill, fill)?;
+                }
+                visit(a, Pass::Stroke, a.color)?;
+            }
         }
-        visit(a, false, a.color)?;
     }
     Ok(())
+}
+
+fn floor_div16(v: i64) -> i64 {
+    v.div_euclid(16)
+}
+
+fn ceil_div16(v: i64) -> i64 {
+    (v + 15).div_euclid(16)
+}
+
+// Pixel bounds relative to crop: (x, y, width, height) clipped to the crop.
+fn raster_box(rect: &crate::SubPixelRect, crop: Rect) -> Option<(u32, u32, u32, u32)> {
+    let x0 = floor_div16(rect.x_16).max(crop.x());
+    let y0 = floor_div16(rect.y_16).max(crop.y());
+    let x1 =
+        ceil_div16(rect.x_16 + i64::from(rect.width_16)).min(crop.x() + i64::from(crop.width()));
+    let y1 =
+        ceil_div16(rect.y_16 + i64::from(rect.height_16)).min(crop.y() + i64::from(crop.height()));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((
+        (x0 - crop.x()) as u32,
+        (y0 - crop.y()) as u32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    ))
 }
 
 #[derive(Default)]
@@ -234,10 +424,23 @@ fn plan(
     }
     validate_annotations(items, bounds)?;
     let mut plan = Plan::default();
-    layers(items, |a, fill, _| {
+    layers(items, |a, pass, _| {
         let before = plan.work.pairs;
         let mut count = 0;
-        pieces(a, crop, fill, &mut |piece| {
+        if matches!(pass, Pass::Mosaic | Pass::Text) {
+            let rect = match &a.geometry {
+                AnnotationGeometry::Mosaic { rect, .. } | AnnotationGeometry::Text { rect, .. } => {
+                    rect
+                }
+                _ => return Err(Error::UnsupportedAnnotation),
+            };
+            if let Some((_, _, w, h)) = raster_box(rect, crop) {
+                plan.work
+                    .charge(u64::from(w) * u64::from(h), 0, opt.limit)?;
+            }
+            return Ok(());
+        }
+        pieces(a, crop, pass, &mut |piece| {
             opt.check(cancel)?;
             if let Some(b) = piece.clipped(crop) {
                 plan.work
@@ -373,6 +576,142 @@ impl Scratch {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_mosaic(
+    a: &Annotation,
+    block: u32,
+    source: &Pixels,
+    crop: Rect,
+    out: &mut Pixels,
+    cancel: &Cancellation,
+    opt: RenderOptions,
+    used: &mut Work,
+    limit: Work,
+) -> Result<(), Error> {
+    let rect = match &a.geometry {
+        AnnotationGeometry::Mosaic { rect, .. } => rect,
+        _ => return Err(Error::UnsupportedAnnotation),
+    };
+    let Some((lx, ly, w, h)) = raster_box(rect, crop) else {
+        return Ok(());
+    };
+    used.charge(u64::from(w) * u64::from(h), 0, limit)?;
+    let block = i64::from(block.max(1));
+    let bx0 = floor_div16(rect.x_16);
+    let by0 = floor_div16(rect.y_16);
+    let stride = out.stride();
+    let cx = crop.x();
+    let cy = crop.y();
+    let right = cx + i64::from(lx) + i64::from(w);
+    let bottom = cy + i64::from(ly) + i64::from(h);
+    let mut by = ly;
+    while by < ly + h {
+        opt.check(cancel)?;
+        let sy = cy + i64::from(by);
+        let block_y = by0 + (sy - by0).div_euclid(block) * block;
+        let next_ty = (block_y + block).min(bottom);
+        let y_end = u32::try_from(next_ty - cy).map_err(|_| Error::OutOfBounds)?;
+        let mut bx = lx;
+        while bx < lx + w {
+            opt.check(cancel)?;
+            let sx = cx + i64::from(bx);
+            let block_x = bx0 + (sx - bx0).div_euclid(block) * block;
+            let next_tx = (block_x + block).min(right);
+            let x_end = u32::try_from(next_tx - cx).map_err(|_| Error::OutOfBounds)?;
+            let (mut sr, mut sg, mut sb, mut sa, mut count) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let px0 = block_x.max(cx + i64::from(lx));
+            let py0 = block_y.max(cy + i64::from(ly));
+            let px1 = (block_x + block).min(right);
+            let py1 = (block_y + block).min(bottom);
+            for yy in py0..py1 {
+                for xx in px0..px1 {
+                    if let Ok(p) = source.sample(xx, yy) {
+                        let alpha = u64::from(p[3]);
+                        sr += u64::from(p[0]) * alpha;
+                        sg += u64::from(p[1]) * alpha;
+                        sb += u64::from(p[2]) * alpha;
+                        sa += alpha;
+                        count += 1;
+                    }
+                }
+            }
+            let avg = if sa == 0 || count == 0 {
+                [0, 0, 0, 0]
+            } else {
+                let a_out = ((sa + count / 2) / count) as u8;
+                let chan = |sum: u64| ((sum + sa / 2) / sa) as u8;
+                [chan(sr), chan(sg), chan(sb), a_out]
+            };
+            for yy in by..y_end {
+                let row = yy as usize * stride;
+                for xx in bx..x_end {
+                    out.over(row + xx as usize * 4, avg);
+                }
+            }
+            bx = x_end;
+        }
+        by = y_end;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text(
+    a: &Annotation,
+    masks: &BTreeMap<String, Pixels>,
+    crop: Rect,
+    out: &mut Pixels,
+    cancel: &Cancellation,
+    _opt: RenderOptions,
+    used: &mut Work,
+    limit: Work,
+) -> Result<(), Error> {
+    let (rect, mask_id) = match &a.geometry {
+        AnnotationGeometry::Text {
+            rect,
+            mask_resource_id,
+            ..
+        } => (rect, mask_resource_id),
+        _ => return Err(Error::UnsupportedAnnotation),
+    };
+    let mask = masks.get(mask_id).ok_or(Error::InvalidAnnotation)?;
+    let Some((lx, ly, w, h)) = raster_box(rect, crop) else {
+        return Ok(());
+    };
+    used.charge(u64::from(w) * u64::from(h), 0, limit)?;
+    let mw = mask.bounds().width() as usize;
+    let mh = mask.bounds().height() as usize;
+    let tx = (rect.x_16 / 16) - crop.x();
+    let ty = (rect.y_16 / 16) - crop.y();
+    let stride = out.stride();
+    let mb = mask.bytes();
+    let color = a.color;
+    for row in 0..h {
+        cancel.check()?;
+        let local_y = ly + row;
+        let my = i64::from(local_y) - ty;
+        if my < 0 || my >= mh as i64 {
+            continue;
+        }
+        for col in 0..w {
+            let local_x = lx + col;
+            let mx = i64::from(local_x) - tx;
+            if mx < 0 || mx >= mw as i64 {
+                continue;
+            }
+            let mi = ((my as usize) * mw + mx as usize) * 4;
+            let cov = u32::from(mb[mi + 3]);
+            if cov == 0 {
+                continue;
+            }
+            let alpha = ((u32::from(color[3]) * cov + 127) / 255) as u8;
+            let ink = [color[0], color[1], color[2], alpha];
+            out.over(local_y as usize * stride + local_x as usize * 4, ink);
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate paint in source coordinates only where it survives the final crop.
 pub fn render(
     source: &Pixels,
@@ -381,16 +720,46 @@ pub fn render(
     cancel: &Cancellation,
     opt: RenderOptions,
 ) -> Result<Pixels, Error> {
+    static EMPTY: std::sync::LazyLock<BTreeMap<String, Pixels>> =
+        std::sync::LazyLock::new(BTreeMap::new);
+    render_with_masks(source, crop, items, &EMPTY, cancel, opt)
+}
+
+/// Render with immutable text coverage masks resolved by resource id.
+pub fn render_with_masks(
+    source: &Pixels,
+    crop: Rect,
+    items: &[Annotation],
+    masks: &BTreeMap<String, Pixels>,
+    cancel: &Cancellation,
+    opt: RenderOptions,
+) -> Result<Pixels, Error> {
+    validate_masks(items, masks)?;
     let plan = plan(source.bounds(), crop, items, cancel, opt)?;
     let side = opt.tile_side;
     let cols = crop.width().div_ceil(side);
     let mut scratch = Scratch::new(&plan, side, source.budget())?;
     let mut out = source.crop(crop, cancel)?;
     let mut used = Work::default();
-    layers(items, |a, fill, color| {
+    layers(items, |a, pass, color| {
+        match pass {
+            Pass::Mosaic => {
+                let block = match &a.geometry {
+                    AnnotationGeometry::Mosaic { block_size_px, .. } => *block_size_px,
+                    _ => return Err(Error::UnsupportedAnnotation),
+                };
+                return render_mosaic(
+                    a, block, source, crop, &mut out, cancel, opt, &mut used, plan.work,
+                );
+            }
+            Pass::Text => {
+                return render_text(a, masks, crop, &mut out, cancel, opt, &mut used, plan.work);
+            }
+            _ => {}
+        }
         scratch.fragments.clear();
         scratch.pairs.clear();
-        pieces(a, crop, fill, &mut |piece| {
+        pieces(a, crop, pass, &mut |piece| {
             opt.check(cancel)?;
             if let Some(b) = piece.clipped(crop) {
                 scratch.index(piece, b, opt, cols, cancel)?;

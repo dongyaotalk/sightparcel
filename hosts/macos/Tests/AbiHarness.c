@@ -23,6 +23,11 @@ static void *cancel(void *arg) {
 _Static_assert(sizeof(CapturePoint) == 16 && sizeof(CaptureEdit) == 56, "edit");
 _Static_assert(offsetof(CaptureEdit, generation) == 32 && offsetof(CaptureEdit, count) == 48, "edit fields");
 _Static_assert(sizeof(CaptureEditorInfo) == 32 && offsetof(CaptureEditorInfo, layers) == 24, "preview");
+_Static_assert(sizeof(CaptureEditV2) == 104 && _Alignof(CaptureEditV2) == 8, "edit v2");
+_Static_assert(offsetof(CaptureEditV2, generation) == 48 && offsetof(CaptureEditV2, mask_len) == 80 && offsetof(CaptureEditV2, mask_width) == 88, "edit v2 fields");
+_Static_assert(sizeof(CaptureGeometryInfoV2) == 48 && offsetof(CaptureGeometryInfoV2, text_bytes) == 24 && offsetof(CaptureGeometryInfoV2, width) == 32, "geometry v2");
+_Static_assert(sizeof(CaptureAnnotationV2) == 112 && offsetof(CaptureAnnotationV2, x0_16) == 32 && offsetof(CaptureAnnotationV2, point_offset) == 64 && offsetof(CaptureAnnotationV2, mask_width) == 96, "annotation v2");
+_Static_assert(SP_ELLIPSE == 8 && SP_HIGHLIGHT == 9 && SP_MOSAIC == 10 && SP_STEP == 11 && SP_TEXT == 12, "v2 commands");
 _Static_assert(sizeof(CapturePinInfo) == 88 && _Alignof(CapturePinInfo) == 8, "pin info");
 _Static_assert(offsetof(CapturePinInfo, origin_x) == 24 && offsetof(CapturePinInfo, width) == 56, "pin info fields");
 _Static_assert(offsetof(CapturePinInfo, zoom_bp) == 72 && offsetof(CapturePinInfo, assumed_srgb) == 84, "pin info tail");
@@ -229,9 +234,9 @@ static void editor(CaptureSession *s) {
 }
 
 int main(void) {
-    assert(capture_api_version() == 65541);
+    assert(capture_api_version() == 65542);
     CaptureSession *s = NULL;
-    assert(capture_session_new(1, 6, 48, &s) == SP_VERSION && !s);
+    assert(capture_session_new(1, 7, 48, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 47, &s) == SP_VERSION && !s);
     assert(capture_session_new(1, 0, 48, &s) == SP_OK && s);
     CaptureToken *t = NULL;

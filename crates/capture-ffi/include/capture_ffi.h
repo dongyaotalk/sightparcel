@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 #define CAPTURE_MAJOR 1u
-#define CAPTURE_MINOR 5u
+#define CAPTURE_MINOR 6u
 typedef int32_t FfiStatus;
 enum {
     SP_OK = 0, SP_INVALID = 1, SP_VERSION = 2, SP_THREAD = 3, SP_CLOSED = 4,
@@ -59,6 +59,7 @@ FfiStatus capture_save_png_new(CaptureSession *, const CaptureToken *, uint64_t 
 enum {
     SP_RECT = 1, SP_LINE = 2, SP_ARROW = 3, SP_PEN = 4,
     SP_UNDO = 5, SP_REDO = 6, SP_REMOVE = 7,
+    SP_ELLIPSE = 8, SP_HIGHLIGHT = 9, SP_MOSAIC = 10, SP_STEP = 11, SP_TEXT = 12,
     SP_EDITABLE = 0, SP_SHARE = 1
 };
 #define SP_APPEND UINT32_MAX
@@ -92,6 +93,44 @@ FfiStatus capture_editor_geometry_copy(CaptureSession *, const CaptureToken *,
                                        uint64_t item_capacity, CapturePoint *points,
                                        uint64_t point_capacity, uint64_t *out_items,
                                        uint64_t *out_points);
+/* 1.6 extended annotation tools. CaptureEditV2 is 104 bytes. flags bit 0
+   carries fill_rgba. aux is step number (1..999), mosaic block size (2..128 px)
+   or text font_size_p16. Text edits pass UTF-8 bytes and (for new/changed text)
+   straight RGBA coverage mask bytes; mask_len == 0 reuses the existing text mask
+   when text, font size and box size are unchanged (move). Mask pixels are owned
+   by the Rust document ledger and persisted as mask resources. */
+typedef struct {
+    uint32_t abi_major, abi_minor, struct_size, command;
+    uint32_t index, rgba, fill_rgba, width16;
+    uint32_t flags, aux, reserved, reserved2;
+    uint64_t generation, version, count, text_len, mask_len;
+    uint32_t mask_width, mask_height, reserved3, reserved4;
+} CaptureEditV2;
+typedef struct {
+    uint64_t version, items, points, text_bytes;
+    uint32_t width, height, assumed_srgb, reserved;
+} CaptureGeometryInfoV2;
+typedef struct {
+    uint32_t kind, stroke_width16, rgba, fill_rgba, index, flags, aux, reserved;
+    int64_t x0_16, y0_16, x1_16, y1_16;
+    uint64_t point_offset, point_count, text_offset, text_count;
+    uint32_t mask_width, mask_height, reserved2, reserved3;
+} CaptureAnnotationV2;
+FfiStatus capture_editor_apply_v2(CaptureSession *, const CaptureToken *,
+                                  const CaptureEditV2 *, const CapturePoint *points,
+                                  const uint8_t *text, const uint8_t *mask);
+FfiStatus capture_editor_geometry_info_v2(CaptureSession *, const CaptureToken *,
+                                          uint64_t generation, uint32_t info_size,
+                                          CaptureGeometryInfoV2 *out);
+FfiStatus capture_editor_geometry_copy_v2(CaptureSession *, const CaptureToken *,
+                                          uint64_t generation, CaptureAnnotationV2 *items,
+                                          uint64_t item_capacity, CapturePoint *points,
+                                          uint64_t point_capacity, uint8_t *text,
+                                          uint64_t text_capacity, uint64_t *out_items,
+                                          uint64_t *out_points, uint64_t *out_text);
+FfiStatus capture_editor_mask_copy(CaptureSession *, const CaptureToken *, uint64_t generation,
+                                   uint32_t index, uint8_t *dst, uint64_t capacity,
+                                   uint64_t *out);
 FfiStatus capture_editor_start(CaptureSession *, const CaptureToken *, uint64_t generation,
                                uint32_t assumed_srgb);
 FfiStatus capture_editor_load(CaptureSession *, const CaptureToken *, uint64_t generation,

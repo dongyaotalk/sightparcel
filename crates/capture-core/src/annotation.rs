@@ -1,4 +1,5 @@
-use crate::{render, Cancellation, Error, Pixels, Rect, RenderOptions, Reservation};
+use crate::{render_with_masks, Cancellation, Error, Pixels, Rect, RenderOptions, Reservation};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cap {
@@ -28,8 +29,23 @@ pub struct SubPixelRect {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AnnotationGeometry {
     Rect(SubPixelRect),
+    Ellipse(SubPixelRect),
     Highlight(SubPixelRect),
     Redact(SubPixelRect),
+    Mosaic {
+        rect: SubPixelRect,
+        block_size_px: u32,
+    },
+    Step {
+        rect: SubPixelRect,
+        number: u32,
+    },
+    Text {
+        rect: SubPixelRect,
+        text: String,
+        font_size_16: u32,
+        mask_resource_id: String,
+    },
     Line {
         start: SubPixelPoint,
         end: SubPixelPoint,
@@ -39,6 +55,34 @@ pub enum AnnotationGeometry {
         start: SubPixelPoint,
         end: SubPixelPoint,
     },
+}
+
+pub const MAX_STEP_NUMBER: u32 = 999;
+pub const MAX_TEXT_SCALARS: usize = 256;
+pub const MAX_TEXT_BYTES: usize = 1024;
+pub const MIN_FONT_SIZE_16: u32 = 128;
+pub const MAX_FONT_SIZE_16: u32 = 8192;
+pub const MIN_MOSAIC_BLOCK_PX: u32 = 2;
+pub const MAX_MOSAIC_BLOCK_PX: u32 = 128;
+pub const MAX_MASK_SIDE: u32 = 4096;
+pub const MAX_MASK_PIXELS: u64 = 4 * 1024 * 1024;
+
+fn valid_mask_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_text(text: &str) -> bool {
+    let scalars = text.chars().count();
+    !text.is_empty()
+        && scalars <= MAX_TEXT_SCALARS
+        && text.len() <= MAX_TEXT_BYTES
+        && text.chars().all(|c| !c.is_control())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,10 +104,18 @@ const MAX_POINTS: usize = 65536;
 impl Annotation {
     pub fn supported(&self) -> bool {
         (16..=4096).contains(&self.stroke_width_16)
-            && !matches!(
-                self.geometry,
-                AnnotationGeometry::Highlight(_) | AnnotationGeometry::Redact(_)
-            )
+            && !matches!(self.geometry, AnnotationGeometry::Redact(_))
+    }
+
+    pub fn uses_annotations_v2(&self) -> bool {
+        matches!(
+            self.geometry,
+            AnnotationGeometry::Ellipse(_)
+                | AnnotationGeometry::Highlight(_)
+                | AnnotationGeometry::Mosaic { .. }
+                | AnnotationGeometry::Step { .. }
+                | AnnotationGeometry::Text { .. }
+        )
     }
 
     fn checked_points(&self, bounds: Rect) -> Result<usize, Error> {
@@ -73,9 +125,9 @@ impl Annotation {
             || self.id.len() > 64
             || !(1..=4096).contains(&self.stroke_width_16)
             || !valid_color(self.color)
-            || self
-                .fill
-                .is_some_and(|c| !valid_color(c) || !matches!(self.geometry, Rect(_)))
+            || self.fill.is_some_and(|c| {
+                !valid_color(c) || !matches!(self.geometry, Rect(_) | Ellipse(_) | Highlight(_))
+            })
         {
             return Err(Error::InvalidAnnotation);
         }
@@ -90,13 +142,62 @@ impl Annotation {
                 && (top..=bottom).contains(&i128::from(p.y_16))
         };
         match &self.geometry {
-            Rect(r) | Highlight(r) | Redact(r)
+            Rect(r) | Ellipse(r) | Highlight(r) | Redact(r)
                 if r.width_16 > 0
                     && r.height_16 > 0
                     && i128::from(r.x_16) >= left
                     && i128::from(r.y_16) >= top
                     && i128::from(r.x_16) + i128::from(r.width_16) <= right
                     && i128::from(r.y_16) + i128::from(r.height_16) <= bottom =>
+            {
+                Ok(4)
+            }
+            Mosaic {
+                rect: r,
+                block_size_px,
+            } if r.width_16 > 0
+                && r.height_16 > 0
+                && (MIN_MOSAIC_BLOCK_PX..=MAX_MOSAIC_BLOCK_PX).contains(block_size_px)
+                && i128::from(r.x_16) >= left
+                && i128::from(r.y_16) >= top
+                && i128::from(r.x_16) + i128::from(r.width_16) <= right
+                && i128::from(r.y_16) + i128::from(r.height_16) <= bottom =>
+            {
+                Ok(4)
+            }
+            Step { rect: r, number }
+                if r.width_16 > 0
+                    && r.height_16 > 0
+                    && r.width_16 == r.height_16
+                    && (1..=MAX_STEP_NUMBER).contains(number)
+                    && i128::from(r.x_16) >= left
+                    && i128::from(r.y_16) >= top
+                    && i128::from(r.x_16) + i128::from(r.width_16) <= right
+                    && i128::from(r.y_16) + i128::from(r.height_16) <= bottom =>
+            {
+                Ok(4)
+            }
+            Text {
+                rect: r,
+                text,
+                font_size_16,
+                mask_resource_id,
+            } if r.width_16 > 0
+                && r.height_16 > 0
+                && r.x_16.rem_euclid(16) == 0
+                && r.y_16.rem_euclid(16) == 0
+                && r.width_16 % 16 == 0
+                && r.height_16 % 16 == 0
+                && r.width_16 / 16 <= MAX_MASK_SIDE
+                && r.height_16 / 16 <= MAX_MASK_SIDE
+                && u64::from(r.width_16 / 16) * u64::from(r.height_16 / 16) <= MAX_MASK_PIXELS
+                && valid_text(text)
+                && (MIN_FONT_SIZE_16..=MAX_FONT_SIZE_16).contains(font_size_16)
+                && valid_mask_id(mask_resource_id)
+                && i128::from(r.x_16) >= left
+                && i128::from(r.y_16) >= top
+                && i128::from(r.x_16) + i128::from(r.width_16) <= right
+                && i128::from(r.y_16) + i128::from(r.height_16) <= bottom =>
             {
                 Ok(4)
             }
@@ -115,6 +216,53 @@ impl Annotation {
             _ => Err(Error::InvalidAnnotation),
         }
     }
+}
+
+/// Check that every text annotation has a matching bounded mask resource.
+pub fn validate_masks(items: &[Annotation], masks: &BTreeMap<String, Pixels>) -> Result<(), Error> {
+    for item in items {
+        if let AnnotationGeometry::Text {
+            rect,
+            mask_resource_id,
+            ..
+        } = &item.geometry
+        {
+            let mask = masks
+                .get(mask_resource_id)
+                .ok_or(Error::InvalidAnnotation)?;
+            let bounds = mask.bounds();
+            if bounds.x() != 0
+                || bounds.y() != 0
+                || i64::from(bounds.width()) * 16 != i64::from(rect.width_16)
+                || i64::from(bounds.height()) * 16 != i64::from(rect.height_16)
+                || bounds.width() > MAX_MASK_SIDE
+                || bounds.height() > MAX_MASK_SIDE
+                || u64::from(bounds.width()) * u64::from(bounds.height()) > MAX_MASK_PIXELS
+            {
+                return Err(Error::InvalidAnnotation);
+            }
+            for px in mask.bytes().as_chunks::<4>().0 {
+                if px[3] == 0 && px[..3] != [0, 0, 0] {
+                    return Err(Error::InvalidAnnotation);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The derived next step number: max existing number + 1, or 1 when none.
+/// Returns None at the explicit 999 ceiling; numbers never wrap.
+pub fn next_step_number(items: &[Annotation]) -> Option<u32> {
+    let max = items
+        .iter()
+        .filter_map(|a| match &a.geometry {
+            AnnotationGeometry::Step { number, .. } => Some(*number),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    max.checked_add(1).filter(|n| *n <= MAX_STEP_NUMBER)
 }
 
 /// Check structure independently of renderer support. Old or narrow styles
@@ -151,6 +299,8 @@ enum Delta {
 /// An immutable selected source, the current annotations and up to 256 edits.
 pub struct Editor {
     source: Pixels,
+    masks: BTreeMap<String, Pixels>,
+    mask_charges: Vec<Reservation>,
     commands: Vec<Annotation>,
     charges: Vec<Reservation>,
     journal: Vec<Delta>,
@@ -168,7 +318,16 @@ impl Editor {
     }
 
     pub fn open(source: Pixels, items: Vec<Annotation>) -> Result<Self, Error> {
+        Self::open_with_masks(source, items, BTreeMap::new())
+    }
+
+    pub fn open_with_masks(
+        source: Pixels,
+        items: Vec<Annotation>,
+        masks: BTreeMap<String, Pixels>,
+    ) -> Result<Self, Error> {
         validate_annotations(&items, source.bounds())?;
+        validate_masks(&items, &masks)?;
         let slots = source.budget().reserve(
             MAX_ITEMS * (size_of::<Annotation>() + size_of::<Reservation>())
                 + HISTORY * size_of::<Delta>(),
@@ -189,8 +348,17 @@ impl Editor {
             charges.push(Self::charge(&source, &item)?);
             commands.push(item);
         }
+        let mut mask_charges = Vec::new();
+        mask_charges
+            .try_reserve_exact(masks.len())
+            .map_err(|_| Error::AllocationFailed)?;
+        for id in masks.keys() {
+            mask_charges.push(source.budget().reserve(id.len())?);
+        }
         Ok(Self {
             source,
+            masks,
+            mask_charges,
             cursor: 0,
             journal,
             commands,
@@ -201,12 +369,52 @@ impl Editor {
         })
     }
 
+    pub fn masks(&self) -> &BTreeMap<String, Pixels> {
+        &self.masks
+    }
+
+    pub fn mask(&self, id: &str) -> Option<&Pixels> {
+        self.masks.get(id)
+    }
+
+    /// Store a new immutable mask resource. Existing entries are never replaced
+    /// or removed by edits, so undo/redo can always find referenced masks.
+    pub fn insert_mask(&mut self, id: String, pixels: Pixels) -> Result<(), Error> {
+        let bytes = id.as_bytes();
+        if !valid_mask_id(&id)
+            || self.masks.contains_key(&id)
+            || pixels.bounds().x() != 0
+            || pixels.bounds().y() != 0
+            || pixels.bounds().width() > MAX_MASK_SIDE
+            || pixels.bounds().height() > MAX_MASK_SIDE
+            || u64::from(pixels.bounds().width()) * u64::from(pixels.bounds().height())
+                > MAX_MASK_PIXELS
+            || pixels
+                .bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] == 0 && px[..3] != [0, 0, 0])
+        {
+            return Err(Error::InvalidAnnotation);
+        }
+        let id_charge = self.source.budget().reserve(bytes.len())?;
+        self.masks.insert(id, pixels);
+        self.mask_charges.push(id_charge);
+        Ok(())
+    }
+
     fn charge(source: &Pixels, item: &Annotation) -> Result<Reservation, Error> {
         if !item.supported() {
             return Err(Error::UnsupportedAnnotation);
         }
         let extra = match &item.geometry {
             AnnotationGeometry::Pen(p) => p.capacity() * size_of::<SubPixelPoint>(),
+            AnnotationGeometry::Text {
+                text,
+                mask_resource_id,
+                ..
+            } => text.capacity() + mask_resource_id.capacity(),
             _ => 0,
         };
         source.budget().reserve(
@@ -277,6 +485,9 @@ impl Editor {
         }
         let bounds = self.source.bounds();
         let mut points = item.checked_points(bounds)?;
+        if matches!(item.geometry, AnnotationGeometry::Text { .. }) {
+            validate_masks(std::slice::from_ref(&item), &self.masks)?;
+        }
         for (i, existing) in self.commands.iter().enumerate() {
             if i == index {
                 continue;
@@ -368,10 +579,11 @@ impl Editor {
         if self.version != version {
             return Err(Error::Stale);
         }
-        render(
+        render_with_masks(
             &self.source,
             crop,
             self.annotations(),
+            &self.masks,
             cancel,
             RenderOptions::default(),
         )

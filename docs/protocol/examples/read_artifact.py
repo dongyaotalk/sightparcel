@@ -87,12 +87,24 @@ def read_fixture(parent, name):
         uuid = UUID(doc[key])
         require(uuid.version == 4 and str(uuid) == doc[key])
     layers = doc["annotations"]
-    require(doc["required_features"] == (["annotations-1"] if layers else []))
+    require(isinstance(layers, list))
+    extended = {"ellipse", "highlight", "mosaic", "step", "text"}
+    kinds = [a["geometry"]["kind"] for a in layers]
+    expected_features = (["annotations-1"] if layers else [])
+    if any(k in extended for k in kinds):
+        expected_features.append("annotations-2")
+    # Exact feature binding: unknown features (including future ones) are rejected.
+    require(doc["required_features"] == expected_features)
     resources = plain(root / "resources")
     entries = doc["resources"]
-    require(1 <= len(entries) <= 2 and len({r["id"] for r in entries}) == len(entries))
+    require(1 <= len(entries) <= 8 and len({r["id"] for r in entries}) == len(entries))
     require(sum(r["role"] == "source" for r in entries) == 1)
+    require(sum(r["role"] == "rendered" for r in entries) <= 1)
+    require(all(r["role"] in {"source", "rendered", "mask"} for r in entries))
     expected = set()
+    masks = {}
+    source_w = source_h = 0
+    source = b""
     for r in entries:
         digest = r["sha256"]
         require(re.fullmatch("[0-9a-f]{64}", digest) and r["media_type"] == "image/png")
@@ -104,22 +116,70 @@ def read_fixture(parent, name):
         decoded = rgba(data, r["width"], r["height"])
         if r["role"] == "source":
             require(r["id"] == doc["source"]["resource_id"] and r["derivation"] is None)
-            w, h, source = r["width"], r["height"], decoded
+            source_w, source_h, source = r["width"], r["height"], decoded
+        elif r["role"] == "rendered":
+            require(r["derivation"]["recipe"] == "crop")
         else:
-            require(r["role"] == "rendered" and r["derivation"]["recipe"] == "crop")
+            require(r["derivation"] is None)
+            require(0 < r["width"] <= 4096 and 0 < r["height"] <= 4096)
+            require(r["width"] * r["height"] <= 4 * 1024 * 1024)
+            masks[r["id"]] = (decoded, r["width"], r["height"])
     require({p.name for p in resources.iterdir()} == expected)
+    w, h = source_w, source_h
     require(doc["source"]["bounds"] == dict(x=0, y=0, width=w, height=h))
     crop = doc["crop"]
     x, y, width, height = (crop[k] for k in ("x", "y", "width", "height"))
     require(all(type(i) is int for i in (x, y, width, height)))
     require(0 <= x < x+width <= w and 0 <= y < y+height <= h)
+
+    def inside_box(g):
+        require(all(type(g[k]) is int for k in ("x_16", "y_16", "width_16", "height_16")))
+        require(g["width_16"] > 0 and g["height_16"] > 0)
+        require(0 <= g["x_16"] < g["x_16"] + g["width_16"] <= w*16)
+        require(0 <= g["y_16"] < g["y_16"] + g["height_16"] <= h*16)
+
+    mask_refs = set()
     order = []
     for index, a in enumerate(layers):
         require(a["order"] == index and a["id"] not in order)
-        require(16 <= a["stroke_width_p16"] <= 4096 and a["geometry"]["kind"] == "rect")
+        require(16 <= a["stroke_width_p16"] <= 4096)
         g = a["geometry"]
-        require(0 <= g["x_16"] < g["x_16"] + g["width_16"] <= w*16)
-        require(0 <= g["y_16"] < g["y_16"] + g["height_16"] <= h*16)
+        kind = g["kind"]
+        inside_box(g)
+        if kind == "rect":
+            require(set(g) == {"kind", "x_16", "y_16", "width_16", "height_16"})
+        elif kind == "ellipse":
+            require(set(g) == {"kind", "x_16", "y_16", "width_16", "height_16"})
+        elif kind == "highlight":
+            require(set(g) == {"kind", "x_16", "y_16", "width_16", "height_16"})
+        elif kind == "mosaic":
+            require(set(g) == {"kind", "x_16", "y_16", "width_16", "height_16", "block_size_px"})
+            require(type(g["block_size_px"]) is int and 2 <= g["block_size_px"] <= 128)
+        elif kind == "step":
+            require(set(g) == {"kind", "x_16", "y_16", "width_16", "height_16", "number"})
+            require(type(g["number"]) is int and 1 <= g["number"] <= 999)
+            require(g["width_16"] == g["height_16"])
+        elif kind == "text":
+            require(set(g) == {"kind", "x_16", "y_16", "width_16", "height_16", "text",
+                               "font_family", "font_size_p16", "mask_resource_id"})
+            require(g["x_16"] % 16 == 0 and g["y_16"] % 16 == 0)
+            require(g["width_16"] % 16 == 0 and g["height_16"] % 16 == 0)
+            require(g["width_16"] // 16 <= 4096 and g["height_16"] // 16 <= 4096)
+            require((g["width_16"] // 16) * (g["height_16"] // 16) <= 4 * 1024 * 1024)
+            require(g["font_family"] == "system")
+            require(type(g["font_size_p16"]) is int and 128 <= g["font_size_p16"] <= 8192)
+            text = g["text"]
+            require(isinstance(text, str) and text and len(text) <= 256 and len(text.encode("utf8")) <= 1024)
+            require(all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in text))
+            mid = g["mask_resource_id"]
+            require(mid in masks and mid not in mask_refs)
+            _, mw, mh = masks[mid]
+            require(mw * 16 == g["width_16"] and mh * 16 == g["height_16"])
+            mask_refs.add(mid)
+        else:
+            require(False)
         order.append(a["id"])
+    # No orphan mask resources and no missing references.
+    require(mask_refs == set(masks))
     rows = [source[4*(row*w+x):4*(row*w+x+width)] for row in range(y, y+height)]
     return rows, order

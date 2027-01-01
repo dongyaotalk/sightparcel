@@ -217,6 +217,7 @@ fn cmd_import<W: Write>(args: &[OsString], stdout: &mut W) -> Result<(), CliErro
                 conversion_confidence: imported.conversion_confidence,
                 crop,
                 annotations: vec![],
+                masks: vec![],
                 derived: vec![DerivedResourceSpec {
                     id: "rendered".into(),
                     role: ResourceRole::Rendered,

@@ -120,7 +120,7 @@ pub unsafe extern "C" fn capture_scroll_start(
         // SAFETY: caller guarantees live handles and complete POD for this call.
         let (s, t, cfg) = unsafe { (input(session)?, input(token)?, input(config)?) };
         if cfg.abi_major != 1
-            || !(4..=5).contains(&cfg.abi_minor)
+            || !(4..=6).contains(&cfg.abi_minor)
             || cfg.struct_size as usize != size_of::<CaptureScrollConfig>()
         {
             return Err(VERSION);
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn capture_scroll_feed(
             )
         };
         if f.abi_major != 1
-            || !(4..=5).contains(&f.abi_minor)
+            || !(4..=6).contains(&f.abi_minor)
             || f.struct_size as usize != size_of::<CaptureScrollFrame>()
             || info_size as usize != size_of::<CaptureScrollInfo>()
         {
@@ -387,6 +387,7 @@ pub unsafe extern "C" fn capture_save_scroll_new(
                 scroll,
                 crop: pixels.bounds(),
                 annotations: Vec::new(),
+                masks: vec![],
             };
             t.file(|| {
                 let prepared =

@@ -300,9 +300,9 @@ private func testSelectionToolbarLayoutGroupsAppearanceAndAccessibility() throws
                     // Group ordering: Tools 1-4 | Annotate | Undo/Redo (disabled in place) | Cancel | Scroll | Color | Save | Copy
                     let ids = view.toolbarActionIdentifiers
                     if assumed {
-                        precondition(ids == ["toolRect", "toolLine", "toolArrow", "toolPen", "annotate", "undo", "redo", "cancel", "scroll", "colorDisabled", "save", "copy"])
+                        precondition(ids == ["toolRect", "toolLine", "toolArrow", "toolPen", "toolEllipse", "toolMosaic", "toolText", "toolStep", "toolHighlight", "annotate", "undo", "redo", "cancel", "scroll", "colorDisabled", "save", "copy"])
                     } else {
-                        precondition(ids == ["toolRect", "toolLine", "toolArrow", "toolPen", "annotate", "undo", "redo", "cancel", "scroll", "copyHex", "copyRgb", "save", "copy"])
+                        precondition(ids == ["toolRect", "toolLine", "toolArrow", "toolPen", "toolEllipse", "toolMosaic", "toolText", "toolStep", "toolHighlight", "annotate", "undo", "redo", "cancel", "scroll", "copyHex", "copyRgb", "save", "copy"])
                     }
                     let undoBtn = view.toolbarButton(id: "undo")!
                     let redoBtn = view.toolbarButton(id: "redo")!
@@ -446,9 +446,9 @@ private func testEditorStyleStripAndUndoStability() throws {
             win.layoutIfNeeded()
             assertSingleLanguage(win.title, language: lang, context: "editor.title")
 
-            // Verify 4 active drawing tools (1-4), color swatches (6), and stroke widths (4).
+            // Verify all 9 active drawing tools (1-9), color swatches (6), and stroke widths (4).
             let tools = win.toolButtonsForTest
-            precondition(tools.count == 4 && win.selectedToolIndex == 2)
+            precondition(tools.count == 9 && win.selectedToolIndex == 2)
             for (idx, btn) in tools.enumerated() {
                 assertSingleLanguage(btn.accessibilityLabel() ?? "", language: lang, context: "editor.tool.\(idx)")
                 precondition((btn.toolTip ?? "").contains("\(idx + 1)"))
@@ -509,7 +509,7 @@ private final class FakeInlineHost {
         let current = states[cursor]
         let frame = EditorFrame(
             size: size!, version: version, pixels: source,
-            layers: current.map { UInt8($0.kind.rawValue) }, assumedSRGB: false
+            layers: current.map { UInt8($0.kind.command) }, assumedSRGB: false
         )
         return InlineSnapshot(frame: frame, annotations: current)
     }
@@ -517,7 +517,9 @@ private final class FakeInlineHost {
     private func reindexed(_ items: [InlineAnnotation]) -> [InlineAnnotation] {
         items.enumerated().map { i, a in
             InlineAnnotation(index: i, kind: a.kind, rgba: a.rgba, width16: a.width16,
-                             start: a.start, end: a.end, points: a.points)
+                             start: a.start, end: a.end, points: a.points,
+                             fillRGBA: a.fillRGBA, aux: a.aux, text: a.text,
+                             maskWidth: a.maskWidth, maskHeight: a.maskHeight, maskData: a.maskData)
         }
     }
 
@@ -532,14 +534,22 @@ private final class FakeInlineHost {
                             rgba: UInt32, width16: UInt32) -> InlineAnnotation? {
         let pts = drawing.points.map { InlinePoint($0) }
         switch kind {
-        case .rectangle:
+        case .rectangle, .ellipse, .mosaic, .highlight, .step:
             guard pts.count == 2 else { return nil }
             let minX = min(pts[0].x16, pts[1].x16), maxX = max(pts[0].x16, pts[1].x16)
             let minY = min(pts[0].y16, pts[1].y16), maxY = max(pts[0].y16, pts[1].y16)
             guard maxX > minX, maxY > minY else { return nil }
-            return InlineAnnotation(index: index, kind: .rectangle, rgba: rgba, width16: width16,
+            if kind == .step {
+                guard maxX - minX == maxY - minY, (1...999).contains(drawing.aux) else { return nil }
+            }
+            if kind == .mosaic {
+                guard (2...128).contains(drawing.aux) else { return nil }
+            }
+            return InlineAnnotation(index: index, kind: kind, rgba: rgba, width16: width16,
                                     start: InlinePoint(x16: minX, y16: minY),
-                                    end: InlinePoint(x16: maxX, y16: maxY), points: [])
+                                    end: InlinePoint(x16: maxX, y16: maxY), points: [],
+                                    fillRGBA: kind == .highlight ? drawing.fillRGBA : nil,
+                                    aux: drawing.aux)
         case .line, .arrow:
             guard pts.count == 2, pts[0] != pts[1] else { return nil }
             return InlineAnnotation(index: index, kind: kind, rgba: rgba, width16: width16,
@@ -548,6 +558,24 @@ private final class FakeInlineHost {
             guard pts.count >= 2, zip(pts, pts.dropFirst()).allSatisfy({ $0 != $1 }) else { return nil }
             return InlineAnnotation(index: index, kind: .pen, rgba: rgba, width16: width16,
                                     start: pts.first!, end: pts.last!, points: pts)
+        case .text:
+            guard pts.count == 2, let text = drawing.text, !text.isEmpty,
+                  let mask = drawing.mask, drawing.maskWidth > 0, drawing.maskHeight > 0,
+                  mask.count == Int(drawing.maskWidth * drawing.maskHeight * 4),
+                  (128...8192).contains(drawing.aux) else { return nil }
+            let minX = min(pts[0].x16, pts[1].x16), maxX = max(pts[0].x16, pts[1].x16)
+            let minY = min(pts[0].y16, pts[1].y16), maxY = max(pts[0].y16, pts[1].y16)
+            guard maxX > minX, maxY > minY, minX % 16 == 0, minY % 16 == 0,
+                  maxX - minX == Int64(drawing.maskWidth) * 16,
+                  maxY - minY == Int64(drawing.maskHeight) * 16 else { return nil }
+            return InlineAnnotation(index: index, kind: .text, rgba: rgba, width16: width16,
+                                    start: InlinePoint(x16: minX, y16: minY),
+                                    end: InlinePoint(x16: maxX, y16: maxY),
+                                    points: [InlinePoint(x16: minX, y16: minY),
+                                             InlinePoint(x16: maxX, y16: maxY)],
+                                    fillRGBA: nil, aux: drawing.aux, text: text,
+                                    maskWidth: Int(drawing.maskWidth), maskHeight: Int(drawing.maskHeight),
+                                    maskData: mask)
         }
     }
 
@@ -613,7 +641,7 @@ private final class FakeInlineHost {
             next.remove(at: Int(drawing.index))
             record(next)
         default:
-            guard let kind = InlineTool(rawValue: drawing.command) else {
+            guard let kind = InlineTool(command: drawing.command) else {
                 completion(.failure(CaptureFailure(Int32(SP_INVALID))))
                 return
             }
@@ -627,8 +655,26 @@ private final class FakeInlineHost {
             } else {
                 var next = states[cursor]
                 let idx = Int(drawing.index)
-                guard idx < next.count, next[idx].kind == kind,
-                      let item = annotation(drawing, kind: kind, index: idx,
+                guard idx < next.count, next[idx].kind == kind else {
+                    completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+                    return
+                }
+                var effective = drawing
+                if kind == .text, effective.mask == nil {
+                    // mask_len == 0 reuse path: moving text keeps the stored mask.
+                    guard next[idx].text == effective.text,
+                          Int64(next[idx].maskWidth) * 16 == max(effective.points[0].x16, effective.points[1].x16)
+                            - min(effective.points[0].x16, effective.points[1].x16),
+                          Int64(next[idx].maskHeight) * 16 == max(effective.points[0].y16, effective.points[1].y16)
+                            - min(effective.points[0].y16, effective.points[1].y16) else {
+                        completion(.failure(CaptureFailure(Int32(SP_INVALID))))
+                        return
+                    }
+                    effective.mask = next[idx].maskData
+                    effective.maskWidth = UInt32(next[idx].maskWidth)
+                    effective.maskHeight = UInt32(next[idx].maskHeight)
+                }
+                guard let item = annotation(effective, kind: kind, index: idx,
                                             rgba: drawing.rgba, width16: drawing.width16) else {
                     completion(.failure(CaptureFailure(Int32(SP_INVALID))))
                     return
@@ -642,12 +688,17 @@ private final class FakeInlineHost {
 }
 
 private func inlineMouse(_ type: NSEvent.EventType, at pt: CGPoint,
-                         flags: NSEvent.ModifierFlags = []) -> NSEvent {
+                         flags: NSEvent.ModifierFlags = [], clickCount: Int = 1) -> NSEvent {
     NSEvent.mouseEvent(
         with: type, location: pt, modifierFlags: flags,
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
-        context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        context: nil, eventNumber: 1, clickCount: clickCount, pressure: 1
     )!
+}
+
+private func inlineClick(_ view: SelectionView, at pt: CGPoint, clickCount: Int = 1) {
+    view.mouseDown(with: inlineMouse(.leftMouseDown, at: pt, clickCount: clickCount))
+    view.mouseUp(with: inlineMouse(.leftMouseUp, at: pt, clickCount: clickCount))
 }
 
 private func inlineDrag(_ view: SelectionView, from a: CGPoint, to b: CGPoint,
@@ -909,6 +960,311 @@ private func testInlineObjectEditingAndConstraints() throws {
     precondition(capture_budget_used() == 0)
 }
 
+private func testInlineUX04Tools() throws {
+    // Native text mask: system font fallback for Chinese, LastResort missing glyph, size guard.
+    let zhMask = try TextMask.make(text: "中文 A", fontSize: 20)
+    precondition(zhMask.width > 0 && zhMask.height > 0 && zhMask.data.count == zhMask.width * zhMask.height * 4)
+    precondition(zhMask.data.withUnsafeBytes { raw in
+        let b = raw.bindMemory(to: UInt8.self)
+        var covered = false, clean = true
+        for i in stride(from: 0, to: b.count, by: 4) {
+            if b[i + 3] > 0 { covered = true } else if b[i] != 0 || b[i + 1] != 0 || b[i + 2] != 0 { clean = false }
+        }
+        return covered && clean
+    })
+    do {
+        _ = try TextMask.make(text: String(UnicodeScalar(0x10FFFF)!), fontSize: 20)
+        preconditionFailure("unassigned scalar must be rejected as missing glyph, not tofu")
+    } catch TextMaskFailure.missingGlyph {} catch { preconditionFailure("unexpected error \(error)") }
+    do {
+        _ = try TextMask.make(text: String(repeating: "M", count: 200), fontSize: 512)
+        preconditionFailure("oversized text must be rejected")
+    } catch TextMaskFailure.tooLarge {} catch { preconditionFailure("unexpected error \(error)") }
+    precondition(!TextMask.fontName(size: 20).isEmpty)
+
+    // Ellipse, highlighter, and mosaic creation / move / resize / undo-redo.
+    try autoreleasepool {
+        let (view, _, _) = try makeInlineView()
+        view.confirmInline = { _, _ in }
+        ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        let sel = view.selectedViewRect!
+        // Ellipse (tool 5): drag, move, shift-resize, undo/redo.
+        view.keyDown(with: ux02Key(22, chars: "5"))
+        precondition(view.activeToolForTest == .ellipse)
+        inlineDrag(view, from: CGPoint(x: 450, y: 360), to: CGPoint(x: 520, y: 310))
+        precondition(view.inlineAnnotationsForTest.count == 1)
+        let ell0 = view.inlineAnnotationsForTest[0]
+        precondition(ell0.kind == .ellipse && ell0.fillRGBA == nil)
+        let ellCenter = viewPoint(of: InlinePoint(x16: (ell0.start.x16 + ell0.end.x16) / 2,
+                                                   y16: (ell0.start.y16 + ell0.end.y16) / 2),
+                                  in: sel, cropW: 434, cropH: 296)
+        inlineDrag(view, from: ellCenter, to: CGPoint(x: ellCenter.x - 24, y: ellCenter.y + 16))
+        let ell1 = view.inlineAnnotationsForTest[0]
+        precondition(ell1.start != ell0.start && ell1.kind == .ellipse)
+        let corner = viewPoint(of: InlinePoint(x16: ell1.bounds.minX, y16: ell1.bounds.minY),
+                               in: sel, cropW: 434, cropH: 296)
+        inlineDrag(view, from: corner, to: CGPoint(x: corner.x + 30, y: corner.y - 12), flags: .shift)
+        let ell2 = view.inlineAnnotationsForTest[0]
+        precondition(ell2 != ell1 && ell2.end.x16 - ell2.start.x16 == ell2.end.y16 - ell2.start.y16)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+        precondition(view.inlineAnnotationsForTest[0].end == ell1.end)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+        precondition(view.inlineAnnotationsForTest[0].end == ell2.end)
+        // Edge clipping: dragging far outside clamps to the crop.
+        let ellCenter2 = viewPoint(of: InlinePoint(x16: (ell2.start.x16 + ell2.end.x16) / 2,
+                                                    y16: (ell2.start.y16 + ell2.end.y16) / 2),
+                                   in: sel, cropW: 434, cropH: 296)
+        inlineDrag(view, from: ellCenter2, to: CGPoint(x: sel.maxX + 300, y: sel.maxY + 200))
+        let ell3 = view.inlineAnnotationsForTest[0]
+        precondition(ell3.bounds.maxX <= 434 * 16 && ell3.bounds.maxY <= 296 * 16)
+        precondition(ell3.bounds.minX >= 0 && ell3.bounds.minY >= 0)
+        view.reset()
+        precondition(view.inlineAnnotationsForTest.isEmpty)
+    }
+    try autoreleasepool {
+        let (view, _, _) = try makeInlineView()
+        view.confirmInline = { _, _ in }
+        ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        let sel = view.selectedViewRect!
+        // Highlighter (tool 9): translucent fill/stroke and optional stroke, preserved through edits.
+        view.keyDown(with: ux02Key(26, chars: "9"))
+        precondition(view.activeToolForTest == .highlight)
+        inlineDrag(view, from: CGPoint(x: 450, y: 350), to: CGPoint(x: 560, y: 300))
+        let hl0 = view.inlineAnnotationsForTest[0]
+        precondition(hl0.kind == .highlight && hl0.fillRGBA != nil)
+        precondition((hl0.rgba & 0xff) == 0xb3 && (hl0.fillRGBA! & 0xff) == 0x66)
+        let hc = viewPoint(of: InlinePoint(x16: (hl0.start.x16 + hl0.end.x16) / 2,
+                                           y16: (hl0.start.y16 + hl0.end.y16) / 2),
+                           in: sel, cropW: 434, cropH: 296)
+        inlineDrag(view, from: hc, to: CGPoint(x: hc.x + 20, y: hc.y + 20))
+        let hl1 = view.inlineAnnotationsForTest[0]
+        precondition(hl1.fillRGBA == hl0.fillRGBA && hl1.rgba == hl0.rgba)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+        precondition(view.inlineAnnotationsForTest[0].start == hl0.start)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+        precondition(view.inlineAnnotationsForTest[0].start == hl1.start)
+        // Mosaic (tool 6): explicit non-redaction warning and aligned block size.
+        view.keyDown(with: ux02Key(23, chars: "6"))
+        precondition(view.activeToolForTest == .mosaic)
+        precondition((view.inlineNoticeForTest ?? "").contains(L10n.mosaicNotRedaction))
+        inlineDrag(view, from: CGPoint(x: 455, y: 285), to: CGPoint(x: 520, y: 275))
+        let mos = view.inlineAnnotationsForTest.first { $0.kind == .mosaic }!
+        precondition(mos.aux == 12)
+        precondition((view.inlineNoticeForTest ?? "").contains(L10n.mosaicNotRedaction))
+        view.reset()
+    }
+
+    // Step numbering: continuous placement, undo/redo derivation, move, double-click edit, 999 limit.
+    try autoreleasepool {
+        let (view, _, _) = try makeInlineView()
+        var picks: [(CGRect, Destination)] = []
+        view.confirmInline = { picks.append(($0, $1)) }
+        ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        let sel = view.selectedViewRect!
+        view.keyDown(with: ux02Key(25, chars: "8"))
+        precondition(view.activeToolForTest == .step)
+        let p1 = CGPoint(x: 480, y: 350), p2 = CGPoint(x: 540, y: 340), p3 = CGPoint(x: 600, y: 330)
+        inlineClick(view, at: p1)
+        inlineClick(view, at: p2)
+        inlineClick(view, at: p3)
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [1, 2, 3])
+        precondition(view.inlineNextStepForTest() == 4)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [1, 2])
+        precondition(view.inlineNextStepForTest() == 3)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [1])
+        precondition(view.inlineNextStepForTest() == 2)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [1, 2])
+        precondition(view.inlineNextStepForTest() == 3)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [1, 2, 3])
+        precondition(view.inlineNextStepForTest() == 4)
+
+        // Moving a step does not consume or change a number.
+        view.keyDown(with: ux02Key(18, chars: "1")) // switch tool so clicks select/move existing step
+        let step2 = view.inlineAnnotationsForTest[1]
+        let c2 = viewPoint(of: InlinePoint(x16: (step2.start.x16 + step2.end.x16) / 2,
+                                           y16: (step2.start.y16 + step2.end.y16) / 2),
+                           in: sel, cropW: 434, cropH: 296)
+        inlineDrag(view, from: c2, to: CGPoint(x: c2.x + 18, y: c2.y - 10))
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [1, 2, 3])
+        precondition(view.inlineAnnotationsForTest[1].start != step2.start)
+        precondition(view.inlineNextStepForTest() == 4)
+
+        // Double-click edits only that step and never triggers pin.
+        let c2m = viewPoint(of: InlinePoint(x16: (view.inlineAnnotationsForTest[1].start.x16 + view.inlineAnnotationsForTest[1].end.x16) / 2,
+                                            y16: (view.inlineAnnotationsForTest[1].start.y16 + view.inlineAnnotationsForTest[1].end.y16) / 2),
+                            in: sel, cropW: 434, cropH: 296)
+        inlineClick(view, at: c2m, clickCount: 2)
+        precondition(view.inlineEditorActiveForTest)
+        view.inlineCommitEditorForTest("7")
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [1, 7, 3])
+        precondition(view.inlineNextStepForTest() == 8)
+        precondition(picks.isEmpty, "double-click step must not trigger pin")
+
+        // 999 is accepted; >999 is explicitly rejected without wrap.
+        let c1 = viewPoint(of: InlinePoint(x16: (view.inlineAnnotationsForTest[0].start.x16 + view.inlineAnnotationsForTest[0].end.x16) / 2,
+                                           y16: (view.inlineAnnotationsForTest[0].start.y16 + view.inlineAnnotationsForTest[0].end.y16) / 2),
+                           in: sel, cropW: 434, cropH: 296)
+        inlineClick(view, at: c1, clickCount: 2)
+        precondition(view.inlineEditorActiveForTest)
+        view.inlineCommitEditorForTest("999")
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [999, 7, 3])
+        precondition(view.inlineNextStepForTest() == nil)
+        let before = view.inlineAnnotationsForTest.count
+        view.keyDown(with: ux02Key(25, chars: "8")) // step tool: adding at 999 must be rejected
+        inlineClick(view, at: CGPoint(x: 460, y: 320))
+        precondition(view.inlineAnnotationsForTest.count == before)
+        precondition((view.inlineNoticeForTest ?? "").contains(L10n.stepLimitReached))
+        let c999 = viewPoint(of: InlinePoint(x16: (view.inlineAnnotationsForTest[0].start.x16 + view.inlineAnnotationsForTest[0].end.x16) / 2,
+                                             y16: (view.inlineAnnotationsForTest[0].start.y16 + view.inlineAnnotationsForTest[0].end.y16) / 2),
+                             in: sel, cropW: 434, cropH: 296)
+        inlineClick(view, at: c999, clickCount: 2)
+        precondition(view.inlineEditorActiveForTest)
+        view.inlineCommitEditorForTest("1000")
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [999, 7, 3])
+        precondition((view.inlineNoticeForTest ?? "").contains(L10n.stepLimitReached))
+        // Invalid non-numeric/zero step number is rejected too.
+        inlineClick(view, at: c999, clickCount: 2)
+        precondition(view.inlineEditorActiveForTest)
+        view.inlineCommitEditorForTest("0")
+        precondition(view.inlineAnnotationsForTest.map(\.aux) == [999, 7, 3])
+        precondition((view.inlineNoticeForTest ?? "").contains(L10n.stepInvalid))
+        precondition(picks.isEmpty)
+        view.reset()
+    }
+
+    // Text with Chinese input, mask persistence through undo/redo, double-click re-edit, move, clamp, overlong/missing glyph rejection.
+    try autoreleasepool {
+        let (view, host, _) = try makeInlineView()
+        var picks: [(CGRect, Destination)] = []
+        view.confirmInline = { picks.append(($0, $1)) }
+        ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        let sel = view.selectedViewRect!
+        view.keyDown(with: ux02Key(24, chars: "7"))
+        precondition(view.activeToolForTest == .text)
+        let textPoint = CGPoint(x: 470, y: 360)
+        inlineClick(view, at: textPoint)
+        precondition(view.inlineEditorActiveForTest, "clicking with text tool opens the native text field")
+        view.inlineCommitEditorForTest("你好 A")
+        precondition(view.inlineAnnotationsForTest.count == 1)
+        let t0 = view.inlineAnnotationsForTest[0]
+        precondition(t0.kind == .text && t0.text == "你好 A" && t0.aux == 320)
+        precondition(t0.maskWidth > 0 && t0.maskHeight > 0 && t0.maskData != nil)
+        precondition(t0.start.x16 % 16 == 0 && t0.start.y16 % 16 == 0)
+        precondition(t0.end.x16 - t0.start.x16 == Int64(t0.maskWidth) * 16)
+        precondition(t0.end.y16 - t0.start.y16 == Int64(t0.maskHeight) * 16)
+        let mask0 = t0.maskData!
+        view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+        precondition(view.inlineAnnotationsForTest.isEmpty)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+        precondition(view.inlineAnnotationsForTest.count == 1)
+        precondition(view.inlineAnnotationsForTest[0].maskData == mask0)
+        let t1 = view.inlineAnnotationsForTest[0]
+
+        // Double-click re-edits text in place without triggering pin.
+        let center = viewPoint(of: InlinePoint(x16: (t1.start.x16 + t1.end.x16) / 2,
+                                               y16: (t1.start.y16 + t1.end.y16) / 2),
+                               in: sel, cropW: 434, cropH: 296)
+        inlineClick(view, at: center, clickCount: 2)
+        precondition(view.inlineEditorActiveForTest)
+        view.inlineCommitEditorForTest("世界")
+        precondition(view.inlineAnnotationsForTest.count == 1)
+        let t2 = view.inlineAnnotationsForTest[0]
+        precondition(t2.text == "世界" && t2.kind == .text && t2.maskData != nil)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+        precondition(view.inlineAnnotationsForTest[0].text == "你好 A"
+                     && view.inlineAnnotationsForTest[0].maskData == mask0)
+        view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+        precondition(view.inlineAnnotationsForTest[0].text == "世界")
+
+        // Moving snaps to whole pixels, reuses the mask, and clamps at crop edges.
+        view.keyDown(with: ux02Key(18, chars: "1")) // rectangle tool: clicking text selects/moves it
+        let t2now = view.inlineAnnotationsForTest[0]
+        let center2 = viewPoint(of: InlinePoint(x16: (t2now.start.x16 + t2now.end.x16) / 2,
+                                                y16: (t2now.start.y16 + t2now.end.y16) / 2),
+                                in: sel, cropW: 434, cropH: 296)
+        inlineDrag(view, from: center2, to: CGPoint(x: center2.x + 23, y: center2.y + 13))
+        let t3 = view.inlineAnnotationsForTest[0]
+        precondition(t3.text == "世界" && t3.start.x16 != t2now.start.x16)
+        precondition(t3.start.x16 % 16 == 0 && t3.start.y16 % 16 == 0, "moved text stays whole-pixel aligned")
+        precondition((t3.maskData == t2now.maskData) || t3.maskWidth == t2now.maskWidth)
+        let drawCount = host.editDrawings.count
+        inlineDrag(view, from: viewPoint(of: InlinePoint(x16: (t3.start.x16 + t3.end.x16) / 2,
+                                                        y16: (t3.start.y16 + t3.end.y16) / 2),
+                                        in: sel, cropW: 434, cropH: 296),
+                   to: CGPoint(x: sel.maxX + 400, y: sel.maxY + 300))
+        let t4 = view.inlineAnnotationsForTest[0]
+        precondition(t4.bounds.maxX <= 434 * 16 && t4.bounds.maxY <= 296 * 16)
+        precondition(t4.bounds.minX >= 0 && t4.bounds.minY >= 0)
+        if host.editDrawings.count > drawCount {
+            precondition(host.editDrawings.last?.mask == nil, "move reuses mask instead of uploading a new one")
+        }
+
+        // Overlong text and missing glyphs reject commit without adding layers.
+        view.keyDown(with: ux02Key(24, chars: "7"))
+        inlineClick(view, at: CGPoint(x: 500, y: 300))
+        precondition(view.inlineEditorActiveForTest)
+        view.inlineCommitEditorForTest(String(repeating: "a", count: 257))
+        precondition(view.inlineAnnotationsForTest.count == 1)
+        precondition((view.inlineNoticeForTest ?? "").contains(L10n.textTooLong))
+        inlineClick(view, at: CGPoint(x: 500, y: 300))
+        precondition(view.inlineEditorActiveForTest)
+        view.inlineCommitEditorForTest(String(UnicodeScalar(0x10FFFF)!))
+        precondition(view.inlineAnnotationsForTest.count == 1)
+        precondition((view.inlineNoticeForTest ?? "").contains(L10n.textMissingGlyph))
+        inlineClick(view, at: CGPoint(x: 500, y: 300))
+        precondition(view.inlineEditorActiveForTest)
+        view.inlineCancelEditorForTest()
+        precondition(!view.inlineEditorActiveForTest && view.inlineAnnotationsForTest.count == 1)
+        precondition(picks.isEmpty, "text double-click must not trigger pin")
+        view.reset()
+    }
+
+    // Fresh capture after reset never inherits old objects; new tools are in overflow menus.
+    try autoreleasepool {
+        let (view, _, _) = try makeInlineView()
+        ux02Drag(view, from: CGPoint(x: 500, y: 260), to: CGPoint(x: 717, y: 408))
+        view.keyDown(with: ux02Key(22, chars: "5"))
+        inlineDrag(view, from: CGPoint(x: 560, y: 350), to: CGPoint(x: 650, y: 310))
+        precondition(view.inlineAnnotationsForTest.count == 1 && view.inlineAnnotationsForTest[0].kind == .ellipse)
+        let menu = view.overflowMenu()
+        for tool in InlineTool.allCases {
+            precondition(menu.items.contains { $0.title == tool.title })
+        }
+        view.reset()
+        let (fresh, freshHost, _) = try makeInlineView()
+        precondition(fresh.inlineAnnotationsForTest.isEmpty)
+        ux02Drag(fresh, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        fresh.keyDown(with: ux02Key(25, chars: "8"))
+        inlineClick(fresh, at: CGPoint(x: 520, y: 340))
+        precondition(fresh.inlineAnnotationsForTest.count == 1)
+        precondition(fresh.inlineAnnotationsForTest[0].kind == .step && fresh.inlineAnnotationsForTest[0].aux == 1)
+        precondition(freshHost.annotations.count == 1)
+        fresh.reset()
+    }
+    for lang in AppLanguage.allCases {
+        L10n.withLanguage(lang) {
+            assertSingleLanguage(L10n.toolEllipse, language: lang, context: "toolEllipse")
+            assertSingleLanguage(L10n.toolMosaic, language: lang, context: "toolMosaic")
+            assertSingleLanguage(L10n.toolText, language: lang, context: "toolText")
+            assertSingleLanguage(L10n.toolStep, language: lang, context: "toolStep")
+            assertSingleLanguage(L10n.toolHighlighter, language: lang, context: "toolHighlighter")
+            assertSingleLanguage(L10n.mosaicNotRedaction, language: lang, context: "mosaicNotRedaction")
+            assertSingleLanguage(L10n.textMissingGlyph, language: lang, context: "textMissingGlyph")
+            assertSingleLanguage(L10n.textTooLarge, language: lang, context: "textTooLarge")
+            assertSingleLanguage(L10n.textTooLong, language: lang, context: "textTooLong")
+            assertSingleLanguage(L10n.stepLimitReached, language: lang, context: "stepLimitReached")
+            assertSingleLanguage(L10n.stepInvalid, language: lang, context: "stepInvalid")
+            assertSingleLanguage(L10n.editorTextHint, language: lang, context: "editorTextHint")
+            assertSingleLanguage(L10n.toolName(12), language: lang, context: "toolName12")
+        }
+    }
+    precondition(capture_budget_used() == 0)
+}
+
 private func testInlineFoldedToolbarAndMenus() throws {
     let viewH: CGFloat = 240, viewW: CGFloat = 320
     var frozen: Frozen? = try makeSyntheticUX02Frame(width: 640, height: 480, assumedSRGB: false)
@@ -949,6 +1305,7 @@ func menuToolbarTests() throws {
     try testInlineToolbarAndFirstStroke()
     try testInlineObjectEditingAndConstraints()
     try testInlineFoldedToolbarAndMenus()
+    try testInlineUX04Tools()
     precondition(capture_budget_used() == 0)
     print("Swift UX02/UX03 status menu, adaptive toolbar, inline annotation, L10n (zh-Hans/en), Light/Dark and accessibility checks passed")
 }

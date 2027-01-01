@@ -290,6 +290,92 @@ class SchemaTests(unittest.TestCase):
         self.validate(json.loads((Path(__file__).resolve().parents[2] /
                                   "docs/protocol/examples/minimal.json").read_bytes()))
 
+    def test_ux04_extended_features_masks_and_geometry(self):
+        doc = cs.sample_editable_manifest()
+        mask = {
+            "id": "mask-1", "role": "mask", "media_type": "image/png",
+            "sha256": "d" * 64, "path": "resources/" + "d" * 64 + ".png",
+            "byte_length": 64, "width": 4, "height": 4, "derivation": None,
+        }
+        doc["resources"].append(mask)
+        text = {
+            "kind": "text", "x_16": -8 * 16, "y_16": -2 * 16,
+            "width_16": 64, "height_16": 64, "text": "验收 A",
+            "font_family": "system", "font_size_p16": 320, "mask_resource_id": "mask-1",
+        }
+        doc["annotations"][0]["geometry"] = text
+        doc["required_features"] = ["annotations-1", "annotations-2"]
+        self.validate(doc)
+
+        # Exact annotations-2 binding and unknown feature rejection.
+        missing = copy.deepcopy(doc)
+        missing["required_features"] = ["annotations-1"]
+        self.assertRaises(cs.InvalidManifestError, self.validate, missing)
+        future = copy.deepcopy(doc)
+        future["required_features"].append("future")
+        self.assertRaises(cs.UnsupportedFeatureError, self.validate, future)
+
+        # Mask refs: missing role, wrong dims, unreferenced mask, flattened leak.
+        bad = copy.deepcopy(doc)
+        bad["annotations"][0]["geometry"]["mask_resource_id"] = "missing"
+        self.assertRaises(cs.InvalidManifestError, self.validate, bad)
+        bad = copy.deepcopy(doc)
+        bad["annotations"][0]["geometry"]["width_16"] = 48
+        self.assertRaises(cs.InvalidManifestError, self.validate, bad)
+        bad = copy.deepcopy(doc)
+        bad["annotations"][0]["geometry"] = {
+            "kind": "ellipse", "x_16": -8 * 16, "y_16": -2 * 16,
+            "width_16": 64, "height_16": 64,
+        }
+        self.assertRaises(cs.InvalidManifestError, self.validate, bad)  # orphan mask
+        flat = cs.sample_flattened_share_manifest()
+        flat["resources"].append({
+            "id": "mask-1", "role": "mask", "media_type": "image/png",
+            "sha256": "e" * 64, "path": "resources/" + "e" * 64 + ".png",
+            "byte_length": 64, "width": 4, "height": 4, "derivation": None,
+        })
+        self.assertRaises(cs.InvalidManifestError, self.validate, flat)
+
+        # Ellipse/highlight fill; mosaic fill rejected; step square/999 limit.
+        ell = copy.deepcopy(doc)
+        ell["annotations"][0]["fill"] = [0, 0, 255, 128]
+        ell["annotations"][0]["geometry"] = {
+            "kind": "ellipse", "x_16": -8 * 16, "y_16": -2 * 16,
+            "width_16": 64, "height_16": 64,
+        }
+        ell["resources"].pop()
+        ell["required_features"] = ["annotations-1", "annotations-2"]
+        # Still has hidden arrow? Arrow is annotations-1 only, so annotations-2
+        # requires at least one extended geometry: replace arrow too.
+        ell["annotations"][1]["geometry"] = {
+            "kind": "highlight", "x_16": -8 * 16, "y_16": -2 * 16,
+            "width_16": 32, "height_16": 32,
+        }
+        self.validate(ell)
+        mos = copy.deepcopy(ell)
+        mos["annotations"][0]["geometry"] = {
+            "kind": "mosaic", "x_16": -8 * 16, "y_16": -2 * 16,
+            "width_16": 64, "height_16": 64, "block_size_px": 8,
+        }
+        self.assertRaises(cs.InvalidManifestError, self.validate, mos)
+        mos["annotations"][0]["fill"] = None
+        self.validate(mos)
+        for block in (1, 129):
+            mos["annotations"][0]["geometry"]["block_size_px"] = block
+            self.assertRaises(cs.InvalidManifestError, self.validate, mos)
+        step = copy.deepcopy(ell)
+        step["annotations"][0]["fill"] = None
+        step["annotations"][0]["geometry"] = {
+            "kind": "step", "x_16": -8 * 16, "y_16": -2 * 16,
+            "width_16": 64, "height_16": 64, "number": 999,
+        }
+        self.validate(step)
+        for number in (0, 1000):
+            step["annotations"][0]["geometry"]["number"] = number
+            self.assertRaises(cs.InvalidManifestError, self.validate, step)
+        step["annotations"][0]["geometry"].update(number=1, width_16=64, height_16=48)
+        self.assertRaises(cs.InvalidManifestError, self.validate, step)
+
     def test_invalid_data_reported_before_unsupported_feature(self):
         valid_future = cs.sample_flattened_share_manifest()
         valid_future["required_features"] = ["future-layer-v2"]

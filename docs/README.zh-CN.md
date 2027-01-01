@@ -14,11 +14,13 @@
 
 选好区域后按 **S** 或点击 **Scroll**；若四周空间不足以放置控制条，选区遮罩会原地保留并提示缩小选区，调小后可直接再按 **S** 无需重截。点击目标文档，缓慢向下滚动，观察缩略图和高度变化。完成后选 **Copy** 复制、**Save PNG…** 保存图片、**Save .capart…** 保存可编辑文件，或选 **Edit** 标注、**Pin** 贴图。点 **取消长截图** 会放弃未保存内容并退出。
 
-[长截图](decisions/0012-bounded-stitch.md) 是 Phase A 之后新增的开发功能，适用于单屏静态文档。重复纹理、内容变化、反向滚动或跨度太大时可能停止。分段后请按编号保存，各段从完整视口开始，相邻段可能重叠。已保存的部分会保留。详见 [T10 Intel Mac 实测记录](development/acceptance.md#t10-macos-scrolling-capture)、[UX01 选区交互验证记录](development/acceptance.md#ux01-macos-selection-controls-quick-pin-and-scroll-precheck)、[UX02 菜单、工具栏和辅助功能验证记录](development/acceptance.md#ux02-macos-status-menu-adaptive-toolbar-localization-and-accessibility)与 [UX03 原位标注及连续截图验证记录](development/acceptance.md#ux03-macos-inline-annotation-and-continuous-capture)。
+[长截图](decisions/0012-bounded-stitch.md) 是 Phase A 之后新增的开发功能，适用于单屏静态文档。重复纹理、内容变化、反向滚动或跨度太大时可能停止。分段后请按编号保存，各段从完整视口开始，相邻段可能重叠。已保存的部分会保留。详见 [T10 Intel Mac 实测记录](development/acceptance.md#t10-macos-scrolling-capture)、[UX01 选区交互验证记录](development/acceptance.md#ux01-macos-selection-controls-quick-pin-and-scroll-precheck)、[UX02 菜单、工具栏和辅助功能验证记录](development/acceptance.md#ux02-macos-status-menu-adaptive-toolbar-localization-and-accessibility)与 [UX03 原位标注及连续截图验证记录](development/acceptance.md#ux03-macos-inline-annotation-and-continuous-capture)与 [UX04 标注工具验证记录](development/acceptance.md#ux04-macos-annotation-tools)。
 
 UX02 使用原生 AppKit 整理已有状态栏菜单和选区动作，根据空间调整工具栏，并按系统语言显示简体中文或英文。截图和输出契约保持不变，原位标注仍由后续任务处理。详见[决策 0014](decisions/0014-macos-capture-toolbar.md)。
 
 UX03 在选区内直接提供矩形、直线、箭头和画笔标注，支持对象选中、移动、端点与尺寸调整、删除、撤销重做及连续截图。首次落笔会固定裁剪并释放整屏引用，复制和保存复用 Rust 渲染器，失败时保留对象并可重试。详见[决策 0015](decisions/0015-macos-inline-annotation.md)。
+
+UX04 在原位标注和完整编辑器中新增文字、椭圆、序号、马赛克和荧光笔。文字支持中文输入、双击重编辑和系统字体回退，缺字会明确拒绝；覆盖度蒙版（`annotations-2` 的 `mask` 资源、内部 ABI 1.6）纳入资源预算和完整性校验，使重开、CLI 与分享像素一致。序号范围为 `1..=999`，超限拒绝且不回绕。马赛克仅作视觉遮挡，不能视为可靠脱敏。详见[决策 0016](decisions/0016-macos-annotation-tools.md)。
 
 ## 原版合成 macOS 预览画面
 
@@ -33,7 +35,7 @@ UX03 在选区内直接提供矩形、直线、箭头和画笔标注，支持对
 | 模块 / 平台 | `0.1.0-preview.1` 当前状态 | 说明 |
 | --- | --- | --- |
 | 无头 Rust 核心、PNG 输出、`CaptureArtifact 0.1` 与 CLI | 已验证（源码） | 安全 Rust（`#![forbid(unsafe_code)]`）、有界内存账本、JSON Schema、[纯标准库 Python 读取示例](protocol/consumer-guide.md) |
-| macOS Intel（`x86_64`）宿主 | 已验证单屏合成预览（源码） | 单屏主动截帧、原生比例 sRGB 直接预览、PNG 复制/保存、**E** 原生编辑器（`1–4` 工具、撤销/重做、重开修订、`Review Share…`）、**P** / **⌘P** 悬浮贴图（12 张 / 192 MiB 去重子预算、共享视图零拷贝、剪贴板贴图）、显式 **C** / **⇧C** 规范 HEX/RGB 文本取色（`assumed_srgb` 拒绝） |
+| macOS Intel（`x86_64`）宿主 | 已验证单屏合成预览（源码） | 单屏主动截帧、原生比例 sRGB 直接预览、PNG 复制/保存、**E** 原生编辑器（`1–9` 工具，含文字/椭圆/序号/马赛克/荧光笔、撤销/重做、重开修订、`Review Share…`）、**P** / **⌘P** 悬浮贴图（12 张 / 192 MiB 去重子预算、共享视图零拷贝、剪贴板贴图）、显式 **C** / **⇧C** 规范 HEX/RGB 文本取色（`assumed_srgb` 拒绝） |
 | macOS Apple Silicon（`arm64`） | 仅 CI 原生构建与无头验证（GUI `NO-GO`） | `mac_arm64` 定时 CI 构建与测试通过；缺乏真机界面实测 |
 | Windows 11 x64 / Linux | 未实现（`NO-GO`） | Windows 宿主（`T02w`–`T09c`）与 Linux 门户（`T14`）待开发；`fs_windows` 仅覆盖无头文件库与 CLI |
 | 可选扩展与二进制分发 | 未包含（`NO-GO`） | 不含长截图、ZIP 归档、离线 OCR、录屏、原生 HDR 保真或签名安装包 |

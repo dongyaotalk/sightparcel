@@ -8,6 +8,12 @@ private func expectStatus(_ code: Int, _ call: () throws -> Void) {
 func editorTests() throws {
     precondition(MemoryLayout<CapturePoint>.size == 16 && MemoryLayout<CaptureEditorInfo>.size == 32)
     precondition(MemoryLayout<CaptureEdit>.size == 56 && MemoryLayout<CaptureEdit>.offset(of: \.count) == 48)
+    precondition(MemoryLayout<CaptureEditV2>.size == 104 && MemoryLayout<CaptureEditV2>.offset(of: \.generation) == 48)
+    precondition(MemoryLayout<CaptureEditV2>.offset(of: \.mask_len) == 80 && MemoryLayout<CaptureEditV2>.offset(of: \.mask_width) == 88)
+    precondition(MemoryLayout<CaptureGeometryInfoV2>.size == 48 && MemoryLayout<CaptureGeometryInfoV2>.offset(of: \.width) == 32)
+    precondition(MemoryLayout<CaptureAnnotationV2>.size == 112 && MemoryLayout<CaptureAnnotationV2>.offset(of: \.point_offset) == 64)
+    precondition(MemoryLayout<CaptureAnnotationV2>.offset(of: \.mask_width) == 96)
+    precondition(capture_api_version() == 65542)
     let box = CGRect(x: 55, y: 32, width: 200, height: 100)
     let pt = EditorCanvas.point(CGPoint(x: 105, y: 107), in: box, width: 400, height: 200)!
     precondition(pt.x16 == 1600 && pt.y16 == 800)

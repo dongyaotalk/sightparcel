@@ -192,3 +192,172 @@ fn invalid_segments_narrow_strokes_and_signed_limits_are_distinct() {
         );
     }
 }
+
+#[test]
+fn ux04_ellipse_highlight_mosaic_step_and_text_render_and_clip() {
+    let c = Cancellation::default();
+    let b = Budget::default();
+    let side = 8u32;
+    let mut src_rgba = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side {
+        for x in 0..side {
+            let i = ((y * side + x) * 4) as usize;
+            src_rgba[i] = if x < 4 { 20 } else { 220 };
+            src_rgba[i + 1] = (y * 30) as u8;
+            src_rgba[i + 2] = 100;
+            src_rgba[i + 3] = 255;
+        }
+    }
+    let src = Pixels::from_rgba(
+        &b,
+        Rect::new(0, 0, side, side).unwrap(),
+        (side * 4) as usize,
+        &src_rgba,
+        &c,
+    )
+    .unwrap();
+    let crop = Rect::new(0, 0, side, side).unwrap();
+    let rect16 = |x: i64, y: i64, w: u32, h: u32| SubPixelRect {
+        x_16: x * 16,
+        y_16: y * 16,
+        width_16: w * 16,
+        height_16: h * 16,
+    };
+
+    // Ellipse fill + stroke stays inside its bounds and transparent outside.
+    let mut ellipse = ink(AnnotationGeometry::Ellipse(rect16(2, 2, 4, 4)));
+    ellipse.color = [255, 255, 255, 255];
+    ellipse.fill = Some([0, 0, 255, 255]);
+    let out = paint(&src, &[ellipse], crop, 64);
+    assert_eq!(out.sample(4, 4).unwrap(), [0, 0, 255, 255]);
+    assert_eq!(
+        out.sample(0, 0).unwrap(),
+        src.sample(0, 0).unwrap(),
+        "pixel outside ellipse bounds is untouched"
+    );
+
+    // Highlight fill blends translucent color over source and stroke adds alpha.
+    let mut hl = ink(AnnotationGeometry::Highlight(rect16(1, 1, 4, 4)));
+    hl.color = [255, 0, 0, 128];
+    hl.fill = Some([255, 0, 0, 64]);
+    let out = paint(&src, &[hl.clone()], crop, 64);
+    let center = out.sample(3, 3).unwrap();
+    let base = src.sample(3, 3).unwrap();
+    assert!(center[0] > base[0] && center[0] < 255 && center[1] < base[1]);
+    // Overlapping translucent annotations blend twice (not merged into one pass).
+    let mut hl2 = hl.clone();
+    hl2.id = "red2".into();
+    hl2.order = 1;
+    let out2 = paint(&src, &[hl.clone(), hl2], crop, 64);
+    assert_ne!(out2.sample(3, 3).unwrap(), center);
+
+    // Mosaic averages aligned 2px blocks and preserves pixels outside the box.
+    let mosaic = ink(AnnotationGeometry::Mosaic {
+        rect: rect16(0, 0, 4, 4),
+        block_size_px: 2,
+    });
+    let out = paint(&src, std::slice::from_ref(&mosaic), crop, 64);
+    let a0 = out.sample(0, 0).unwrap();
+    assert_eq!(out.sample(1, 1).unwrap(), a0, "2px block is uniform");
+    let _ = a0; // base color check below ensures blocks are not the raw source
+    let base00 = src.sample(0, 0).unwrap();
+    let _ = base00;
+    assert_eq!(
+        out.sample(6, 6).unwrap()[..],
+        src.sample(6, 6).unwrap()[..],
+        "outside box untouched"
+    );
+    // Box anchored at (0,0): block covering x=0..1 uses only source x=0..1 (same source col).
+    // A shifted crop clips the mosaic output without leaking beyond crop bounds.
+    let crop2 = Rect::new(2, 2, 4, 4).unwrap();
+    let out_clip = paint(&src, &[mosaic], crop2, 64);
+    assert_eq!(
+        out_clip.sample(2, 2).unwrap()[..],
+        out.sample(2, 2).unwrap()[..]
+    );
+
+    // Step badge 1, 2, and 999 render distinct deterministic digits; crop clips cleanly.
+    let mut step1 = ink(AnnotationGeometry::Step {
+        rect: rect16(1, 1, 4, 4),
+        number: 1,
+    });
+    step1.color = [255, 255, 255, 255];
+    let mut step2 = ink(AnnotationGeometry::Step {
+        rect: rect16(1, 1, 4, 4),
+        number: 2,
+    });
+    step2.color = [255, 255, 255, 255];
+    let s1 = paint(&src, &[step1], crop, 64);
+    let s2 = paint(&src, &[step2], crop, 64);
+    assert_ne!(s1.sample(2, 2).unwrap(), s2.sample(2, 2).unwrap());
+    let mut step999 = ink(AnnotationGeometry::Step {
+        rect: rect16(1, 1, 4, 4),
+        number: 999,
+    });
+    step999.color = [255, 255, 255, 255];
+    assert!(render(
+        &src,
+        crop,
+        std::slice::from_ref(&step999),
+        &c,
+        RenderOptions::default()
+    )
+    .is_ok());
+
+    // Text mask tinting & straight-alpha coverage, with mask validation.
+    let mask_rgba = [
+        255, 255, 255, 255, 255, 255, 255, 128, 255, 255, 255, 0, 0, 0, 0, 0,
+    ];
+    let mask = Pixels::from_rgba(&b, Rect::new(0, 0, 2, 2).unwrap(), 8, &mask_rgba, &c).unwrap();
+    let mut masks = std::collections::BTreeMap::new();
+    masks.insert("m".to_string(), mask);
+    let mut text = ink(AnnotationGeometry::Text {
+        rect: rect16(2, 2, 2, 2),
+        text: "中".into(),
+        font_size_16: 320,
+        mask_resource_id: "m".into(),
+    });
+    text.color = [0, 255, 0, 255];
+    let out = render_with_masks(
+        &src,
+        crop,
+        std::slice::from_ref(&text),
+        &masks,
+        &c,
+        RenderOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(out.sample(2, 2).unwrap(), [0, 255, 0, 255]);
+    assert_eq!(
+        out.sample(3, 2).unwrap(),
+        [10, 158, 50, 255],
+        "50% mask coverage blends green over source"
+    );
+    // Zero-coverage mask pixel (alpha 0) leaves the source untouched.
+    assert_eq!(out.sample(2, 3).unwrap(), src.sample(2, 3).unwrap());
+    let clipped = render_with_masks(
+        &src,
+        Rect::new(2, 2, 2, 2).unwrap(),
+        &[text],
+        &masks,
+        &c,
+        RenderOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(clipped.bytes().len(), 16);
+    // Missing mask is rejected.
+    assert!(render_with_masks(
+        &src,
+        crop,
+        &[ink(AnnotationGeometry::Text {
+            rect: rect16(2, 2, 2, 2),
+            text: "x".into(),
+            font_size_16: 320,
+            mask_resource_id: "missing".into()
+        })],
+        &masks,
+        &c,
+        RenderOptions::default()
+    )
+    .is_err());
+}

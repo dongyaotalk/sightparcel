@@ -11,8 +11,8 @@ use crate::{
 use same_file::Handle;
 use sha2::{Digest, Sha256};
 use sightparcel_core::{
-    Budget, Cancellation, Delivery, Error as CoreError, Operation, Pixels, Rect, Reservation,
-    Session,
+    validate_masks, AnnotationGeometry, Budget, Cancellation, Delivery, Error as CoreError,
+    Operation, Pixels, Rect, Reservation, Session,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +22,11 @@ use std::{
 };
 
 const WRITE_CHUNK: usize = 64 * 1024;
+
+pub struct MaskResourceSpec<'a> {
+    pub id: String,
+    pub pixels: &'a Pixels,
+}
 
 pub struct DerivedResourceSpec<'a> {
     pub id: String,
@@ -47,6 +52,7 @@ pub enum ArtifactSpec<'a> {
         scroll: crate::ScrollMetadata,
         crop: Rect,
         annotations: Vec<Annotation>,
+        masks: Vec<MaskResourceSpec<'a>>,
     },
     Editable {
         artifact_id: UuidV4,
@@ -58,6 +64,7 @@ pub enum ArtifactSpec<'a> {
         conversion_confidence: ConversionConfidence,
         crop: Rect,
         annotations: Vec<Annotation>,
+        masks: Vec<MaskResourceSpec<'a>>,
         derived: Vec<DerivedResourceSpec<'a>>,
     },
     FlattenedShare {
@@ -122,6 +129,7 @@ pub fn prepare_directory(
                 conversion_confidence,
                 crop,
                 annotations,
+                masks,
                 derived,
             } => {
                 let required_features =
@@ -161,6 +169,14 @@ pub fn prepare_directory(
                         }),
                     });
                 }
+                append_mask_resources(
+                    &annotations,
+                    masks,
+                    cancel,
+                    &mut resources,
+                    &mut blobs,
+                    &mut total_encoded,
+                )?;
                 let manifest = Manifest {
                     artifact_id,
                     revision_id,
@@ -231,12 +247,31 @@ pub fn prepare_directory(
                 scroll,
                 crop,
                 annotations,
+                masks,
             } => {
                 let mut required_features = vec!["scroll-1".into()];
                 required_features = crate::manifest::features_for(required_features, &annotations);
                 let (hash, len) =
                     encode_and_store(source_pixels, cancel, &mut blobs, &mut total_encoded)?;
                 let bounds = source_pixels.bounds();
+                let mut resources = vec![ResourceEntry {
+                    id: "source".into(),
+                    role: ResourceRole::Source,
+                    path: format!("resources/{hash}.png"),
+                    sha256: hash,
+                    byte_length: len,
+                    width: bounds.width(),
+                    height: bounds.height(),
+                    derivation: None,
+                }];
+                append_mask_resources(
+                    &annotations,
+                    masks,
+                    cancel,
+                    &mut resources,
+                    &mut blobs,
+                    &mut total_encoded,
+                )?;
                 let manifest = Manifest {
                     artifact_id,
                     revision_id,
@@ -252,16 +287,7 @@ pub fn prepare_directory(
                     }),
                     crop,
                     annotations,
-                    resources: vec![ResourceEntry {
-                        id: "source".into(),
-                        role: ResourceRole::Source,
-                        path: format!("resources/{hash}.png"),
-                        sha256: hash,
-                        byte_length: len,
-                        width: bounds.width(),
-                        height: bounds.height(),
-                        derivation: None,
-                    }],
+                    resources,
                 };
                 (source_pixels.budget().clone(), manifest)
             }
@@ -308,6 +334,49 @@ pub fn prepare_directory(
 
         finish_payload(manifest, blobs, &budget, op)
     })
+}
+
+fn append_mask_resources(
+    annotations: &[Annotation],
+    masks: Vec<MaskResourceSpec<'_>>,
+    cancel: &Cancellation,
+    resources: &mut Vec<ResourceEntry>,
+    blobs: &mut BTreeMap<String, PreparedBlob>,
+    total_encoded: &mut u64,
+) -> Result<(), Error> {
+    let mut by_id: BTreeMap<String, &Pixels> = BTreeMap::new();
+    for mask in masks {
+        if by_id.insert(mask.id.clone(), mask.pixels).is_some() {
+            return Err(Error::InvalidManifest("duplicate mask resource id"));
+        }
+    }
+    let mut referenced = BTreeSet::new();
+    for item in annotations {
+        if let AnnotationGeometry::Text {
+            mask_resource_id, ..
+        } = &item.geometry
+        {
+            referenced.insert(mask_resource_id.clone());
+        }
+    }
+    for id in referenced {
+        if resources.len() >= MAX_RESOURCES {
+            return Err(Error::InvalidManifest("resource count exceeds 128"));
+        }
+        let pixels = *by_id.get(&id).ok_or(Error::InvalidReference)?;
+        let (hash, len) = encode_and_store(pixels, cancel, blobs, total_encoded)?;
+        resources.push(ResourceEntry {
+            id,
+            role: ResourceRole::Mask,
+            path: format!("resources/{hash}.png"),
+            sha256: hash,
+            byte_length: len,
+            width: pixels.bounds().width(),
+            height: pixels.bounds().height(),
+            derivation: None,
+        });
+    }
+    Ok(())
 }
 
 fn finish_payload(
@@ -429,7 +498,7 @@ pub fn validate_directory(
     budget: &Budget,
     cancel: &Cancellation,
 ) -> Result<Manifest, Error> {
-    let (manifest, _) = inspect_directory(target, Load::Validate, budget, cancel)?;
+    let (manifest, _, _) = inspect_directory(target, Load::Validate, budget, cancel)?;
     Ok(manifest)
 }
 
@@ -440,7 +509,7 @@ pub fn read_resource_pixels(
     budget: &Budget,
     cancel: &Cancellation,
 ) -> Result<(Manifest, Pixels), Error> {
-    let (manifest, pixels) =
+    let (manifest, pixels, _) =
         inspect_directory(target, Load::Resource(resource_id), budget, cancel)?;
     let pixels = pixels.ok_or(Error::InvalidReference)?;
     Ok((manifest, pixels))
@@ -460,8 +529,18 @@ pub fn read_canvas(
     budget: &Budget,
     cancel: &Cancellation,
 ) -> Result<(Manifest, Pixels), Error> {
-    let (manifest, pixels) = inspect_directory(target, Load::Canvas, budget, cancel)?;
-    Ok((manifest, pixels.ok_or(Error::InvalidReference)?))
+    let (manifest, pixels, _) = read_canvas_with_masks(target, budget, cancel)?;
+    Ok((manifest, pixels))
+}
+
+/// Resolve the source canvas together with all referenced immutable text masks.
+pub fn read_canvas_with_masks(
+    target: &Path,
+    budget: &Budget,
+    cancel: &Cancellation,
+) -> Result<(Manifest, Pixels, BTreeMap<String, Pixels>), Error> {
+    let (manifest, pixels, masks) = inspect_directory(target, Load::Canvas, budget, cancel)?;
+    Ok((manifest, pixels.ok_or(Error::InvalidReference)?, masks))
 }
 
 /// Use the same renderer for file export, flattened sharing and native preview.
@@ -470,12 +549,13 @@ pub fn render_directory(
     budget: &Budget,
     cancel: &Cancellation,
 ) -> Result<(Manifest, Pixels), Error> {
-    let (manifest, pixels) = read_canvas(target, budget, cancel)?;
+    let (manifest, pixels, masks) = read_canvas_with_masks(target, budget, cancel)?;
     let result = if manifest.kind == ArtifactKind::Editable {
-        sightparcel_core::render(
+        sightparcel_core::render_with_masks(
             &pixels,
             manifest.crop,
             &manifest.annotations,
+            &masks,
             cancel,
             Default::default(),
         )?
@@ -496,9 +576,23 @@ pub fn prepare_revision(
     next: Revision,
     budget: &Budget,
 ) -> Result<PreparedArtifact, Error> {
+    let empty: Vec<MaskResourceSpec<'_>> = Vec::new();
+    prepare_revision_with_masks(session, op, target, expected, next, empty, budget)
+}
+
+/// Prepare a revision while preserving only masks referenced by the new annotations.
+pub fn prepare_revision_with_masks(
+    session: &mut Session,
+    op: &Operation,
+    target: &Path,
+    expected: &Manifest,
+    next: Revision,
+    masks: Vec<MaskResourceSpec<'_>>,
+    budget: &Budget,
+) -> Result<PreparedArtifact, Error> {
     prepare(session, op, || {
         let mut original = None;
-        let (manifest, _) = inspect_directory(
+        let (manifest, _, _) = inspect_directory(
             target,
             Load::Original(&mut original),
             budget,
@@ -514,12 +608,22 @@ pub fn prepare_revision(
             .find(|r| r.id == src.resource_id)
             .ok_or(Error::InvalidReference)?
             .clone();
-        let blobs = BTreeMap::from([(
+        let mut resources = vec![entry.clone()];
+        let mut total_encoded = entry.byte_length;
+        let mut blobs = BTreeMap::from([(
             entry.sha256.clone(),
             original.ok_or(Error::InvalidReference)?,
         )]);
+        append_mask_resources(
+            &next.annotations,
+            masks,
+            op.cancellation(),
+            &mut resources,
+            &mut blobs,
+            &mut total_encoded,
+        )?;
         let mut updated =
-            manifest.advance_revision(next.id, next.crop, next.annotations, vec![entry])?;
+            manifest.advance_revision(next.id, next.crop, next.annotations, resources)?;
         if let Some(id) = next.branch {
             if id == manifest.revision_id || id == manifest.artifact_id || id == updated.revision_id
             {
@@ -527,6 +631,7 @@ pub fn prepare_revision(
             }
             updated.artifact_id = id;
             updated.revision = 1;
+            updated.validate_semantics()?;
         }
         finish_payload(updated, blobs, budget, op)
     })
@@ -539,12 +644,14 @@ pub struct Revision {
     pub annotations: Vec<Annotation>,
 }
 
+type LoadedMasks = BTreeMap<String, Pixels>;
+
 fn inspect_directory(
     target: &Path,
     mut load: Load<'_>,
     budget: &Budget,
     cancel: &Cancellation,
-) -> Result<(Manifest, Option<Pixels>), Error> {
+) -> Result<(Manifest, Option<Pixels>, LoadedMasks), Error> {
     cancel.check()?;
     validate_capart_name(target)?;
     let root = RootDir::open(target)?;
@@ -663,6 +770,7 @@ fn inspect_directory(
                 (Some(src), ResourceRole::Source) if src.resource_id == entry.id => {
                     (src.bounds.x(), src.bounds.y())
                 }
+                (_, ResourceRole::Mask) => (0, 0),
                 _ => (manifest.crop.x(), manifest.crop.y()),
             };
             Some((entry.sha256.clone(), origin))
@@ -680,6 +788,7 @@ fn inspect_directory(
         Some((&entry.sha256, crate::composite::Coverage::new(map)))
     });
     let mut loaded_pixels = None;
+    let mut loaded_masks: BTreeMap<String, Pixels> = BTreeMap::new();
     for (sha256, (expected_len, expected_w, expected_h)) in expected_hashes {
         cancel.check()?;
         root.verify_root()?;
@@ -708,23 +817,45 @@ fn inspect_directory(
         if (w, h) != (expected_w, expected_h) {
             return Err(Error::ResourceMismatch);
         }
+        let mut keep_original = false;
         if let Some((ref target_hash, origin)) = load_target {
             if target_hash == &sha256 && loaded_pixels.is_none() {
-                if let Load::Original(slot) = &mut load {
-                    **slot = Some(PreparedBlob {
-                        bytes: buf,
-                        _storage: _blob_storage,
-                    });
+                if let Load::Original(_) = &load {
+                    keep_original = true;
                 } else {
                     loaded_pixels = Some(decode_png_pixels(&buf, origin, budget, cancel)?);
                 }
+            }
+        }
+        if matches!(load, Load::Canvas) {
+            let mask_ids: Vec<String> = manifest
+                .resources
+                .iter()
+                .filter(|r| r.role == ResourceRole::Mask && r.sha256 == sha256)
+                .map(|r| r.id.clone())
+                .collect();
+            for id in mask_ids {
+                let pixels = decode_png_pixels(&buf, (0, 0), budget, cancel)?;
+                loaded_masks.insert(id, pixels);
+            }
+        }
+        if keep_original {
+            if let Load::Original(slot) = &mut load {
+                **slot = Some(PreparedBlob {
+                    bytes: buf,
+                    _storage: _blob_storage,
+                });
             }
         }
     }
 
     // 6. Check supported features ONLY AFTER all structural, hash, PNG, graph and geometry checks.
     manifest.validate_supported_features()?;
-    Ok((manifest, loaded_pixels))
+    if matches!(load, Load::Canvas) {
+        validate_masks(&manifest.annotations, &loaded_masks)
+            .map_err(|_| Error::InvalidManifest("invalid text mask resource"))?;
+    }
+    Ok((manifest, loaded_pixels, loaded_masks))
 }
 
 pub(crate) fn read_bounded(

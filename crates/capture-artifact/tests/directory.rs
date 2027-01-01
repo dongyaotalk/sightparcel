@@ -113,6 +113,7 @@ fn write_editable(target: &Path, budget: &Budget) -> (Manifest, Pixels, Pixels) 
             conversion_confidence: ConversionConfidence::AssumedSrgb,
             crop,
             annotations,
+            masks: vec![],
             derived: vec![DerivedResourceSpec {
                 id: "rendered".into(),
                 role: ResourceRole::Rendered,
@@ -784,6 +785,7 @@ fn scroll_directory_roundtrip_revision_and_validation_rejections() {
             scroll: scroll_meta,
             crop: seg.pixels.bounds(),
             annotations: vec![],
+            masks: vec![],
         },
     )
     .unwrap();
@@ -853,4 +855,298 @@ fn scroll_directory_roundtrip_revision_and_validation_rejections() {
     drop(rev_prepared);
     drop(segs);
     assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn ux04_text_masks_roundtrip_revisions_and_flattened_share_stripping() {
+    use sightparcel_artifact::{
+        prepare_revision_with_masks, read_canvas_with_masks, render_directory, MaskResourceSpec,
+        Revision,
+    };
+    let root = TempRoot::new("ux04");
+    let b = Budget::default();
+    let cancel = Cancellation::default();
+    let frame = Rect::new(0, 0, 8, 8).unwrap();
+    let src = sample_pixels(&b, frame, &[10, 20, 30, 255].repeat(64));
+    let mask_rgba = [255, 255, 255, 255].repeat(4);
+    let mask_budget = Budget::default();
+    let mask = sample_pixels(&mask_budget, Rect::new(0, 0, 2, 2).unwrap(), &mask_rgba);
+    let text_box = SubPixelRect {
+        x_16: 16,
+        y_16: 16,
+        width_16: 32,
+        height_16: 32,
+    };
+    let text = Annotation {
+        id: "ann-text".into(),
+        order: 0,
+        visible: true,
+        fill: None,
+        cap: sightparcel_core::Cap::Round,
+        join: sightparcel_core::Join::Round,
+        stroke_width_16: 32,
+        color: [0, 255, 0, 255],
+        geometry: AnnotationGeometry::Text {
+            rect: text_box,
+            text: "私有文字".into(),
+            font_size_16: 320,
+            mask_resource_id: "mask-text".into(),
+        },
+    };
+    let dir = root.path().join("v1.capart");
+    let mut session = Session::default();
+    let ticket = session.acquire().unwrap();
+    session.acquired(&ticket).unwrap();
+    let op = session.prepare(&ticket).unwrap();
+    let prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::Editable {
+            artifact_id: UuidV4::from_random_bytes([0x41; 16]),
+            revision_id: UuidV4::from_random_bytes([0x42; 16]),
+            revision: 1,
+            required_features: vec![],
+            source_id: "src".into(),
+            source_pixels: &src,
+            conversion_confidence: ConversionConfidence::Verified,
+            crop: frame,
+            annotations: vec![text.clone()],
+            masks: vec![MaskResourceSpec {
+                id: "mask-text".into(),
+                pixels: &mask,
+            }],
+            derived: vec![],
+        },
+    )
+    .unwrap();
+    let manifest = prepared.manifest().clone();
+    assert_eq!(
+        manifest.required_features,
+        ["annotations-1", "annotations-2"]
+    );
+    assert!(manifest
+        .resources
+        .iter()
+        .any(|r| r.id == "mask-text" && r.role == ResourceRole::Mask));
+    assert!(manifest
+        .resources
+        .iter()
+        .any(|r| r.id == "src" && r.role == ResourceRole::Source));
+    assert!(manifest
+        .resources
+        .iter()
+        .all(|r| r.id != "mask-text" || r.derivation.is_none()));
+    manifest.validate_supported_features().unwrap();
+    commit_directory(&mut session, &prepared, &dir).unwrap();
+
+    // Reopen preserves mask bytes and rendered pixels (same as CLI export path).
+    let (m2, pixels, masks) = read_canvas_with_masks(&dir, &b, &cancel).unwrap();
+    assert_eq!(m2.annotations, vec![text.clone()]);
+    assert_eq!(masks["mask-text"].bounds(), Rect::new(0, 0, 2, 2).unwrap());
+    assert_eq!(masks["mask-text"].bytes(), &mask_rgba[..]);
+    assert_eq!(pixels.sample(1, 1).unwrap(), [10, 20, 30, 255]);
+    let (_, rendered) = render_directory(&dir, &b, &cancel).unwrap();
+    assert_eq!(rendered.sample(1, 1).unwrap(), [0, 255, 0, 255]);
+    assert_eq!(rendered.sample(0, 0).unwrap(), [10, 20, 30, 255]);
+    let mask_expected = sample_pixels(
+        &Budget::default(),
+        Rect::new(0, 0, 2, 2).unwrap(),
+        &mask_rgba,
+    );
+    let expected = sightparcel_core::render_with_masks(
+        &src,
+        frame,
+        std::slice::from_ref(&text),
+        &std::collections::BTreeMap::from([("mask-text".into(), mask_expected)]),
+        &cancel,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(rendered.bytes(), expected.bytes());
+    let reopened_pixels = rendered.bytes().to_vec();
+
+    // Feature/semantics validation: annotations-2 is exact; dropping it from a new
+    // artifact must fail rather than silently discarding the text layer.
+    let mut missing_v2 = manifest.clone();
+    missing_v2
+        .required_features
+        .retain(|f| f != "annotations-2");
+    assert!(missing_v2.validate_semantics().is_err());
+    // Old readers supporting only annotations-1 reject because annotations-2 is required.
+    assert!(manifest
+        .required_features
+        .contains(&"annotations-2".to_string()));
+
+    // Revision reusing the same mask persists it, and pixels stay identical on reopen.
+    let moved = Annotation {
+        geometry: AnnotationGeometry::Text {
+            rect: SubPixelRect {
+                x_16: 64,
+                y_16: 64,
+                width_16: 32,
+                height_16: 32,
+            },
+            text: "私有文字".into(),
+            font_size_16: 320,
+            mask_resource_id: "mask-text".into(),
+        },
+        ..text.clone()
+    };
+    let rev2 = root.path().join("v2.capart");
+    let mut session2 = Session::default();
+    let t2 = session2.acquire().unwrap();
+    session2.acquired(&t2).unwrap();
+    let op2 = session2.prepare(&t2).unwrap();
+    let prepared2 = prepare_revision_with_masks(
+        &mut session2,
+        &op2,
+        &dir,
+        &manifest,
+        Revision {
+            id: UuidV4::from_random_bytes([0x43; 16]),
+            branch: None,
+            crop: frame,
+            annotations: vec![moved.clone()],
+        },
+        vec![MaskResourceSpec {
+            id: "mask-text".into(),
+            pixels: &mask,
+        }],
+        &b,
+    )
+    .unwrap();
+    commit_directory(&mut session2, &prepared2, &rev2).unwrap();
+    let (moved_manifest, moved_pixels, moved_masks) =
+        read_canvas_with_masks(&rev2, &b, &cancel).unwrap();
+    assert!(moved_manifest.resources.iter().any(|r| r.id == "mask-text"));
+    assert_eq!(moved_masks["mask-text"].bytes(), &mask_rgba[..]);
+    assert_eq!(moved_pixels.sample(4, 4).unwrap(), [10, 20, 30, 255]);
+    let (_, moved_rendered) = render_directory(&rev2, &b, &cancel).unwrap();
+    assert_eq!(moved_rendered.sample(4, 4).unwrap(), [0, 255, 0, 255]);
+    assert_eq!(moved_rendered.sample(1, 1).unwrap(), [10, 20, 30, 255]);
+
+    // Revision with only a Step drops the now-unreferenced mask from persisted resources.
+    let step = Annotation {
+        id: "ann-step".into(),
+        order: 0,
+        visible: true,
+        fill: None,
+        cap: sightparcel_core::Cap::Round,
+        join: sightparcel_core::Join::Round,
+        stroke_width_16: 32,
+        color: [255, 200, 0, 255],
+        geometry: AnnotationGeometry::Step {
+            rect: SubPixelRect {
+                x_16: 32,
+                y_16: 32,
+                width_16: 48,
+                height_16: 48,
+            },
+            number: 1,
+        },
+    };
+    let rev3 = root.path().join("v3.capart");
+    let mut session3 = Session::default();
+    let t3 = session3.acquire().unwrap();
+    session3.acquired(&t3).unwrap();
+    let op3 = session3.prepare(&t3).unwrap();
+    let prepared3 = prepare_revision_with_masks(
+        &mut session3,
+        &op3,
+        &rev2,
+        &moved_manifest,
+        Revision {
+            id: UuidV4::from_random_bytes([0x44; 16]),
+            branch: None,
+            crop: frame,
+            annotations: vec![step],
+        },
+        vec![MaskResourceSpec {
+            id: "mask-text".into(),
+            pixels: &mask,
+        }],
+        &b,
+    )
+    .unwrap();
+    let m3 = prepared3.manifest().clone();
+    assert!(
+        !m3.resources.iter().any(|r| r.role == ResourceRole::Mask),
+        "unreferenced masks are not persisted"
+    );
+    assert!(m3.resources.iter().all(|r| r.id != "mask-text"));
+    commit_directory(&mut session3, &prepared3, &rev3).unwrap();
+    validate_directory(&rev3, &b, &cancel).unwrap();
+    let (_, _, masks3) = read_canvas_with_masks(&rev3, &b, &cancel).unwrap();
+    assert!(masks3.is_empty());
+
+    // Missing mask on prepare is rejected, and flattened share strips source, text,
+    // mask resources, and hidden layers while carrying rendered pixels only.
+    let mut bad_session = Session::default();
+    let bt = bad_session.acquire().unwrap();
+    bad_session.acquired(&bt).unwrap();
+    let bop = bad_session.prepare(&bt).unwrap();
+    let bad = prepare_directory(
+        &mut bad_session,
+        &bop,
+        ArtifactSpec::Editable {
+            artifact_id: UuidV4::from_random_bytes([0x45; 16]),
+            revision_id: UuidV4::from_random_bytes([0x46; 16]),
+            revision: 1,
+            required_features: vec![],
+            source_id: "src".into(),
+            source_pixels: &src,
+            conversion_confidence: ConversionConfidence::Verified,
+            crop: frame,
+            annotations: vec![text.clone()],
+            masks: vec![],
+            derived: vec![],
+        },
+    );
+    assert!(bad.is_err());
+
+    let share_dir = root.path().join("share.capart");
+    let rendered_share = rendered
+        .crop(Rect::new(0, 0, 8, 8).unwrap(), &cancel)
+        .unwrap();
+    let mut share_session = Session::default();
+    let st = share_session.acquire().unwrap();
+    share_session.acquired(&st).unwrap();
+    let sop = share_session.prepare(&st).unwrap();
+    let share_prepared = prepare_directory(
+        &mut share_session,
+        &sop,
+        ArtifactSpec::FlattenedShare {
+            artifact_id: UuidV4::from_random_bytes([0x47; 16]),
+            revision_id: UuidV4::from_random_bytes([0x48; 16]),
+            revision: 1,
+            required_features: vec![],
+            rendered_id: "rendered".into(),
+            rendered_pixels: &rendered_share,
+        },
+    )
+    .unwrap();
+    commit_directory(&mut share_session, &share_prepared, &share_dir).unwrap();
+    let share = validate_directory(&share_dir, &b, &cancel).unwrap();
+    assert_eq!(share.kind, ArtifactKind::FlattenedShare);
+    assert!(share.source.is_none() && share.annotations.is_empty());
+    assert_eq!(share.resources.len(), 1);
+    assert_eq!(share.resources[0].role, ResourceRole::Rendered);
+    assert!(!share
+        .required_features
+        .iter()
+        .any(|f| f.starts_with("annotations")));
+    let manifest_text = fs::read_to_string(share_dir.join("manifest.json")).unwrap();
+    assert!(!manifest_text.contains("私有文字"));
+    assert!(!manifest_text.contains("mask-text"));
+    let resource_files: Vec<_> = fs::read_dir(share_dir.join("resources"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        resource_files.len(),
+        1,
+        "no source or mask image files leak into share"
+    );
+    let (_, share_px) = render_directory(&share_dir, &b, &cancel).unwrap();
+    assert_eq!(share_px.bytes(), reopened_pixels.as_slice());
 }

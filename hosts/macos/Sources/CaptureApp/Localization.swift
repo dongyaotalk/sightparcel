@@ -305,12 +305,32 @@ enum L10n {
     static var toolLine: String { pick("直线", "Line") }
     static var toolArrow: String { pick("箭头", "Arrow") }
     static var toolPen: String { pick("画笔", "Pen") }
+    static var toolEllipse: String { pick("椭圆", "Ellipse") }
+    static var toolMosaic: String { pick("马赛克", "Mosaic") }
+    static var toolText: String { pick("文字", "Text") }
+    static var toolStep: String { pick("序号", "Step") }
+    static var toolHighlighter: String { pick("荧光笔", "Highlighter") }
+    static var textMissingGlyph: String { pick("系统字体缺少所选字符的字形，已取消该文字标注", "The system font has no glyph for a character; text annotation was cancelled") }
+    static var textTooLarge: String { pick("文字标注尺寸超出限制", "Text annotation exceeds the size limit") }
+    static var textTooLong: String { pick("文字过长（最多 256 个字符）", "Text is too long (256 characters max)") }
+    static var textInvalid: String { pick("文字内容无效", "Invalid text") }
+    static var stepLimitReached: String { pick("序号已达上限 999，不能继续新增", "Step numbers reached the 999 limit; no new step can be added") }
+    static var stepInvalid: String { pick("序号必须是 1–999 的整数", "Step number must be an integer from 1 to 999") }
+    static var mosaicNotRedaction: String { pick("马赛克不能保证不可还原，不是可靠脱敏", "Mosaic is not reversible-proof and is not reliable redaction") }
+    static var editorTextHint: String { pick("文字使用 macOS 系统字体（自动回退），缺字将拒绝提交", "Text uses the macOS system font with automatic fallback; missing glyphs are rejected") }
+    static var textEditorAccessibility: String { pick("编辑文字标注", "Edit text annotation") }
+    static var stepEditorAccessibility: String { pick("编辑序号", "Edit step number") }
     static func toolName(_ kind: Int) -> String {
         switch kind {
         case 1: return toolRectangle
         case 2: return toolLine
         case 3: return toolArrow
         case 4: return toolPen
+        case 8: return toolEllipse
+        case 9: return toolHighlighter
+        case 10: return toolMosaic
+        case 11: return toolStep
+        case 12: return toolText
         default: return ""
         }
     }

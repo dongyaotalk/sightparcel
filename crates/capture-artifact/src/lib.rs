@@ -19,8 +19,9 @@ mod scroll;
 pub use commit::save_new;
 #[cfg(feature = "directory")]
 pub use directory::{
-    commit_directory, prepare_directory, prepare_revision, read_canvas, read_resource_pixels,
-    render_directory, validate_directory, ArtifactSpec, DerivedResourceSpec, PreparedArtifact,
+    commit_directory, prepare_directory, prepare_revision, prepare_revision_with_masks,
+    read_canvas, read_canvas_with_masks, read_resource_pixels, render_directory,
+    validate_directory, ArtifactSpec, DerivedResourceSpec, MaskResourceSpec, PreparedArtifact,
     Revision,
 };
 #[cfg(feature = "directory")]
