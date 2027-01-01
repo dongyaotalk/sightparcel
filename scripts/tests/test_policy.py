@@ -78,6 +78,11 @@ def make_skipped_job(target, sha):
     }
 
 
+def jobs_in_run(run_id, jobs):
+    # The actual Jobs API returns this field for plan, native and skipped jobs.
+    return [{"run_id": run_id, **job} for job in jobs]
+
+
 class PolicyTests(unittest.TestCase):
     def required(self, changed, files):
         output = ci.plan(changed, files)
@@ -246,7 +251,16 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("--run-tests", platform)
         self.assertIn("schedule:", daily)
         self.assertIn("cron: '17 3 * * *'", daily)
-        for forbidden in ("workflow_dispatch", "pull_request", "pull_request_target",
+        self.assertIn("workflow_dispatch:", daily)
+        dispatch = daily.split("workflow_dispatch:", 1)[1].split("permissions:", 1)[0]
+        self.assertIn("candidate:", dispatch)
+        self.assertIn("required: true", dispatch)
+        self.assertIn('[[ "$GITHUB_REF" == refs/heads/main ]]', daily)
+        self.assertIn('[[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]', daily)
+        self.assertIn('[[ "$CANDIDATE_SHA" == "$GITHUB_SHA" ]]', daily)
+        self.assertLess(daily.index('[[ "$CANDIDATE_SHA" == "$GITHUB_SHA" ]]'),
+                        daily.index("uses: actions/checkout"))
+        for forbidden in ("pull_request", "pull_request_target",
                           "push:", "continue-on-error", ": write"):
             self.assertNotIn(forbidden, daily)
         self.assertIn("group: macos-compat-main", daily)
@@ -279,6 +293,7 @@ class PolicyTests(unittest.TestCase):
                 "GITHUB_REF": "refs/heads/main",
                 "GITHUB_SHA": sha,
                 "GITHUB_OUTPUT": str(output),
+                "GITHUB_EVENT_PATH": str(payload),
             }
             for overrides in (
                 {"GITHUB_EVENT_NAME": "workflow_dispatch"},
@@ -319,7 +334,8 @@ class PolicyTests(unittest.TestCase):
                         patch.object(ci, "git", return_value=(sha + "\n").encode()) as git_mock, \
                         patch.object(ci, "git_files", return_value=ART | MAC) as files_mock, \
                         patch.object(ci, "tree_features", return_value=set()), \
-                        patch.object(ci, "scheduled_mac_jobs", return_value=set(ci.MAC_PLATFORMS)), \
+                        patch.object(ci, "mac_job_evidence",
+                                     return_value={job: (10, "schedule") for job in ci.MAC_PLATFORMS}), \
                         redirect_stdout(StringIO()):
                     ci.mac_evidence()
                     self.assertEqual(git_mock.call_args.kwargs["root"], Path("candidate"))
@@ -330,7 +346,35 @@ class PolicyTests(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
-    def test_scheduled_mac_retry_and_reuse(self):
+    def test_manual_macos_requires_explicit_exact_candidate(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as folder:
+            payload, output = Path(folder) / "event", Path(folder) / "output"
+            env = {"GITHUB_REPOSITORY": ci.REPO, "GITHUB_EVENT_NAME": "workflow_dispatch",
+                   "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": sha,
+                   "GITHUB_EVENT_PATH": str(payload), "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch.object(ci, "revision", return_value=sha), \
+                    patch.object(ci, "git_files", return_value=ALL) as files, \
+                    patch.object(ci, "tree_features", return_value=set()), \
+                    patch.object(ci, "mac_job_evidence", return_value={}) as evidence, \
+                    redirect_stdout(StringIO()) as log:
+                for bad in ({}, {"inputs": None}, {"inputs": []}, {"inputs": {}},
+                            {"inputs": {"candidate": ""}}, {"inputs": {"candidate": sha[:12]}},
+                            {"inputs": {"candidate": "b" * 40}}, {"inputs": {"candidate": sha.upper()}},
+                            {"inputs": {"candidate": 123}}, []):
+                    payload.write_text(json.dumps(bad), encoding="utf-8")
+                    self.assertRaises(ValueError, ci.macos_plan)
+                files.assert_not_called()
+                evidence.assert_not_called()
+                payload.write_text(json.dumps({"inputs": {"candidate": sha}}), encoding="utf-8")
+                with patch.dict(os.environ, GITHUB_REF="refs/heads/topic"):
+                    self.assertRaises(ValueError, ci.macos_plan)
+                ci.macos_plan()
+                evidence.assert_called_once_with(sha)
+                self.assertTrue(all(f"{job}=true" in output.read_text() for job in ci.MAC_PLATFORMS))
+                self.assertIn(f"event=workflow_dispatch ref=refs/heads/main tested={sha}", log.getvalue())
+
+    def test_macos_retry_and_reuse_both_events(self):
         sha = "c" * 40
         with tempfile.TemporaryDirectory() as folder:
             def run_macos_plan(runs, jobs_by_run, files=ALL, features=(), current_run="999"):
@@ -350,7 +394,7 @@ class PolicyTests(unittest.TestCase):
                     if key == "workflow_runs":
                         return runs
                     run_id = int(endpoint.split("/")[2])
-                    return jobs_by_run[run_id]
+                    return jobs_in_run(run_id, jobs_by_run[run_id])
 
                 with patch.dict(os.environ, env), \
                         patch.object(ci, "revision", return_value=sha), \
@@ -403,11 +447,11 @@ class PolicyTests(unittest.TestCase):
                     patch.object(ci, "git", return_value=(sha + "\n").encode()), \
                     patch.object(ci, "git_files", return_value=ALL), \
                     patch.object(ci, "tree_features", return_value=set()), \
-                    patch.object(ci, "api_items", side_effect=lambda ep, k: [run1] if k == "workflow_runs" else jobs1):
+                    patch.object(ci, "api_items", side_effect=lambda ep, k: [run1] if k == "workflow_runs" else jobs_in_run(101, jobs1)):
                 self.assertRaises(ValueError, ci.mac_evidence)
 
-            # Day 3 (same SHA): Run 102 skipped fs_macos & mac_x64 and passed mac_arm64 -> queue nothing
-            run2 = make_run(102, sha, created_at="2027-01-01T03:17:00Z")
+            # Manual retry (same SHA): Run 102 skipped fs_macos & mac_x64 and passed mac_arm64.
+            run2 = make_run(102, sha, event="workflow_dispatch", created_at="2027-01-01T03:17:00Z")
             jobs2 = [
                 make_plan_job(sha),
                 make_skipped_job("fs_macos", sha),
@@ -427,10 +471,13 @@ class PolicyTests(unittest.TestCase):
                     patch.object(ci, "git_files", return_value=ALL), \
                     patch.object(ci, "tree_features", return_value=set()), \
                     patch.object(ci, "api_items", side_effect=lambda ep, k: (
-                        [run2, run1] if k == "workflow_runs" else {101: jobs1, 102: jobs2}[int(ep.split("/")[2])]
+                        [run2, run1] if k == "workflow_runs" else jobs_in_run(
+                            int(ep.split("/")[2]), {101: jobs1, 102: jobs2}[int(ep.split("/")[2])])
                     )), \
-                    redirect_stdout(StringIO()):
+                    redirect_stdout(StringIO()) as log:
                 ci.mac_evidence()
+                self.assertIn("fs_macos=schedule run 101", log.getvalue())
+                self.assertIn("mac_arm64=workflow_dispatch run 102", log.getvalue())
 
             # A newer real failure invalidates an earlier pass
             run3 = make_run(103, sha, created_at="2027-01-02T03:17:00Z")
@@ -445,7 +492,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(day4["fs_macos"], "false")
             self.assertEqual(day4["mac_arm64"], "false")
 
-    def test_scheduled_mac_evidence_isolation(self):
+    def test_macos_evidence_isolation(self):
         sha = "d" * 40
         other = "e" * 40
         good_jobs = [
@@ -458,18 +505,35 @@ class PolicyTests(unittest.TestCase):
             make_run(1, sha, path=".github/workflows/ci.yml"),
             make_run(2, sha, event="push"),
             make_run(3, sha, event="pull_request"),
-            make_run(4, sha, event="workflow_dispatch"),
+            make_run(4, sha, event="workflow_run"),
             make_run(5, sha, branch="chore/daily-macos-ci"),
             make_run(6, sha, repo="fork/sightparcel"),
             make_run(7, other),
             make_run(8, sha, status="in_progress"),
+            make_run(9, sha, event="workflow_dispatch", branch="topic"),
+            make_run(10, other, event="workflow_dispatch"),
+            make_run(11, sha, event="workflow_dispatch", repo="fork/sightparcel"),
+            make_run(12, sha, event="workflow_dispatch", status="in_progress"),
+            make_run(13, sha, event="workflow_dispatch", path=".github/workflows/release-check.yml"),
+            make_run(0, sha, event="workflow_dispatch"),
         ]
-        with patch.object(ci, "api_items", side_effect=lambda ep, k: bad_runs if k == "workflow_runs" else good_jobs):
-            self.assertEqual(ci.scheduled_mac_jobs(sha), set())
+        with patch.object(ci, "api_items", side_effect=lambda ep, k: bad_runs if k == "workflow_runs" else
+                          jobs_in_run(int(ep.split("/")[2]), good_jobs)) as api:
+            self.assertEqual(ci.mac_job_evidence(sha), {})
+            api.assert_called_once_with(f"actions/runs?branch=main&head_sha={sha}&per_page=100", "workflow_runs")
+
+        for event in ci.MAC_EVENTS:
+            with patch.object(ci, "api_items", side_effect=lambda ep, k, ev=event:
+                              [make_run(50, sha, event=ev)] if k == "workflow_runs" else jobs_in_run(50, good_jobs)):
+                self.assertEqual(ci.mac_job_evidence(sha), {job: (50, event) for job in ci.MAC_PLATFORMS})
+                with patch.dict(os.environ, GITHUB_RUN_ID="50"):
+                    self.assertEqual(ci.mac_job_evidence(sha), {})
 
         bad_job_sets = [
             [make_plan_job(sha, conclusion="failure"), make_mac_job("mac_x64", sha)],
             [make_plan_job(other), make_mac_job("mac_x64", sha)],
+            [{**make_plan_job(sha), "run_id": 49}, make_mac_job("mac_x64", sha)],
+            [make_plan_job(sha), {**make_mac_job("mac_x64", sha), "run_id": 49}],
             [make_plan_job(sha), make_skipped_job("mac_x64", sha)],
             [make_plan_job(sha), make_mac_job("mac_x64", sha, conclusion="skipped")],
             [make_plan_job(sha), make_mac_job("mac_x64", other)],
@@ -482,11 +546,12 @@ class PolicyTests(unittest.TestCase):
             [make_plan_job(sha), make_mac_job("mac_x64", sha, step_name="Other step")],
             [make_plan_job(sha), make_mac_job("mac_x64", sha, name="mac_x64")],
         ]
-        run_ok = [make_run(50, sha)]
-        for bad_jobs in bad_job_sets:
-            with patch.object(ci, "api_items",
-                              side_effect=lambda ep, k, bj=bad_jobs: run_ok if k == "workflow_runs" else bj):
-                self.assertEqual(ci.scheduled_mac_jobs(sha), set())
+        for event in ci.MAC_EVENTS:
+            run_ok = [make_run(50, sha, event=event)]
+            for bad_jobs in bad_job_sets:
+                with patch.object(ci, "api_items",
+                                  side_effect=lambda ep, k, bj=bad_jobs: run_ok if k == "workflow_runs" else jobs_in_run(50, bj)):
+                    self.assertEqual(ci.mac_job_evidence(sha), {})
 
         for raw in ("[]", "{}", '[{"total_count": 2, "jobs": [{}]}]',
                     '[{"total_count": true, "jobs": [{}]}]', '[{"total_count": 1, "jobs": ["bad"]}]'):
