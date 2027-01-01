@@ -132,6 +132,9 @@ final class PinPanel: NSPanel {
         viewContent.shared = image
         viewContent.snapshot = snapshot
         contentView = viewContent
+        setAccessibilityLabel(L10n.pinAccessibilityWindow)
+        viewContent.setAccessibilityRole(.image)
+        viewContent.setAccessibilityLabel(L10n.pinAccessibilityWindow)
         alphaValue = CGFloat(snapshot.opacity) / 255.0
         NotificationCenter.default.addObserver(
             self, selector: #selector(backingPropertiesChanged),
@@ -272,18 +275,22 @@ final class PinPanel: NSPanel {
 
     override func rightMouseDown(with event: NSEvent) {
         let menu = NSMenu()
-        func add(_ title: String, _ action: Selector, _ key: String = "") {
+        func add(_ title: String, _ icon: ActionIcon?, _ action: Selector, _ key: String = "", mods: NSEvent.ModifierFlags = [.command]) {
             let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
             item.target = self
+            item.keyEquivalentModifierMask = key.isEmpty ? [] : mods
+            if let icon {
+                item.image = icon.image(pointSize: 12.5, description: title)
+            }
         }
-        add("Copy PNG", #selector(menuCopy), "c")
-        add("Save PNG…", #selector(menuSave), "s")
-        add("Re-edit…", #selector(menuReedit), "e")
-        add("Duplicate View", #selector(menuDuplicate), "d")
-        add("Reset 1:1", #selector(menuReset), "0")
-        add("Hide Pin", #selector(menuHide), "h")
+        add(L10n.pinMenuCopyPng, .copy, #selector(menuCopy), "c")
+        add(L10n.pinMenuSavePng, .savePng, #selector(menuSave), "s")
+        add(L10n.pinMenuReedit, .annotate, #selector(menuReedit), "e", mods: [])
+        add(L10n.pinMenuDuplicate, .pin, #selector(menuDuplicate), "d")
+        add(L10n.pinMenuReset, nil, #selector(menuReset), "0", mods: [])
+        add(L10n.pinMenuHide, nil, #selector(menuHide), "h", mods: [])
         menu.addItem(.separator())
-        add("Close Pin", #selector(menuClose), "w")
+        add(L10n.pinMenuClose, .cancel, #selector(menuClose), "w")
         NSMenu.popUpContextMenu(menu, with: event, for: viewContent)
     }
 
@@ -400,7 +407,7 @@ final class PinManager {
                 let panel = PinPanel(snapshot: snap, image: img, backingScale: backingScale, manager: self)
                 self.panels[snap.pinId] = panel
                 self.onCountChanged()
-                self.onStatus("Pinned (\(self.panels.count) open)")
+                self.onStatus(L10n.pinStatusOpen(self.panels.count))
                 completion?(.success(snap))
             } catch {
                 self.onError(error)
@@ -419,7 +426,7 @@ final class PinManager {
             panels[snapshot.pinId] = PinPanel(snapshot: snapshot, image: img, backingScale: backingScale, manager: self)
         }
         onCountChanged()
-        onStatus(replaced ? "Updated pin" : "Pinned (\(panels.count) open)")
+        onStatus(replaced ? L10n.pinStatusUpdated : L10n.pinStatusOpen(panels.count))
     }
 
     // Explicit user-triggered clipboard pin only. Never polled automatically.
@@ -471,7 +478,7 @@ final class PinManager {
                 let panel = PinPanel(snapshot: snap, image: img, backingScale: scale, manager: self)
                 self.panels[snap.pinId] = panel
                 self.onCountChanged()
-                self.onStatus("Pinned from clipboard (\(self.panels.count) open)")
+                self.onStatus(L10n.pinStatusFromClipboard(self.panels.count))
                 completion?(.success(snap))
             } catch {
                 self.onError(error)
@@ -536,7 +543,7 @@ final class PinManager {
                 let panel = PinPanel(snapshot: snap, image: img, backingScale: scale, manager: self)
                 self.panels[snap.pinId] = panel
                 self.onCountChanged()
-                self.onStatus("Duplicated pin (\(self.panels.count) open)")
+                self.onStatus(L10n.pinStatusDuplicated(self.panels.count))
                 completion?(.success(snap))
             } catch {
                 self.onError(error)
@@ -636,7 +643,7 @@ final class PinManager {
                 let (ticket, png) = try result.get()
                 defer { self.worker.enqueue({ try $0.end(ticket) }) { _ in } }
                 try Clipboard.publish(png, ticket: ticket)
-                self.onStatus("Copied pin PNG")
+                self.onStatus(L10n.pinStatusCopied)
                 completion?(.success(NSPasteboard.general.changeCount))
             } catch {
                 self.onError(error)
@@ -657,7 +664,7 @@ final class PinManager {
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "Pin.png"
         panel.canCreateDirectories = false
-        panel.message = "Save pin pixels at original source resolution. Existing files will not be replaced."
+        panel.message = L10n.pinSaveMessage
         picker = panel
         panel.begin { [weak self, weak panel] response in
             guard let self, let panel, self.picker === panel else { return }
@@ -678,7 +685,7 @@ final class PinManager {
             guard let self else { return }
             do {
                 try result.get()
-                self.onStatus("Saved pin PNG")
+                self.onStatus(L10n.pinStatusSaved)
                 completion?(.success(()))
             } catch {
                 self.onError(error)
@@ -696,7 +703,7 @@ final class PinManager {
             guard let self else { return }
             switch result {
             case .success:
-                self.onStatus(self.panels.isEmpty ? "Ready" : "Pins (\(self.panels.count) open)")
+                self.onStatus(self.panels.isEmpty ? L10n.statusReady : L10n.pinStatusOpen(self.panels.count))
                 completion?(.success(()))
             case .failure(let err):
                 self.onError(err)
@@ -712,7 +719,7 @@ final class PinManager {
             guard let self else { return }
             switch result {
             case .success:
-                self.onStatus("Ready")
+                self.onStatus(L10n.statusReady)
                 completion?(.success(()))
             case .failure(let err):
                 self.onError(err)

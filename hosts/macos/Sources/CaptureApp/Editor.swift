@@ -7,6 +7,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private let next: () -> (UInt64, UInt64)?
     private let finished: (Error?) -> Void
     var onPinned: ((PinSnapshot, SharedPinImage, Bool) -> Void)?
+    var onEditedChanged: ((Bool) -> Void)?
     private(set) var replacePinId: UInt64?
     private var active: Ticket?
     private var cancelled = false
@@ -23,40 +24,78 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     #endif
 
     let canvas = EditorCanvas()
-    let tools = NSSegmentedControl(labels: ["Rectangle", "Line", "Arrow", "Pen"],
-                                   trackingMode: .selectOne, target: nil, action: nil)
     let layers = NSPopUpButton()
-    private let widths = NSPopUpButton()
-    private let colors = NSPopUpButton()
-    private let palette: [(String, UInt32)] = [
-        ("Coral", 0xff453aff), ("Blue", 0x007affff), ("Green", 0x20b86bff),
-        ("Gold", 0xffcc00ff), ("White", 0xffffffff), ("Black", 0x16161aff)
+
+    private let paletteValues: [UInt32] = [
+        0xff453aff, 0x007affff, 0x20b86bff, 0xffcc00ff, 0xffffffff, 0x16161aff
     ]
-    private let undoButton = NSButton()
-    private let redoButton = NSButton()
-    private let removeButton = NSButton()
-    private let pinButton = NSButton()
+    private var toolButtons: [ToolbarActionButton] = []
+    private(set) var selectedToolIndex: Int = 2
+    let colorSwatchBar: ColorSwatchBar
+    let strokeWidthBar: StrokeWidthBar
+    private let removeButton: ToolbarActionButton
+    private let undoButton: ToolbarActionButton
+    private let redoButton: ToolbarActionButton
+    private let pinButton: ToolbarActionButton
+    private let saveEditableButton: ToolbarActionButton
+    private let reviewShareButton: ToolbarActionButton
+    private let exportPngButton: ToolbarActionButton
+    private let copyImageButton: ToolbarActionButton
+    private let backButton: ToolbarActionButton
+    private let saveShareButton: ToolbarActionButton
+    private let stopButton: ToolbarActionButton
+    private let retryButton: ToolbarActionButton
     private let options = NSStackView()
     private let actions = NSStackView()
     private let review = NSStackView()
-    private let stopButton = NSButton()
-    private let retryButton = NSButton()
+    private let reviewPrompt = NSTextField(labelWithString: "")
     private let status = NSTextField(labelWithString: "")
     private let sizeLabel = NSTextField(labelWithString: "")
+
+    var selectedColorIndex: Int { colorSwatchBar.selectedIndex }
+    var selectedWidthIndex: Int { strokeWidthBar.selectedIndex }
+    var undoButtonFrame: CGRect { undoButton.frame }
+    var redoButtonFrame: CGRect { redoButton.frame }
+    var isUndoEnabled: Bool { undoButton.isEnabled }
+    var isRedoEnabled: Bool { redoButton.isEnabled }
+    var toolButtonsForTest: [ToolbarActionButton] { toolButtons }
+
+    override var isDocumentEdited: Bool {
+        didSet { onEditedChanged?(isDocumentEdited) }
+    }
 
     init(worker: CaptureWorker, next: @escaping () -> (UInt64, UInt64)?,
          finished: @escaping (Error?) -> Void) {
         self.worker = worker
         self.next = next
         self.finished = finished
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 660),
+
+        let names = L10n.colorNames
+        let entries = zip(names, paletteValues).map { ColorSwatchBar.Entry(name: $0.0, rgba: $0.1) }
+        colorSwatchBar = ColorSwatchBar(entries: entries, selected: 0)
+        strokeWidthBar = StrokeWidthBar(selected: 1)
+
+        removeButton = ToolbarActionButton(id: "editor.delete", icon: .delete, title: L10n.actionDelete, target: nil, action: nil)
+        undoButton = ToolbarActionButton(id: "editor.undo", icon: .undo, title: L10n.actionUndo, shortcut: "⌘Z", target: nil, action: nil)
+        redoButton = ToolbarActionButton(id: "editor.redo", icon: .redo, title: L10n.actionRedo, shortcut: "⇧⌘Z", target: nil, action: nil)
+        pinButton = ToolbarActionButton(id: "editor.pin", icon: .pin, title: L10n.actionPin, showTitle: true, shortcut: "⌘P", target: nil, action: nil)
+        saveEditableButton = ToolbarActionButton(id: "editor.saveEditable", icon: .editableCopy, title: L10n.editorSaveEditable, showTitle: true, shortcut: "⌘S", target: nil, action: nil)
+        reviewShareButton = ToolbarActionButton(id: "editor.reviewShare", icon: .reviewShare, title: L10n.editorReviewShare, showTitle: true, target: nil, action: nil)
+        exportPngButton = ToolbarActionButton(id: "editor.exportPng", icon: .savePng, title: L10n.editorExportPng, showTitle: true, shortcut: "⇧⌘S", target: nil, action: nil)
+        copyImageButton = ToolbarActionButton(id: "editor.copy", icon: .copy, title: L10n.editorCopyImage, showTitle: true, shortcut: "⌘C", role: .primaryCopy, target: nil, action: nil)
+        backButton = ToolbarActionButton(id: "editor.back", icon: .undo, title: L10n.editorBack, showTitle: true, shortcut: "Esc", target: nil, action: nil)
+        saveShareButton = ToolbarActionButton(id: "editor.saveShare", icon: .savePng, title: L10n.editorSaveShare, showTitle: true, role: .primaryCopy, target: nil, action: nil)
+        stopButton = ToolbarActionButton(id: "editor.cancelWork", icon: .cancel, title: L10n.actionCancelShort, showTitle: true, shortcut: "Esc", role: .cancelAction, target: nil, action: nil)
+        retryButton = ToolbarActionButton(id: "editor.refresh", icon: .redo, title: L10n.editorRefresh, showTitle: true, target: nil, action: nil)
+
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 1060, height: 680),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
                    backing: .buffered, defer: false)
-        title = "SightParcel  ·  Annotate"
+        title = L10n.editorTitle
         colorSpace = .sRGB
         isReleasedWhenClosed = false
         delegate = self
-        contentMinSize = NSSize(width: 900, height: 380)
+        contentMinSize = NSSize(width: 920, height: 400)
         configure()
         center()
         makeKeyAndOrderFront(nil)
@@ -64,63 +103,84 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     }
 
     private func configure() {
-        func button(_ b: NSButton, _ name: String, _ action: Selector) -> NSButton {
-            b.bezelStyle = .rounded
-            b.title = name
+        func wire(_ b: ToolbarActionButton, _ action: Selector) -> ToolbarActionButton {
             b.target = self
             b.action = action
             return b
         }
         func row(_ stack: NSStackView, _ views: [NSView]) {
             stack.orientation = .horizontal
-            stack.spacing = 8
+            stack.alignment = .centerY
+            stack.spacing = 6
             stack.edgeInsets = NSEdgeInsets(top: 7, left: 14, bottom: 7, right: 14)
             for view in views { stack.addArrangedSubview(view) }
         }
-        for (index, symbol) in ["rectangle", "line.diagonal", "arrow.up.right", "pencil"].enumerated() {
-            let name = tools.label(forSegment: index) ?? ""
-            tools.setToolTip("\(name)  ·  \(index + 1)", forSegment: index)
-            tools.setImage(NSImage(systemSymbolName: symbol, accessibilityDescription: name), forSegment: index)
-            tools.setLabel("", forSegment: index)
-            tools.setWidth(36, forSegment: index)
+
+        let toolSpecs: [(String, ActionIcon, String, String)] = [
+            ("editor.tool.rect", .toolRect, L10n.toolRectangle, "1"),
+            ("editor.tool.line", .toolLine, L10n.toolLine, "2"),
+            ("editor.tool.arrow", .toolArrow, L10n.toolArrow, "3"),
+            ("editor.tool.pen", .toolPen, L10n.toolPen, "4"),
+        ]
+        toolButtons = toolSpecs.enumerated().map { idx, spec in
+            let btn = ToolbarActionButton(
+                id: spec.0,
+                icon: spec.1,
+                title: spec.2,
+                shortcut: spec.3,
+                role: .toolToggle(selected: idx == selectedToolIndex),
+                target: self,
+                action: #selector(toolButtonClicked(_:))
+            )
+            btn.tag = idx
+            return btn
         }
-        tools.target = self
-        tools.action = #selector(pickTool)
-        tools.selectedSegment = 2
-        layers.addItem(withTitle: "New annotation")
-        layers.widthAnchor.constraint(equalToConstant: 172).isActive = true
+        canvas.tool = UInt32(selectedToolIndex + 1)
+
+        layers.addItem(withTitle: L10n.editorNewAnnotation)
+        layers.widthAnchor.constraint(equalToConstant: 158).isActive = true
         layers.target = self
         layers.action = #selector(pickLayer)
-        layers.toolTip = "Choose a visible layer to redraw it in place"
-        widths.addItems(withTitles: ["1 px", "3 px", "6 px", "12 px"])
-        widths.selectItem(at: 1)
-        for (name, value) in palette {
-            colors.addItem(withTitle: name)
-            colors.lastItem?.image = NSImage(size: NSSize(width: 14, height: 14), flipped: false) { rect in
-                NSColor(srgbRed: CGFloat(value >> 24)/255, green: CGFloat((value >> 16) & 255)/255,
-                        blue: CGFloat((value >> 8) & 255)/255, alpha: 1).setFill()
-                NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1)).fill()
-                return true
-            }
-        }
-        row(options, [tools, colors, widths, layers, button(removeButton, "Delete", #selector(removeLayer)),
-                      button(undoButton, "Undo", #selector(undoEdit)),
-                      button(redoButton, "Redo", #selector(redoEdit))])
-        row(actions, [button(pinButton, "Pin", #selector(pinImage)),
-                      button(NSButton(), "Save Editable Copy…", #selector(saveEditable)),
-                      button(NSButton(), "Review Share…", #selector(reviewShare)),
-                      button(NSButton(), "Export PNG…", #selector(saveImage)),
-                      button(NSButton(), "Copy Image", #selector(copyImage))])
-        row(review, [NSTextField(labelWithString: "Check all visible pixels. A flat copy will be saved locally."),
-                     button(NSButton(), "Back", #selector(back)),
-                     button(NSButton(), "Save Share…", #selector(saveShare))])
+        layers.toolTip = L10n.editorLayersTooltip
+        layers.setAccessibilityLabel(L10n.editorNewAnnotation)
+
+        // Grouped top bar: [Tools 1-4] | [Color Swatches + Stroke Widths] | [Layers + Delete] | [Undo + Redo]
+        var topItems: [NSView] = []
+        topItems.append(contentsOf: toolButtons)
+        topItems.append(ToolbarDividerView())
+        topItems.append(colorSwatchBar)
+        topItems.append(strokeWidthBar)
+        topItems.append(ToolbarDividerView())
+        topItems.append(layers)
+        topItems.append(wire(removeButton, #selector(removeLayer)))
+        topItems.append(ToolbarDividerView())
+        topItems.append(wire(undoButton, #selector(undoEdit)))
+        topItems.append(wire(redoButton, #selector(redoEdit)))
+        row(options, topItems)
+
+        // Grouped output bar: [Pin + Save Editable + Review Share] | [Export PNG + Primary Copy]
+        row(actions, [
+            wire(pinButton, #selector(pinImage)),
+            wire(saveEditableButton, #selector(saveEditable)),
+            wire(reviewShareButton, #selector(reviewShare)),
+            ToolbarDividerView(),
+            wire(exportPngButton, #selector(saveImage)),
+            wire(copyImageButton, #selector(copyImage)),
+        ])
+
+        reviewPrompt.stringValue = L10n.editorShareBanner
+        row(review, [
+            reviewPrompt,
+            wire(backButton, #selector(back)),
+            wire(saveShareButton, #selector(saveShare)),
+        ])
+
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         status.textColor = .secondaryLabelColor
         sizeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         let footer = NSStackView()
-        row(footer, [sizeLabel, status, button(stopButton, "Cancel", #selector(escape)),
-                     button(retryButton, "Refresh", #selector(retry))])
+        row(footer, [sizeLabel, status, wire(stopButton, #selector(escape)), wire(retryButton, #selector(retry))])
         let root = NSStackView(views: [options, canvas, review, actions, footer])
         root.orientation = .vertical
         root.spacing = 0
@@ -130,13 +190,21 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         canvas.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         footer.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         canvas.commit = { [weak self] points in self?.draw(points) }
-        canvas.overflow = { [weak self] in self?.message("Stroke too long. Try a shorter stroke.") }
+        canvas.overflow = { [weak self] in self?.message(L10n.editorStrokeOverflow) }
         controls()
     }
 
     private func message(_ text: String) {
         status.stringValue = text
         status.toolTip = text
+    }
+
+    private func updateToolVisuals() {
+        for (i, btn) in toolButtons.enumerated() {
+            let selected = (i == selectedToolIndex)
+            btn.buttonRole = .toolToggle(selected: selected)
+            btn.applyContent(title: L10n.toolName(i + 1), shortcut: "\(i + 1)")
+        }
     }
 
     private func controls() {
@@ -149,31 +217,68 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         retryButton.isHidden = !idle || snapshot != nil
         canvas.enabled = editing
         invalidateCursorRects(for: canvas)
+
         for row in [options, actions, review] {
             for case let control as NSControl in row.arrangedSubviews {
                 control.isEnabled = row === review ? idle : editing
             }
         }
-        removeButton.isEnabled = editing && layers.indexOfSelectedItem > 0
-        undoButton.isEnabled = editing && undoCount > 0
-        redoButton.isEnabled = editing && redoCount > 0
+        colorSwatchBar.isControlEnabled = editing
+        strokeWidthBar.isControlEnabled = editing
+        layers.isEnabled = editing
+
+        let canRemove = editing && layers.indexOfSelectedItem > 0
+        removeButton.isEnabled = canRemove
+        removeButton.applyContent(
+            title: L10n.actionDelete,
+            reason: canRemove ? nil : L10n.reasonNoSelectedLayer
+        )
+
+        let canUndo = editing && undoCount > 0
+        undoButton.isEnabled = canUndo
+        undoButton.applyContent(
+            title: L10n.actionUndo,
+            shortcut: "⌘Z",
+            reason: canUndo ? nil : L10n.reasonNoUndoHistory
+        )
+
+        let canRedo = editing && redoCount > 0
+        redoButton.isEnabled = canRedo
+        redoButton.applyContent(
+            title: L10n.actionRedo,
+            shortcut: "⇧⌘Z",
+            reason: canRedo ? nil : L10n.reasonNoRedoHistory
+        )
+        updateToolVisuals()
+    }
+
+    @objc private func toolButtonClicked(_ sender: NSButton) {
+        selectTool(sender.tag)
+    }
+
+    func selectTool(_ index: Int) {
+        guard (0..<toolButtons.count).contains(index) else { return }
+        selectedToolIndex = index
+        pickTool()
     }
 
     @objc func pickTool() {
         canvas.abortDrag()
         layers.selectItem(at: 0)
-        canvas.tool = UInt32(tools.selectedSegment + 1)
-        message("Drag to draw  ·  1–4 tools  ·  ⌘Z undo  ·  ⇧⌘Z redo")
+        canvas.tool = UInt32(selectedToolIndex + 1)
+        message(L10n.editorHintDraw)
         controls()
     }
 
     @objc func pickLayer() {
         canvas.abortDrag()
         if let item = layers.selectedItem, layers.indexOfSelectedItem > 0, let snapshot {
-            tools.selectedSegment = Int(snapshot.layers[item.tag]) - 1
-            message("Drag to replace \(item.title) using the selected color and width.")
-        } else { message("Drag to add a new annotation.") }
-        canvas.tool = UInt32(tools.selectedSegment + 1)
+            selectedToolIndex = max(0, min(toolButtons.count - 1, Int(snapshot.layers[item.tag]) - 1))
+            message(L10n.editorHintReplaceLayer(item.title))
+        } else {
+            message(L10n.editorHintAddLayer)
+        }
+        canvas.tool = UInt32(selectedToolIndex + 1)
         controls()
     }
 
@@ -181,17 +286,16 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         try canvas.show(frame)
         snapshot = frame
         sizeLabel.stringValue = "\(frame.size.width) × \(frame.size.height) px"
-            + (frame.assumedSRGB ? "  ·  Assuming sRGB, colors may differ" : "")
-        let names = ["", "Rectangle", "Line", "Arrow", "Pen"]
+            + (frame.assumedSRGB ? L10n.editorAssumedSrgbSuffix : "")
         layers.removeAllItems()
-        layers.addItem(withTitle: "New annotation")
-        for (i, kind) in frame.layers.enumerated() where kind > 0 && kind < names.count {
-            layers.addItem(withTitle: "\(names[Int(kind)]) #\(i+1)")
+        layers.addItem(withTitle: L10n.editorNewAnnotation)
+        for (i, kind) in frame.layers.enumerated() where kind >= 1 && kind <= 4 {
+            layers.addItem(withTitle: "\(L10n.toolName(Int(kind))) #\(i + 1)")
             layers.lastItem?.tag = i
         }
         layers.selectItem(at: 0)
         isDocumentEdited = frame.version != saved
-        message("Drag to draw  ·  1–4 tools  ·  ⌘Z undo  ·  ⇧⌘Z redo")
+        message(L10n.editorHintDraw)
     }
 
     // Creation and retirement stay on the worker. Deliver the ticket to
@@ -201,7 +305,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         guard !working, !closing else { return }
         cancelled = false
         working = true
-        message("Working…  ·  Esc to cancel")
+        message(L10n.editorWorking)
         controls()
         func complete(_ result: Result<T, Error>, _ ticket: Ticket?) {
             if !closing { done(result, ticket) }
@@ -241,7 +345,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
 
     func open(_ url: URL) {
         replacePinId = nil
-        pinButton.title = "Pin"
+        pinButton.applyContent(title: L10n.actionPin, shortcut: "⌘P")
         run(nil, { bridge, t in
             try bridge.openDocument(t, url)
             return try bridge.preview(t)
@@ -250,7 +354,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
 
     func startFromPin(_ pinId: UInt64, closePin: Bool) {
         replacePinId = closePin ? nil : pinId
-        pinButton.title = closePin ? "Pin" : "Update Pin"
+        pinButton.applyContent(title: closePin ? L10n.actionPin : L10n.actionUpdatePin, shortcut: "⌘P")
         run(nil, { bridge, t in
             try bridge.reeditPin(t, pinId: pinId, closePin: closePin)
             return try bridge.preview(t)
@@ -275,7 +379,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
                 self.saved = snapshot.version
                 self.isDocumentEdited = false
                 self.onPinned?(snap, image, replaceId != 0)
-                self.message(replaceId != 0 ? "Updated floating pin" : "Pinned selection")
+                self.message(replaceId != 0 ? L10n.editorUpdatedPinStatus : L10n.editorPinnedStatus)
                 completion?(.success(snap))
             } catch {
                 self.message(error.localizedDescription)
@@ -290,7 +394,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
             message(error.localizedDescription)
             if snapshot == nil {
                 // No editable state has been presented yet.
-                retryButton.title = "Close"
+                retryButton.applyContent(title: L10n.editorClose)
                 retryButton.action = #selector(escape)
             }
         }
@@ -305,8 +409,9 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
 
     private func draw(_ points: [CapturePoint]) {
         let index = layers.indexOfSelectedItem == 0 ? UInt32.max : UInt32(layers.selectedTag())
-        change(Drawing(command: canvas.tool, index: index, rgba: palette[colors.indexOfSelectedItem].1,
-                       width16: [16,48,96,192][widths.indexOfSelectedItem], points: points))
+        let rgba = paletteValues[colorSwatchBar.selectedIndex]
+        change(Drawing(command: canvas.tool, index: index, rgba: rgba,
+                       width16: strokeWidthBar.selectedWidth16, points: points))
     }
 
     private func change(_ drawing: Drawing) {
@@ -323,7 +428,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
                 switch Int(drawing.command) {
                 case SP_UNDO: self.undoCount -= 1; self.redoCount += 1
                 case SP_REDO: self.undoCount += 1; self.redoCount -= 1
-                default: self.undoCount = min(256, self.undoCount+1); self.redoCount = 0
+                default: self.undoCount = min(256, self.undoCount + 1); self.redoCount = 0
                 }
                 self.snapshot = nil
                 self.isDocumentEdited = true
@@ -343,14 +448,14 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     @objc func reviewShare() {
         guard canvas.enabled, snapshot != nil else { return }
         reviewing = true
-        title = "SightParcel  ·  Share Preview"
-        message("Review this image before saving. No file is sent.")
+        title = L10n.editorTitleShare
+        message(L10n.editorShareStatus)
         controls()
     }
 
     @objc private func back() {
         reviewing = false
-        title = "SightParcel  ·  Annotate"
+        title = L10n.editorTitle
         pickTool()
     }
 
@@ -367,10 +472,10 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         panel.isExtensionHidden = false
         panel.nameFieldStringValue = kind == .png ? "Selection.png" : (reviewing ? "Share.capart" : "Selection.capart")
         if kind == .png { panel.allowedContentTypes = [.png] }
-        panel.prompt = kind == .editable ? "Save Editable Copy" : "Save"
+        panel.prompt = kind == .editable ? L10n.editorSaveEditablePrompt : L10n.editorSavePrompt
         panel.message = kind == .editable
-            ? "Save Editable Copy retains the selection before cropping, hidden annotations and any existing local recognition data. 保存可编辑副本会保留裁剪前选区、隐藏标注及已有的本地识别信息。 Choose a new local .capart name."
-            : "Use a new local \(kind == .png ? ".png" : ".capart") name. Existing items cannot be replaced."
+            ? L10n.editorSaveEditableMessage
+            : L10n.editorSaveNewMessage(ext: kind == .png ? ".png" : ".capart")
         controls()
         panel.beginSheetModal(for: self) { [weak self, weak panel] response in
             guard let self, let panel, self.picker === panel else { return }
@@ -405,7 +510,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
                     self.isDocumentEdited = false
                 }
                 if self.reviewing { self.back() }
-                self.message(kind == .copy ? "Image copied" : "Saved a new local copy")
+                self.message(kind == .copy ? L10n.editorCopiedStatus : L10n.editorSavedStatus)
             } catch { self.message(error.localizedDescription) }
         }
     }
@@ -418,8 +523,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         if flags == .command, key == "w" { performClose(nil); return true }
         guard canvas.enabled else { return super.performKeyEquivalent(with: event) }
         if flags.isEmpty, let key, let n = Int(key), (1...4).contains(n) {
-            tools.selectedSegment = n-1
-            pickTool()
+            selectTool(n - 1)
             return true
         }
         if flags == [.command, .shift], key == "z" { redoEdit(); return true }
@@ -452,10 +556,10 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         guard picker == nil else { picker?.cancel(nil); return false }
         guard isDocumentEdited else { return true }
         let alert = NSAlert()
-        alert.messageText = "Discard unsaved annotations?"
-        alert.informativeText = "Save an editable copy to keep the layers."
-        alert.addButton(withTitle: "Keep Editing")
-        alert.addButton(withTitle: "Discard")
+        alert.messageText = L10n.editorDiscardTitle
+        alert.informativeText = L10n.editorDiscardMessage
+        alert.addButton(withTitle: L10n.editorKeepEditing)
+        alert.addButton(withTitle: L10n.editorDiscard)
         return alert.runModal() == .alertSecondButtonReturn
     }
 

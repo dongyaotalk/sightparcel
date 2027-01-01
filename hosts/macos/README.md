@@ -103,3 +103,7 @@ The test-only executable is `Device/SightParcel-DeviceTest.app/Contents/MacOS/Si
 ### UX01 verification mode
 
 With the same opt-in `SIGHTPARCEL_DEVICE_TESTS=1` build, pass `--device-test ux01-fixture <folder>` (zero Screen Recording permission required, private pasteboard only) to exercise a real AppKit `Overlay` on a synthetic `2560 × 1440` `2×` frame (`R` restore, `+1 px` arrow nudge, `434 × 296 px · 217 × 148 pt` pill, circular top-right Pin click, Rust PNG save `ux01-fixture.png`, private pasteboard PNG parity, floating `PinPanel` creation, and teardown back to `budget 0`). See [acceptance](../../docs/development/acceptance.md#ux01-macos-selection-controls-quick-pin-and-scroll-precheck).
+
+### UX02 verification mode
+
+With the same opt-in test build, pass `--device-test ux02-fixture <folder>` to exercise the native status menu and adaptive selection toolbar using a synthetic `2560 × 1440` sRGB frame. The fixture checks Simplified Chinese and English menu state, light and dark toolbar surfaces, disabled Undo, Cancel and Copy roles, PNG save and private-pasteboard parity. It needs no Screen Recording permission and returns the Rust buffer ledger to zero. See [acceptance](../../docs/development/acceptance.md#ux02-macos-status-menu-adaptive-toolbar-localization-and-accessibility).

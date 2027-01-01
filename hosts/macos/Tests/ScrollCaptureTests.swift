@@ -86,18 +86,33 @@ func scrollCaptureTests() throws {
     let tooLarge = ScrollControlPanel.placement(for: screen, within: screen)
     precondition(tooLarge == nil)
 
-    // UX01: Verify explicit cancel button wording & unsaved-discard disclosure on ScrollControlPanel.
-    let controlPanel = ScrollControlPanel(
-        selectionScreenRect: selection,
-        screenFrame: screen,
-        onAction: { _ in },
-        onCancel: {}
-    )!
-    precondition(controlPanel.cancelButtonTitle == "取消长截图")
-    precondition(controlPanel.statusText.contains("放弃未保存"))
-    controlPanel.update(frames: 3, width: 640, height: 720, segments: 0, assumed: false)
-    precondition(controlPanel.statusText.contains("放弃未保存"))
-    controlPanel.detach()
+    // UX01 & UX02: Verify explicit cancel button wording & unsaved-discard disclosure in both zh-Hans and en.
+    L10n.withLanguage(.zhHans) {
+        let controlPanel = ScrollControlPanel(
+            selectionScreenRect: selection,
+            screenFrame: screen,
+            onAction: { _ in },
+            onCancel: {}
+        )!
+        precondition(controlPanel.cancelButtonTitle == "取消长截图")
+        precondition(controlPanel.statusText.contains("放弃未保存"))
+        controlPanel.update(frames: 3, width: 640, height: 720, segments: 0, assumed: false)
+        precondition(controlPanel.statusText.contains("放弃未保存"))
+        controlPanel.detach()
+    }
+    L10n.withLanguage(.en) {
+        let controlPanel = ScrollControlPanel(
+            selectionScreenRect: selection,
+            screenFrame: screen,
+            onAction: { _ in },
+            onCancel: {}
+        )!
+        precondition(controlPanel.cancelButtonTitle == "Cancel Scroll")
+        precondition(controlPanel.statusText.lowercased().contains("unsaved"))
+        controlPanel.update(frames: 3, width: 640, height: 720, segments: 0, assumed: false)
+        precondition(controlPanel.statusText.lowercased().contains("unsaved"))
+        controlPanel.detach()
+    }
 
     // UX01 §2.2 C #4: ScrollCapturePrecheck validates minimum size, rotation, and real control-bar room.
     let spec1280 = try DesktopLayout.normalize([

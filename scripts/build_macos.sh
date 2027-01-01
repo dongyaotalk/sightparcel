@@ -88,7 +88,7 @@ link=(-L "$libdir" -lsightparcel_ffi "${native[@]}")
 header=crates/capture-ffi/include/capture_ffi.h
 src=hosts/macos/Sources/CaptureApp
 testdir=hosts/macos/Tests
-shared=("$src/Bridge.swift" "$src/DisplayBridge.swift" "$src/EditorBridge.swift" "$src/EditorCanvas.swift" "$src/Editor.swift" "$src/PinBridge.swift" "$src/Pin.swift" "$src/ScrollBridge.swift" "$src/ScrollCapture.swift" "$src/CaptureWorker.swift" "$src/Coordinates.swift"
+shared=("$src/Localization.swift" "$src/ToolbarControls.swift" "$src/StatusMenu.swift" "$src/Bridge.swift" "$src/DisplayBridge.swift" "$src/EditorBridge.swift" "$src/EditorCanvas.swift" "$src/Editor.swift" "$src/PinBridge.swift" "$src/Pin.swift" "$src/ScrollBridge.swift" "$src/ScrollCapture.swift" "$src/CaptureWorker.swift" "$src/Coordinates.swift"
         "$src/ScreenCapture.swift" "$src/Clipboard.swift")
 ui=("$src/AppDelegate.swift" "$src/Permissions.swift" "$src/Hotkey.swift" "$src/Overlay.swift")
 swift=(xcrun --sdk macosx swiftc -swift-version 5 -j 1 -O -whole-module-optimization -target "$triple" -sdk "$sdk"
@@ -97,7 +97,7 @@ exe="$app/Contents/MacOS/SightParcel"
 "${swift[@]}" "$src/main.swift" "${ui[@]}" "${shared[@]}" "${link[@]}" -o "$exe"
 xcrun --sdk macosx clang -target "$triple" -isysroot "$sdk" -std=c11 -Wall -Wextra -Werror \
     -I crates/capture-ffi/include "$testdir/AbiHarness.c" "${link[@]}" -o "$out/AbiHarness"
-"${swift[@]}" -parse-as-library "${shared[@]}" "$src/Overlay.swift" "$testdir/OverlayTests.swift" "$testdir/BridgeHarness.swift" \
+"${swift[@]}" -parse-as-library "${shared[@]}" "$src/Overlay.swift" "$testdir/OverlayTests.swift" "$testdir/MenuToolbarTests.swift" "$testdir/BridgeHarness.swift" \
     "$testdir/EditorTests.swift" "$testdir/PinTests.swift" "$testdir/CoordinateTests.swift" "$testdir/DisplayTests.swift" "$testdir/ScrollCaptureTests.swift" "$testdir/LifetimeTests.swift" "${link[@]}" -o "$out/BridgeHarness"
 for binary in "$exe" "$out/AbiHarness" "$out/BridgeHarness"; do
   file "$binary"
@@ -134,14 +134,19 @@ import AppKit
 for path in CommandLine.arguments.dropFirst() {
     guard let bundle = Bundle(path: path),
           let name = bundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+          let locs = bundle.object(forInfoDictionaryKey: "CFBundleLocalizations") as? [String],
+          locs == ["en", "zh-Hans"],
           let url = bundle.url(forResource: name, withExtension: nil),
           let icon = NSImage(contentsOf: url), icon.isValid,
           let menuURL = bundle.url(forResource: "SightParcelTemplate", withExtension: "svg"),
           let menu = NSImage(contentsOf: menuURL), menu.isValid,
-          menu.size == NSSize(width: 18, height: 18) else {
-        fatalError("Invalid app icon or menu bar template in \(path)")
+          menu.size == NSSize(width: 18, height: 18),
+          let resDir = bundle.resourceURL,
+          let items = try? FileManager.default.contentsOfDirectory(atPath: resDir.path),
+          items.sorted() == ["SightParcel.icns", "SightParcelTemplate.svg"] else {
+        fatalError("Invalid app icon, localizations or resource inventory in \(path)")
     }
-    print("Verified app icon and menu bar template in \(path)")
+    print("Verified app icon, localizations and resources in \(path)")
 }
 SWIFT
   cargo clippy --locked -p sightparcel-ffi --target "$target" --all-targets -- -D warnings

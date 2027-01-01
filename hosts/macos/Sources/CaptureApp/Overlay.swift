@@ -16,9 +16,21 @@ enum SelectionCursorRole: Equatable {
     case resizeNESW
 }
 
+enum SelectionToolbarDensity: Equatable {
+    case regular
+    case folded
+    case compactDraggable
+}
+
 // Toolbar wrapper that lets buttons handle clicks normally while forwarding
 // background/grip drags directly to SelectionView's non-modal drag state machine.
-private final class SelectionToolbarContainer: NSView {
+private final class SelectionToolbarContainer: AdaptiveSurfaceView {
+    private(set) var actionButtons: [ToolbarActionButton] = []
+
+    func registerButtons(_ buttons: [ToolbarActionButton]) {
+        actionButtons = buttons
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
@@ -156,8 +168,7 @@ final class SelectionView: NSView {
     private var hoveringPin = false
     private var manualToolbarOrigin: CGPoint?
     private var toolbarContainer: SelectionToolbarContainer?
-    private var toolbarCompact = false
-    private var toolbarDraggable = false
+    private(set) var toolbarDensity: SelectionToolbarDensity = .regular
     private var toolbarIncludesPin = false
 
     private(set) var selectedPixels: CGRect?
@@ -166,6 +177,7 @@ final class SelectionView: NSView {
     private(set) var pinButtonFrame: CGRect?
     private(set) var loupeFrame: CGRect?
     private(set) var noticeFrame: CGRect = .zero
+    private(set) var noticeTextDisplayed: String?
     private(set) var scrollNoticeText: String?
 
     var selectedViewRect: CGRect? {
@@ -175,7 +187,51 @@ final class SelectionView: NSView {
 
     var toolbarFrame: CGRect? { toolbarContainer?.frame }
     var toolbarContainsPinButton: Bool { toolbarIncludesPin }
-    var toolbarIsDraggable: Bool { toolbarDraggable }
+    var toolbarIsDraggable: Bool { toolbarDensity == .compactDraggable }
+    var toolbarIsFolded: Bool { toolbarDensity == .folded }
+    var toolbarActionIdentifiers: [String] { toolbarContainer?.actionButtons.map(\.actionIdentifier) ?? [] }
+
+    func toolbarButton(id: String) -> ToolbarActionButton? {
+        toolbarContainer?.actionButtons.first(where: { $0.actionIdentifier == id })
+    }
+
+    func toolbarSurfaceRGBA() -> (CGFloat, CGFloat, CGFloat, CGFloat)? {
+        toolbarContainer?.resolvedSurfaceRGBA()
+    }
+
+    func focusOrderControls() -> [NSView] {
+        var list: [NSView] = [self]
+        if let buttons = toolbarContainer?.actionButtons {
+            list.append(contentsOf: buttons.filter(\.isEnabled))
+        }
+        return list
+    }
+
+    func moreColorMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let assumed = frozen?.assumedSRGB ?? true
+        if assumed {
+            let reason = NSMenuItem(title: L10n.reasonAssumedSrgbColorDisabled, action: nil, keyEquivalent: "")
+            reason.isEnabled = false
+            menu.addItem(reason)
+        }
+        let hex = NSMenuItem(title: L10n.actionCopyHex, action: #selector(copyHexColor), keyEquivalent: "c")
+        hex.target = self
+        hex.image = ActionIcon.colorHex.image(pointSize: 12.5, description: L10n.actionCopyHex)
+        hex.isEnabled = !assumed
+        hex.toolTip = L10n.tooltip(L10n.actionCopyHex, shortcut: "C", reason: assumed ? L10n.reasonAssumedSrgbColorDisabled : nil)
+        menu.addItem(hex)
+
+        let rgb = NSMenuItem(title: L10n.actionCopyRgb, action: #selector(copyRgbColor), keyEquivalent: "C")
+        rgb.keyEquivalentModifierMask = [.shift]
+        rgb.target = self
+        rgb.image = ActionIcon.colorRgb.image(pointSize: 12.5, description: L10n.actionCopyRgb)
+        rgb.isEnabled = !assumed
+        rgb.toolTip = L10n.tooltip(L10n.actionCopyRgb, shortcut: "⇧C", reason: assumed ? L10n.reasonAssumedSrgbColorDisabled : nil)
+        menu.addItem(rgb)
+        return menu
+    }
 
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { true }
@@ -313,8 +369,17 @@ final class SelectionView: NSView {
             part.contentsScale = scale
             layer?.addSublayer(part)
         }
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(L10n.accessibilityOverlayCanvas)
         rebuildHUD()
         needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updatePinButtonColors()
+        toolbarContainer?.updateSurfaceColors()
+        toolbarContainer?.actionButtons.forEach { $0.updateAppearanceColors() }
     }
 
     func reset() {
@@ -338,6 +403,7 @@ final class SelectionView: NSView {
         dimensionBadgeFrame = .zero
         dimensionBadgeText = ""
         noticeFrame = .zero
+        noticeTextDisplayed = nil
         scrollNoticeText = nil
         manualToolbarOrigin = nil
         removeToolbar()
@@ -427,7 +493,7 @@ final class SelectionView: NSView {
             }
         }
         if let bar = toolbarContainer, !bar.isHidden, bar.frame.contains(point) {
-            return toolbarDraggable ? .move : .pointing
+            return toolbarIsDraggable ? .move : .pointing
         }
         if let pinRect = pinButtonFrame, pinRect.contains(point) {
             return .pointing
@@ -508,67 +574,187 @@ final class SelectionView: NSView {
     private func removeToolbar() {
         toolbarContainer?.removeFromSuperview()
         toolbarContainer = nil
-        toolbarCompact = false
-        toolbarDraggable = false
+        toolbarDensity = .regular
         toolbarIncludesPin = false
     }
 
     private func installToolbar(
         _ bar: SelectionToolbarContainer,
         frame: CGRect,
-        compact: Bool,
-        draggable: Bool,
+        density: SelectionToolbarDensity,
         includePin: Bool
     ) {
         removeToolbar()
         bar.frame = frame
         addSubview(bar)
+        bar.layoutSubtreeIfNeeded()
         toolbarContainer = bar
-        toolbarCompact = compact
-        toolbarDraggable = draggable
+        toolbarDensity = density
         toolbarIncludesPin = includePin
+        wireFocusChain()
     }
 
-    private func buildToolbarView(compact: Bool, includePin: Bool, draggable: Bool) -> SelectionToolbarContainer {
+    private func wireFocusChain() {
+        let controls = focusOrderControls()
+        guard controls.count > 1 else {
+            nextKeyView = nil
+            return
+        }
+        for i in 0..<controls.count {
+            controls[i].nextKeyView = controls[(i + 1) % controls.count]
+        }
+    }
+
+    private func currentScrollProblem() -> String? {
+        guard let px = selectedPixels else { return nil }
+        if px.width < 64 || px.height < 64 {
+            return L10n.scrollRejectMinSize
+        }
+        return scrollPrecheck?(px)
+    }
+
+    private func buildToolbarView(density: SelectionToolbarDensity, includePin: Bool) -> SelectionToolbarContainer {
         var views = [NSView]()
-        if draggable {
-            let grip = NSTextField(labelWithString: "⠿")
-            grip.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-            grip.textColor = .secondaryLabelColor
-            grip.toolTip = "Drag toolbar · 拖动移开工具栏"
+        var buttons = [ToolbarActionButton]()
+        let compact = (density == .compactDraggable)
+        let folded = (density == .folded || density == .compactDraggable)
+        let assumed = frozen?.assumedSRGB ?? false
+
+        func addButton(_ b: ToolbarActionButton) {
+            views.append(b)
+            buttons.append(b)
+        }
+
+        if compact {
+            let grip = NSImageView(image: ActionIcon.dragGrip.image(pointSize: 12, description: L10n.actionDragToolbar))
+            grip.contentTintColor = .secondaryLabelColor
+            grip.toolTip = L10n.actionDragToolbar
+            grip.setAccessibilityRole(.handle)
+            grip.setAccessibilityLabel(L10n.actionDragToolbar)
+            grip.widthAnchor.constraint(equalToConstant: 14).isActive = true
             views.append(grip)
         }
-        views.append(NSButton(title: compact ? "✕" : "Cancel", target: self, action: #selector(dismiss)))
-        if let px = selectedPixels, px.width >= 64, px.height >= 64 {
-            views.append(NSButton(title: "Scroll", target: self, action: #selector(scrollSelection)))
+
+        // Group 1: Drawing / Annotate entry (full editor until UX03 inline drawing lands).
+        let annotateBtn = ToolbarActionButton(
+            id: "annotate", icon: .annotate, title: L10n.actionAnnotate,
+            shortcut: "E", role: .standard, target: self, action: #selector(editSelection)
+        )
+        addButton(annotateBtn)
+
+        // Group 2: Undo (disabled in place before annotations exist so layout never shifts).
+        views.append(ToolbarDividerView())
+        let undoBtn = ToolbarActionButton(
+            id: "undo", icon: .undo, title: L10n.actionUndo,
+            shortcut: "⌘Z", role: .standard, target: nil, action: nil
+        )
+        undoBtn.isEnabled = false
+        undoBtn.applyContent(title: L10n.actionUndo, shortcut: "⌘Z", reason: L10n.reasonNoInlineUndo)
+        addButton(undoBtn)
+
+        // Group 3: Cancel (distinct spacing, ✕ glyph, auxiliary red tint, explicit accessibility label).
+        let cancelSpacer = NSView(frame: NSRect(x: 0, y: 0, width: compact ? 2 : 4, height: 1))
+        cancelSpacer.widthAnchor.constraint(equalToConstant: compact ? 2 : 4).isActive = true
+        views.append(cancelSpacer)
+        views.append(ToolbarDividerView())
+        let cancelBtn = ToolbarActionButton(
+            id: "cancel", icon: .cancel, title: L10n.actionCancelCapture,
+            shortcut: "Esc", role: .cancelAction, target: self, action: #selector(dismiss)
+        )
+        addButton(cancelBtn)
+
+        // Group 4: Scroll, optional fallback Pin, and foldable low-frequency color sampling.
+        views.append(ToolbarDividerView())
+        let scrollProblem = currentScrollProblem()
+        let scrollBtn = ToolbarActionButton(
+            id: "scroll", icon: .scroll, title: L10n.actionScroll,
+            shortcut: "S", role: scrollProblem == nil ? .standard : .cautionAction,
+            target: self, action: #selector(scrollSelection)
+        )
+        if let scrollProblem {
+            scrollBtn.applyContent(title: L10n.actionScroll, shortcut: "S", reason: scrollProblem)
         }
-        views.append(NSButton(title: "Edit", target: self, action: #selector(editSelection)))
+        addButton(scrollBtn)
+
         if includePin {
-            views.append(NSButton(title: "Pin", target: self, action: #selector(pinSelection)))
+            let pinBtn = ToolbarActionButton(
+                id: "pin", icon: .pin, title: L10n.actionPin,
+                shortcut: "P", role: .standard, target: self, action: #selector(pinSelection)
+            )
+            addButton(pinBtn)
         }
-        if frozen?.assumedSRGB == false {
-            views.append(NSButton(title: compact ? "HEX" : "Copy HEX", target: self, action: #selector(copyHexColor)))
-            views.append(NSButton(title: compact ? "RGB" : "Copy RGB", target: self, action: #selector(copyRgbColor)))
+
+        if folded {
+            if !compact {
+                let moreBtn = ToolbarActionButton(
+                    id: "more", icon: .more, title: L10n.actionMore,
+                    shortcut: nil, role: .standard, target: self, action: #selector(openMoreMenu(_:))
+                )
+                if assumed {
+                    moreBtn.applyContent(title: L10n.actionMore, reason: L10n.reasonAssumedSrgbColorDisabled)
+                }
+                addButton(moreBtn)
+            }
+        } else if assumed {
+            let colorDisabled = ToolbarActionButton(
+                id: "colorDisabled", icon: .colorRgb, title: L10n.actionColorSampling,
+                shortcut: "C / ⇧C", role: .standard, target: nil, action: nil
+            )
+            colorDisabled.isEnabled = false
+            colorDisabled.applyContent(
+                title: L10n.actionColorSampling,
+                shortcut: "C / ⇧C",
+                reason: L10n.reasonAssumedSrgbColorDisabled
+            )
+            addButton(colorDisabled)
+        } else {
+            let hexBtn = ToolbarActionButton(
+                id: "copyHex", icon: .colorHex, title: L10n.actionCopyHex,
+                shortcut: "C", role: .standard, target: self, action: #selector(copyHexColor)
+            )
+            let rgbBtn = ToolbarActionButton(
+                id: "copyRgb", icon: .colorRgb, title: L10n.actionCopyRgb,
+                shortcut: "⇧C", role: .standard, target: self, action: #selector(copyRgbColor)
+            )
+            addButton(hexBtn)
+            addButton(rgbBtn)
         }
-        views.append(NSButton(title: compact ? "Save…" : "Save PNG…", target: self, action: #selector(saveSelection)))
-        views.append(NSButton(title: compact ? "Copy ↵" : "Copy", target: self, action: #selector(copySelection)))
+
+        // Group 5: Output actions (Save PNG + prominent rightmost Copy).
+        views.append(ToolbarDividerView())
+        let saveBtn = ToolbarActionButton(
+            id: "save", icon: .savePng, title: L10n.actionSavePng,
+            shortcut: "⌘S", role: .standard, target: self, action: #selector(saveSelection)
+        )
+        addButton(saveBtn)
+
+        let copyBtn = ToolbarActionButton(
+            id: "copy", icon: .copy, title: L10n.actionCopy,
+            showTitle: !folded, shortcut: "Return", role: .primaryCopy,
+            target: self, action: #selector(copySelection)
+        )
+        addButton(copyBtn)
 
         let stack = NSStackView(views: views)
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = compact ? 4 : 6
+        stack.spacing = compact ? 3 : 5
         stack.edgeInsets = NSEdgeInsets(top: compact ? 4 : 5, left: compact ? 6 : 8,
                                         bottom: compact ? 4 : 5, right: compact ? 6 : 8)
         let size = stack.fittingSize
         let container = SelectionToolbarContainer(frame: CGRect(origin: .zero, size: size))
-        container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor
-        container.layer?.cornerRadius = 10
-        container.layer?.borderWidth = 1
-        container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        container.cornerRadius = 11
+        container.setAccessibilityRole(.toolbar)
+        container.setAccessibilityLabel(L10n.accessibilitySelectionToolbar)
+        container.registerButtons(buttons)
         stack.frame = CGRect(origin: .zero, size: size)
         container.addSubview(stack)
         return container
+    }
+
+    @objc private func openMoreMenu(_ sender: NSButton) {
+        let menu = moreColorMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
     private func clampOrigin(_ origin: CGPoint, size: CGSize, within safe: CGRect) -> CGPoint {
@@ -580,26 +766,64 @@ final class SelectionView: NSView {
         )
     }
 
-    private func outsideToolbarRect(for sel: CGRect, size: CGSize, within safe: CGRect) -> CGRect? {
+    private func verticalOutsideToolbarRect(for sel: CGRect, size: CGSize, within safe: CGRect) -> CGRect? {
         guard size.width <= safe.width, size.height <= safe.height else { return nil }
         let centeredX = clampOrigin(CGPoint(x: sel.midX - size.width / 2, y: 0), size: size, within: safe).x
-        let centeredY = clampOrigin(CGPoint(x: 0, y: sel.midY - size.height / 2), size: size, within: safe).y
         let candidates = [
-            // 1. Below selection centered (matches Fig 2.4-1 default).
+            // 1. Below selection centered (matches Fig 2.4-1 default; clamps horizontally near left/right edges).
             CGRect(x: centeredX, y: floor(sel.minY - size.height - Self.toolbarGap), width: size.width, height: size.height),
             // 2. Above selection centered (flips cleanly when near bottom edge).
             CGRect(x: centeredX, y: ceil(sel.maxY + Self.toolbarGap), width: size.width, height: size.height),
-            // 3. Right outside.
-            CGRect(x: ceil(sel.maxX + Self.toolbarGap), y: centeredY, width: size.width, height: size.height),
-            // 4. Left outside.
-            CGRect(x: floor(sel.minX - size.width - Self.toolbarGap), y: centeredY, width: size.width, height: size.height),
         ]
-        for rect in candidates {
-            if safe.contains(rect) && !rect.intersects(sel) {
-                return rect
-            }
+        for rect in candidates where safe.contains(rect) && !rect.intersects(sel) {
+            return rect
         }
         return nil
+    }
+
+    private func sideOutsideToolbarRect(for sel: CGRect, size: CGSize, within safe: CGRect) -> CGRect? {
+        guard size.width <= safe.width, size.height <= safe.height else { return nil }
+        let centeredY = clampOrigin(CGPoint(x: 0, y: sel.midY - size.height / 2), size: size, within: safe).y
+        let candidates = [
+            CGRect(x: ceil(sel.maxX + Self.toolbarGap), y: centeredY, width: size.width, height: size.height),
+            CGRect(x: floor(sel.minX - size.width - Self.toolbarGap), y: centeredY, width: size.width, height: size.height),
+        ]
+        for rect in candidates where safe.contains(rect) && !rect.intersects(sel) {
+            return rect
+        }
+        return nil
+    }
+
+    private func outsideToolbarRect(for sel: CGRect, size: CGSize, within safe: CGRect) -> CGRect? {
+        verticalOutsideToolbarRect(for: sel, size: size, within: safe)
+            ?? sideOutsideToolbarRect(for: sel, size: size, within: safe)
+    }
+
+    private func updatePinButtonColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let pressed: Bool
+            if case .pressingPin(let inside) = interaction { pressed = inside } else { pressed = false }
+            if pressed {
+                pinControlLayer.backgroundColor = dark
+                    ? CGColor(srgbRed: 0.22, green: 0.42, blue: 0.72, alpha: 0.98)
+                    : CGColor(srgbRed: 0.85, green: 0.92, blue: 1.0, alpha: 0.98)
+            } else if hoveringPin {
+                pinControlLayer.backgroundColor = dark
+                    ? CGColor(srgbRed: 0.22, green: 0.25, blue: 0.30, alpha: 0.98)
+                    : CGColor(srgbRed: 0.93, green: 0.96, blue: 1.0, alpha: 0.98)
+            } else {
+                pinControlLayer.backgroundColor = dark
+                    ? CGColor(srgbRed: 0.16, green: 0.18, blue: 0.22, alpha: 0.96)
+                    : CGColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 0.97)
+            }
+            pinControlLayer.borderColor = dark
+                ? CGColor(gray: 1.0, alpha: 0.22)
+                : CGColor(gray: 0.25, alpha: 0.24)
+            pinIconLayer.fillColor = dark
+                ? CGColor(srgbRed: 0.92, green: 0.94, blue: 0.98, alpha: 1.0)
+                : CGColor(srgbRed: 0.24, green: 0.29, blue: 0.38, alpha: 1.0)
+        }
     }
 
     private func outsidePinRect(for sel: CGRect, within safe: CGRect, avoiding blocked: [CGRect]) -> CGRect? {
@@ -622,17 +846,19 @@ final class SelectionView: NSView {
         return nil
     }
 
-    private func placeDimensionBadge(for sel: CGRect, size: CGSize, within safe: CGRect, avoiding toolbar: CGRect?) -> CGRect {
+    private func placeDimensionBadge(for sel: CGRect, size: CGSize, within safe: CGRect, avoiding blocked: [CGRect]) -> CGRect {
         let leftX = clampOrigin(CGPoint(x: sel.minX, y: 0), size: size, within: safe).x
         var candidates = [
             // Default: above selection, left-aligned (matches Fig 2.4-1).
             CGRect(x: leftX, y: ceil(sel.maxY + Self.badgeGap), width: size.width, height: size.height),
         ]
-        if let bar = toolbar {
+        if let bar = blocked.first {
             // If toolbar flipped above selection, stack badge neatly above toolbar.
             candidates.append(CGRect(x: leftX, y: ceil(bar.maxY + 6), width: size.width, height: size.height))
             // Or place left/right beside toolbar above selection.
             candidates.append(CGRect(x: floor(bar.minX - size.width - 8), y: bar.minY + floor((bar.height - size.height) / 2),
+                                     width: size.width, height: size.height))
+            candidates.append(CGRect(x: ceil(bar.maxX + 8), y: bar.minY + floor((bar.height - size.height) / 2),
                                      width: size.width, height: size.height))
         }
         // Below selection, left-aligned.
@@ -644,7 +870,7 @@ final class SelectionView: NSView {
 
         for rect in candidates {
             guard safe.contains(rect), !rect.intersects(sel) else { continue }
-            if let bar = toolbar, bar.intersects(rect) { continue }
+            if blocked.contains(where: { $0.intersects(rect) }) { continue }
             return rect
         }
         // Full-screen fallback: top-left inset inside selection, avoiding toolbar if overlapping.
@@ -654,7 +880,7 @@ final class SelectionView: NSView {
             width: size.width,
             height: size.height
         )
-        if let bar = toolbar, bar.intersects(fallback) {
+        if let bar = blocked.first, bar.intersects(fallback) {
             fallback.origin.y = max(safe.minY, bar.minY - size.height - 6)
         }
         return fallback
@@ -933,59 +1159,52 @@ final class SelectionView: NSView {
                 let wantFloatingPin = outsidePinRect(for: sel, within: safe, avoiding: []) != nil
                 let includePinInBar = !wantFloatingPin
 
-                // Try standard toolbar outside, then compact toolbar outside, then draggable inside fallback.
-                let stdBar = buildToolbarView(compact: false, includePin: includePinInBar, draggable: false)
+                // Adaptive avoidance cascade (v1.7 §3.4 B):
+                // 1) Regular below centered (horizontally clamped) -> Regular above centered
+                // 2) Folded (low-frequency items in ⋯) below/above -> right/left outside
+                // 3) Compact draggable fallback inside safe frame
                 let chosenBar: SelectionToolbarContainer
                 let chosenRect: CGRect
-                let nextCompact: Bool
-                let nextDraggable: Bool
+                let nextDensity: SelectionToolbarDensity
                 if let manual = manualToolbarOrigin {
-                    nextCompact = toolbarCompact
-                    nextDraggable = toolbarDraggable
-                    let bar = buildToolbarView(compact: nextCompact, includePin: includePinInBar, draggable: nextDraggable)
+                    nextDensity = toolbarDensity
+                    let bar = buildToolbarView(density: nextDensity, includePin: includePinInBar)
                     let clamped = clampOrigin(manual, size: bar.frame.size, within: safe)
                     chosenBar = bar
                     chosenRect = CGRect(origin: clamped, size: bar.frame.size)
-                } else if let r = outsideToolbarRect(for: sel, size: stdBar.frame.size, within: safe) {
-                    chosenBar = stdBar
-                    chosenRect = r
-                    nextCompact = false
-                    nextDraggable = false
                 } else {
-                    let compactBar = buildToolbarView(compact: true, includePin: includePinInBar, draggable: false)
-                    if let r = outsideToolbarRect(for: sel, size: compactBar.frame.size, within: safe) {
-                        chosenBar = compactBar
+                    let regularBar = buildToolbarView(density: .regular, includePin: includePinInBar)
+                    if let r = verticalOutsideToolbarRect(for: sel, size: regularBar.frame.size, within: safe) {
+                        chosenBar = regularBar
                         chosenRect = r
-                        nextCompact = true
-                        nextDraggable = false
+                        nextDensity = .regular
                     } else {
-                        let dragBar = buildToolbarView(compact: true, includePin: includePinInBar, draggable: true)
-                        let origin = clampOrigin(
-                            CGPoint(x: sel.midX - dragBar.frame.width / 2, y: sel.minY + 12),
-                            size: dragBar.frame.size,
-                            within: safe
-                        )
-                        chosenBar = dragBar
-                        chosenRect = CGRect(origin: origin, size: dragBar.frame.size)
-                        nextCompact = true
-                        nextDraggable = true
+                        let foldedBar = buildToolbarView(density: .folded, includePin: includePinInBar)
+                        if let r = outsideToolbarRect(for: sel, size: foldedBar.frame.size, within: safe) {
+                            chosenBar = foldedBar
+                            chosenRect = r
+                            nextDensity = .folded
+                        } else {
+                            let dragBar = buildToolbarView(density: .compactDraggable, includePin: includePinInBar)
+                            let origin = clampOrigin(
+                                CGPoint(x: sel.midX - dragBar.frame.width / 2, y: sel.minY + 12),
+                                size: dragBar.frame.size,
+                                within: safe
+                            )
+                            chosenBar = dragBar
+                            chosenRect = CGRect(origin: origin, size: dragBar.frame.size)
+                            nextDensity = .compactDraggable
+                        }
                     }
                 }
 
-                installToolbar(chosenBar, frame: chosenRect, compact: nextCompact,
-                               draggable: nextDraggable, includePin: includePinInBar)
+                installToolbar(chosenBar, frame: chosenRect, density: nextDensity, includePin: includePinInBar)
 
                 // Finalize floating Pin button position avoiding toolbar.
                 if wantFloatingPin, let pRect = outsidePinRect(for: sel, within: safe, avoiding: [chosenRect]) {
                     pinButtonFrame = pRect
                     pinControlLayer.frame = pRect
-                    let pressed: Bool
-                    if case .pressingPin(let inside) = interaction { pressed = inside } else { pressed = false }
-                    pinControlLayer.backgroundColor = pressed
-                        ? CGColor(srgbRed: 0.85, green: 0.92, blue: 1.0, alpha: 0.98)
-                        : (hoveringPin
-                            ? CGColor(srgbRed: 0.93, green: 0.96, blue: 1.0, alpha: 0.98)
-                            : CGColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 0.96))
+                    updatePinButtonColors()
                     drawPinIcon(in: pRect)
                     pinControlLayer.isHidden = false
                 } else {
@@ -993,17 +1212,24 @@ final class SelectionView: NSView {
                     pinButtonFrame = nil
                     pinControlLayer.isHidden = true
                     if !includePinInBar {
-                        var barWithPin = buildToolbarView(compact: nextCompact, includePin: true, draggable: nextDraggable)
-                        let outside = outsideToolbarRect(for: sel, size: barWithPin.frame.size, within: safe)
-                        let fallbackDraggable = (outside == nil) ? true : nextDraggable
-                        if fallbackDraggable != nextDraggable {
-                            barWithPin = buildToolbarView(compact: nextCompact, includePin: true, draggable: fallbackDraggable)
+                        var fallbackDensity = nextDensity
+                        var barWithPin = buildToolbarView(density: fallbackDensity, includePin: true)
+                        var outside = (fallbackDensity == .regular)
+                            ? verticalOutsideToolbarRect(for: sel, size: barWithPin.frame.size, within: safe)
+                            : outsideToolbarRect(for: sel, size: barWithPin.frame.size, within: safe)
+                        if outside == nil && fallbackDensity == .regular {
+                            fallbackDensity = .folded
+                            barWithPin = buildToolbarView(density: .folded, includePin: true)
+                            outside = outsideToolbarRect(for: sel, size: barWithPin.frame.size, within: safe)
+                        }
+                        if outside == nil {
+                            fallbackDensity = .compactDraggable
+                            barWithPin = buildToolbarView(density: .compactDraggable, includePin: true)
                         }
                         let rect = outside
                             ?? CGRect(origin: clampOrigin(chosenRect.origin, size: barWithPin.frame.size, within: safe),
                                       size: barWithPin.frame.size)
-                        installToolbar(barWithPin, frame: rect, compact: nextCompact,
-                                       draggable: fallbackDraggable, includePin: true)
+                        installToolbar(barWithPin, frame: rect, density: fallbackDensity, includePin: true)
                     }
                 }
             }
@@ -1024,7 +1250,8 @@ final class SelectionView: NSView {
             ]
             let textSize = label.size(withAttributes: attrs)
             let badgeSize = CGSize(width: min(safe.width, ceil(textSize.width) + 16), height: 24)
-            let badgeRect = placeDimensionBadge(for: sel, size: badgeSize, within: safe, avoiding: toolbarFrame)
+            let blockedForBadge = [toolbarFrame, pinButtonFrame].compactMap { $0 }
+            let badgeRect = placeDimensionBadge(for: sel, size: badgeSize, within: safe, avoiding: blockedForBadge)
             dimensionBadgeFrame = badgeRect
             badgeBgLayer.frame = badgeRect
             badgeBgLayer.isHidden = false
@@ -1045,25 +1272,25 @@ final class SelectionView: NSView {
             removeToolbar()
         }
 
-        // 4. Notice / instruction banner (wrapped cleanly inside viewport; always preserves assumed_srgb).
+        // 4. Notice / instruction banner (wrapped cleanly inside viewport; single-language, always preserves assumed_srgb).
         let noticeText: String?
         if let scrollNoticeText {
             noticeText = scrollNoticeText
         } else if selectedPixels == nil {
             let coord = hoverPoint.flatMap { frozen.size.pixel(at: $0, in: bounds.size) }
-                .map { "(\($0.0), \($0.1)) · " } ?? ""
-            let restoreHint = restorablePixels != nil ? "R restore · " : ""
-            let scopePrefix = multiDisplayNote ? "Single-display · " : ""
-            let colorHelp = frozen.assumedSRGB ? "" : "C / ⇧C HEX/RGB · "
-            let base = "\(scopePrefix)\(coord)Drag to select · \(restoreHint)\(colorHelp)S scroll · E edit · P pin · Return copy · ⌘S save · Esc cancel"
-            noticeText = frozen.assumedSRGB
-                ? "Assuming sRGB, exact HEX/RGB unavailable · 按 sRGB 假定，不提供精确取色\n\(base)"
-                : base
+                .map { "(\($0.0), \($0.1))" }
+            noticeText = L10n.noticePreSelection(
+                coord: coord,
+                canRestore: restorablePixels != nil,
+                multiDisplay: multiDisplayNote,
+                assumedSRGB: frozen.assumedSRGB
+            )
         } else if frozen.assumedSRGB {
-            noticeText = "Assuming sRGB, exact HEX/RGB unavailable · 按 sRGB 假定，不提供精确取色"
+            noticeText = L10n.noticeAssumedSrgb
         } else {
             noticeText = nil
         }
+        noticeTextDisplayed = noticeText
 
         if let noticeText {
             let attrs: [NSAttributedString.Key: Any] = [
@@ -1287,7 +1514,7 @@ final class SelectionView: NSView {
     @objc private func scrollSelection() {
         guard !hasConfirmed, let px = selectedPixels else { return }
         guard px.width >= 64, px.height >= 64 else {
-            showScrollNotice("Enlarge selection to at least 64 × 64 px for scrolling · 请将选区调大至至少 64 × 64 像素后再按 S")
+            showScrollNotice(L10n.scrollRejectMinSize)
             return
         }
         if let problem = scrollPrecheck?(px) {
@@ -1333,6 +1560,14 @@ final class SelectionView: NSView {
                 return
             }
             dismiss()
+        case 48: // Tab / Shift-Tab keyboard focus traversal across toolbar controls.
+            let controls = focusOrderControls()
+            guard controls.count > 1 else { return }
+            if flags.contains(.shift) {
+                window?.makeFirstResponder(controls.last)
+            } else {
+                window?.makeFirstResponder(controls[1])
+            }
         case 123, 124, 125, 126: // Arrow keys: 1 backing pixel (Shift = 10 backing pixels).
             guard let frozen, let px = selectedPixels else { return }
             let step = flags.contains(.shift) ? 10 : 1

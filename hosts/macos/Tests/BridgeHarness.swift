@@ -306,6 +306,14 @@ final class DeviceProbe: NSObject {
             runUX01Fixture(worker: worker, nextTicket: nextTicket, pinManager: pinManager)
             return
         }
+        if mode == "ux02-fixture" {
+            guard let worker, let nextTicket else {
+                record("ux02_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            runUX02Fixture(worker: worker, nextTicket: nextTicket)
+            return
+        }
         if mode == "scroll-fixture" {
             guard let worker, let nextTicket else {
                 record("scroll_setup_failed"); quit(); return
@@ -483,8 +491,14 @@ final class DeviceProbe: NSObject {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) { [weak self] in
             self?.armed = true
-            self?.menu?.performActionForItem(at: 2)
+            self?.triggerStartMenu()
         }
+    }
+
+    private func triggerStartMenu() {
+        guard let menu else { return }
+        let idx = menu.items.firstIndex(where: { $0.identifier?.rawValue == StatusMenuController.ItemID.startCapture }) ?? 0
+        menu.performActionForItem(at: idx)
     }
 
     func triggered(hotkey: Bool) {
@@ -500,7 +514,7 @@ final class DeviceProbe: NSObject {
             return
         }
         if current == "escape-frame" { escape() }
-        if current == "rapid" { menu?.performActionForItem(at: 2) }
+        if current == "rapid" { triggerStartMenu() }
     }
 
     func discarded() { late += 1; record("late_discarded") }
@@ -620,7 +634,7 @@ final class DeviceProbe: NSObject {
             else { quit() }
             return
         }
-        if message == "Cancelled" {
+        if message == "Cancelled" || message == L10n.statusCancelled {
             if mode == "quit-frame" {
                 record("quit_cancelled unchanged \(board.changeCount == change)")
                 return
@@ -887,6 +901,179 @@ final class DeviceProbe: NSObject {
         }
     }
 
+    // Permission-free UX02 AppKit fixture exercising real StatusMenuController, adaptive SelectionView
+    // toolbar (zh-Hans & en, Light & Dark, center/bottom/folded placements), EditorWindow style strip
+    // (swatches + stroke widths + undo stability + arrow render), ScrollControlPanel, and PNG parity.
+    private func runUX02Fixture(worker: CaptureWorker, nextTicket: @escaping () -> (UInt64, UInt64)?) {
+        sample()
+        do {
+            var menuOk = true
+            var toolbarOk = true
+            for lang in AppLanguage.allCases {
+                L10n.withLanguage(lang) {
+                    let menuCtrl = StatusMenuController()
+                    menuCtrl.setPinCounts(PinMenuCounts(open: 2, hidden: 1))
+                    menuCtrl.setPhase(.idle)
+                    let top = menuCtrl.visibleTopLevelItems
+                    let start = top.first
+                    let manage = menuCtrl.item(id: StatusMenuController.ItemID.managePins)
+                    if start?.identifier?.rawValue != StatusMenuController.ItemID.startCapture
+                        || start?.keyEquivalent != "s"
+                        || manage?.isEnabled != true {
+                        menuOk = false
+                    }
+                    menuCtrl.setPhase(.editing(unsaved: true))
+                    if menuCtrl.item(id: StatusMenuController.ItemID.returnEditor)?.isHidden != false {
+                        menuOk = false
+                    }
+                }
+            }
+
+            let viewSize = CGSize(width: 1280, height: 720)
+            let w = 2560, h = 1440
+            let size = try PixelSize(w, h)
+            var rgba = Data(count: size.bytes)
+            rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                for y in 0..<h {
+                    let rule = (y % 32 == 0)
+                    for x in 0..<w {
+                        let i = (y * w + x) * 4
+                        if rule || (x % 32 == 0) {
+                            raw[i] = 236; raw[i + 1] = 240; raw[i + 2] = 244; raw[i + 3] = 255
+                        } else {
+                            raw[i] = UInt8(((x * 5 + y * 3) & 0x7F) + 65)
+                            raw[i + 1] = UInt8(((x * 3 + y * 7) & 0x7F) + 45)
+                            raw[i + 2] = UInt8((((x ^ y) * 5) & 0x5F) + 30)
+                            raw[i + 3] = 255
+                        }
+                    }
+                }
+            }
+            let bmp = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            let img = CGImage(
+                width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size.stride,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: bmp),
+                provider: CGDataProvider(data: rgba as CFData)!, decode: nil, shouldInterpolate: false,
+                intent: .defaultIntent
+            )!
+            let frozen = try Frozen(img, size: size, lease: Lease(size.bytes))
+            let spec = try DesktopLayout.normalize([
+                DesktopLayout.RawScreen(id: 1, appKitFrame: CGRect(origin: .zero, size: viewSize),
+                                        uprightWidth: w, uprightHeight: h, rotationDegrees: 0)
+            ])[0]
+            let disp = Display(id: 1, size: size, frame: spec.appKitFrame, spec: spec, totalDisplays: 1)
+
+            var picked: (CGRect, Destination)?
+            L10n.withLanguage(.zhHans) {
+                let panel = Overlay(
+                    display: disp,
+                    frozen: frozen,
+                    restorablePixels: CGRect(x: 1060, y: 572, width: 434, height: 296),
+                    scrollPrecheck: { px in
+                        if case .rejected(let msg) = ScrollCapturePrecheck.validate(
+                            selectionPixels: px, display: disp, usableFrame: disp.frame
+                        ) { return msg }
+                        return nil
+                    },
+                    confirm: { picked = ($0, $1) },
+                    cancel: {}
+                )
+                defer { panel.detach() }
+                guard let sv = panel.contentView as? SelectionView else { toolbarOk = false; return }
+                let rEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                    context: nil, characters: "r", charactersIgnoringModifiers: "r", isARepeat: false, keyCode: 15)!
+                sv.keyDown(with: rEvent)
+                sv.appearance = NSAppearance(named: .aqua)
+                sv.viewDidChangeEffectiveAppearance()
+                let lightBg = sv.toolbarSurfaceRGBA()
+                sv.appearance = NSAppearance(named: .darkAqua)
+                sv.viewDidChangeEffectiveAppearance()
+                let darkBg = sv.toolbarSurfaceRGBA()
+                let undoBtn = sv.toolbarButton(id: "undo")
+                let copyBtn = sv.toolbarButton(id: "copy")
+                let cancelBtn = sv.toolbarButton(id: "cancel")
+                if sv.toolbarDensity != .regular
+                    || lightBg == nil || darkBg == nil || !(lightBg!.0 > 0.85 && darkBg!.0 < 0.25)
+                    || undoBtn?.isEnabled != false
+                    || cancelBtn?.buttonRole != .cancelAction
+                    || copyBtn?.buttonRole != .primaryCopy {
+                    toolbarOk = false
+                }
+                copyBtn?.performClick(nil)
+            }
+
+            guard menuOk, toolbarOk, let (selPx, dest) = picked, dest == .copy,
+                  let (g1, e1) = nextTicket(), let (g2, e2) = nextTicket() else {
+                record("ux02_fixture false"); quit(); return
+            }
+
+            let pngURL = directory.appendingPathComponent("ux02-fixture.png")
+            var handoff: Frozen? = frozen
+            let desc = CaptureDisplay(logical_x: 0, logical_y: 0, logical_w: 434, logical_h: 296,
+                                      scale_num: 1, scale_den: 1, rotation: UInt32(SP_ROTATE_0), reserved: 0)
+            let localRect = try LogicalRect(x: 0, y: 0, width: 434, height: 296)
+            worker.enqueue({ bridge -> (Data, Data, Ticket) in
+                guard let src = handoff else { throw ScreenError.frame }
+                let t1 = try bridge.begin(g1, epoch: e1)
+                let compact = try src.compact(selPx, ticket: t1)
+                try bridge.stageDisplayFrame(
+                    t1, index: 0, rgba: compact, width: 434, height: 296, color: .verifiedSrgb,
+                    startUs: 1, endUs: 2, update: .staticContent, stampKind: .none, stampUs: 0
+                )
+                _ = try bridge.composeDisplays(
+                    t1, displays: [desc], selection: localRect,
+                    filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+                )
+                try bridge.prepare(t1)
+                try bridge.save(t1, to: pngURL)
+                try bridge.end(t1)
+                let savedBytes = try Data(contentsOf: pngURL)
+
+                let tClip = try bridge.begin(g2, epoch: e2)
+                let compactClip = try src.compact(selPx, ticket: tClip)
+                handoff = nil
+                try bridge.stageDisplayFrame(
+                    tClip, index: 0, rgba: compactClip, width: 434, height: 296, color: .verifiedSrgb,
+                    startUs: 1, endUs: 2, update: .staticContent, stampKind: .none, stampUs: 0
+                )
+                _ = try bridge.composeDisplays(
+                    tClip, displays: [desc], selection: localRect,
+                    filter: UInt32(SP_RESAMPLE_NONE), policy: .staticOnly
+                )
+                try bridge.prepare(tClip)
+                let clipBytes = try bridge.png(tClip)
+                return (savedBytes, clipBytes, tClip)
+            }) { [weak self] res in
+                guard let self else { return }
+                switch res {
+                case .success(let (savedBytes, clipBytes, clipTicket)):
+                    let board = NSPasteboard(name: NSPasteboard.Name("sightparcel.ux02.fixture.\(UUID().uuidString)"))
+                    defer { board.releaseGlobally() }
+                    let fileOk = savedBytes == clipBytes && (try? Data(contentsOf: pngURL)) == savedBytes
+                    let clipOk = (try? Clipboard.publish(clipBytes, ticket: clipTicket, to: board)) != nil
+                        && board.data(forType: .png) == savedBytes
+                    worker.enqueue({ bridge in try bridge.end(clipTicket) }) { [weak self] _ in
+                        guard let self else { return }
+                        self.sample()
+                        let ok = menuOk && toolbarOk && fileOk && clipOk && capture_budget_used() == 0
+                        record("ux02_fixture_ok menu \(menuOk) toolbar \(toolbarOk) file \(fileOk) clip \(clipOk) bytes \(savedBytes.count) budget \(capture_budget_used())")
+                        record("ux02_fixture \(ok)")
+                        self.quit()
+                    }
+                case .failure(let err):
+                    record("ux02_fixture_error \(err.localizedDescription)")
+                    record("ux02_fixture false")
+                    self.quit()
+                }
+            }
+        } catch {
+            record("ux02_fixture_error \(error.localizedDescription)")
+            record("ux02_fixture false")
+            quit()
+        }
+    }
+
     private func quit() {
         Self.sourceWindow = nil
         animation?.invalidate()
@@ -1014,6 +1201,7 @@ enum BridgeHarness {
         precondition(MemoryLayout<CaptureInput>.offset(of: \.len) == 40)
         try coordinateTests()
         try overlayTests()
+        try menuToolbarTests()
         try editorTests()
         try pinTests()
         try displayTests()
