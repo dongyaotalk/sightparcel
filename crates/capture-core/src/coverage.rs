@@ -428,15 +428,21 @@ fn plan(
         let before = plan.work.pairs;
         let mut count = 0;
         if matches!(pass, Pass::Mosaic | Pass::Text) {
-            let rect = match &a.geometry {
-                AnnotationGeometry::Mosaic { rect, .. } | AnnotationGeometry::Text { rect, .. } => {
-                    rect
+            match &a.geometry {
+                AnnotationGeometry::Mosaic {
+                    rect,
+                    block_size_px,
+                } => {
+                    let work = mosaic_sample_pixels(bounds, crop, rect, i64::from(*block_size_px))?;
+                    plan.work.charge(work, 0, opt.limit)?;
+                }
+                AnnotationGeometry::Text { rect, .. } => {
+                    if let Some((_, _, w, h)) = raster_box(rect, crop) {
+                        plan.work
+                            .charge(u64::from(w) * u64::from(h), 0, opt.limit)?;
+                    }
                 }
                 _ => return Err(Error::UnsupportedAnnotation),
-            };
-            if let Some((_, _, w, h)) = raster_box(rect, crop) {
-                plan.work
-                    .charge(u64::from(w) * u64::from(h), 0, opt.limit)?;
             }
             return Ok(());
         }
@@ -576,6 +582,73 @@ impl Scratch {
     }
 }
 
+fn mosaic_box_pixels(rect: &crate::SubPixelRect) -> (i64, i64, i64, i64) {
+    let x0 = floor_div16(rect.x_16);
+    let y0 = floor_div16(rect.y_16);
+    let x1 = ceil_div16(rect.x_16 + i64::from(rect.width_16));
+    let y1 = ceil_div16(rect.y_16 + i64::from(rect.height_16));
+    (x0, y0, x1, y1)
+}
+
+type MosaicRange = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+
+fn mosaic_block_range(rect: &crate::SubPixelRect, crop: Rect, block: i64) -> Option<MosaicRange> {
+    let (lx, ly, w, h) = raster_box(rect, crop)?;
+    let (bx0, by0, _, _) = mosaic_box_pixels(rect);
+    let vis_x0 = crop.x() + i64::from(lx);
+    let vis_y0 = crop.y() + i64::from(ly);
+    let vis_x1 = vis_x0 + i64::from(w);
+    let vis_y1 = vis_y0 + i64::from(h);
+    let first_x = (vis_x0 - bx0).div_euclid(block);
+    let last_x = (vis_x1 - 1 - bx0).div_euclid(block);
+    let first_y = (vis_y0 - by0).div_euclid(block);
+    let last_y = (vis_y1 - 1 - by0).div_euclid(block);
+    Some((
+        bx0, by0, first_x, last_x, first_y, last_y, vis_x0, vis_y0, vis_x1, vis_y1,
+    ))
+}
+
+fn mosaic_sample_pixels(
+    bounds: Rect,
+    crop: Rect,
+    rect: &crate::SubPixelRect,
+    block: i64,
+) -> Result<u64, Error> {
+    let Some((bx0, by0, first_x, last_x, first_y, last_y, ..)) =
+        mosaic_block_range(rect, crop, block)
+    else {
+        return Ok(0);
+    };
+    let (_, _, bx1, by1) = mosaic_box_pixels(rect);
+    let left = bx0.max(bounds.x());
+    let right = bx1.min(bounds.x() + i64::from(bounds.width()));
+    let top = by0.max(bounds.y());
+    let bottom = by1.min(bounds.y() + i64::from(bounds.height()));
+    let mut total = 0u64;
+    for byi in first_y..=last_y {
+        let block_y = by0 + byi * block;
+        let sy0 = block_y.max(top);
+        let sy1 = (block_y + block).min(bottom);
+        if sy1 <= sy0 {
+            continue;
+        }
+        for bxi in first_x..=last_x {
+            let block_x = bx0 + bxi * block;
+            let sx0 = block_x.max(left);
+            let sx1 = (block_x + block).min(right);
+            if sx1 > sx0 {
+                total = total
+                    .checked_add(
+                        u64::try_from(sx1 - sx0).map_err(|_| Error::Overflow)?
+                            * u64::try_from(sy1 - sy0).map_err(|_| Error::Overflow)?,
+                    )
+                    .ok_or(Error::Overflow)?;
+            }
+        }
+    }
+    Ok(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_mosaic(
     a: &Annotation,
@@ -592,65 +665,88 @@ fn render_mosaic(
         AnnotationGeometry::Mosaic { rect, .. } => rect,
         _ => return Err(Error::UnsupportedAnnotation),
     };
-    let Some((lx, ly, w, h)) = raster_box(rect, crop) else {
+    let block = i64::from(block.max(1));
+    let Some((bx0, by0, first_x, last_x, first_y, last_y, vis_x0, vis_y0, vis_right, vis_bottom)) =
+        mosaic_block_range(rect, crop, block)
+    else {
         return Ok(());
     };
-    used.charge(u64::from(w) * u64::from(h), 0, limit)?;
-    let block = i64::from(block.max(1));
-    let bx0 = floor_div16(rect.x_16);
-    let by0 = floor_div16(rect.y_16);
+    let work = mosaic_sample_pixels(source.bounds(), crop, rect, block)?;
+    used.charge(work, 0, limit)?;
+    let (_, _, bx1, by1) = mosaic_box_pixels(rect);
+    let bounds = source.bounds();
+    let left = bx0.max(bounds.x());
+    let right = bx1.min(bounds.x() + i64::from(bounds.width()));
+    let top = by0.max(bounds.y());
+    let bottom = by1.min(bounds.y() + i64::from(bounds.height()));
     let stride = out.stride();
     let cx = crop.x();
     let cy = crop.y();
-    let right = cx + i64::from(lx) + i64::from(w);
-    let bottom = cy + i64::from(ly) + i64::from(h);
-    let mut by = ly;
-    while by < ly + h {
+    let layer_alpha = u32::from(a.color[3]);
+    for byi in first_y..=last_y {
         opt.check(cancel)?;
-        let sy = cy + i64::from(by);
-        let block_y = by0 + (sy - by0).div_euclid(block) * block;
-        let next_ty = (block_y + block).min(bottom);
-        let y_end = u32::try_from(next_ty - cy).map_err(|_| Error::OutOfBounds)?;
-        let mut bx = lx;
-        while bx < lx + w {
+        let block_y = by0 + byi * block;
+        let sy0 = block_y.max(top);
+        let sy1 = (block_y + block).min(bottom);
+        if sy1 <= sy0 {
+            continue;
+        }
+        let out_y0 = block_y.max(vis_y0);
+        let out_y1 = (block_y + block).min(vis_bottom);
+        if out_y1 <= out_y0 {
+            continue;
+        }
+        for bxi in first_x..=last_x {
             opt.check(cancel)?;
-            let sx = cx + i64::from(bx);
-            let block_x = bx0 + (sx - bx0).div_euclid(block) * block;
-            let next_tx = (block_x + block).min(right);
-            let x_end = u32::try_from(next_tx - cx).map_err(|_| Error::OutOfBounds)?;
-            let (mut sr, mut sg, mut sb, mut sa, mut count) = (0u64, 0u64, 0u64, 0u64, 0u64);
-            let px0 = block_x.max(cx + i64::from(lx));
-            let py0 = block_y.max(cy + i64::from(ly));
-            let px1 = (block_x + block).min(right);
-            let py1 = (block_y + block).min(bottom);
-            for yy in py0..py1 {
-                for xx in px0..px1 {
-                    if let Ok(p) = source.sample(xx, yy) {
-                        let alpha = u64::from(p[3]);
-                        sr += u64::from(p[0]) * alpha;
-                        sg += u64::from(p[1]) * alpha;
-                        sb += u64::from(p[2]) * alpha;
-                        sa += alpha;
-                        count += 1;
-                    }
+            let block_x = bx0 + bxi * block;
+            let sx0 = block_x.max(left);
+            let sx1 = (block_x + block).min(right);
+            if sx1 <= sx0 {
+                continue;
+            }
+            let out_x0 = block_x.max(vis_x0);
+            let out_x1 = (block_x + block).min(vis_right);
+            if out_x1 <= out_x0 {
+                continue;
+            }
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let mut sa = 0u64;
+            let mut count = 0u64;
+            for yy in sy0..sy1 {
+                for xx in sx0..sx1 {
+                    let p = source.sample(xx, yy)?;
+                    let alpha = u64::from(p[3]);
+                    sr += u64::from(p[0]) * alpha;
+                    sg += u64::from(p[1]) * alpha;
+                    sb += u64::from(p[2]) * alpha;
+                    sa += alpha;
+                    count += 1;
                 }
             }
-            let avg = if sa == 0 || count == 0 {
+            if count == 0 {
+                continue;
+            }
+            let avg_a = ((sa + count / 2) / count) as u8;
+            let avg = if sa == 0 {
                 [0, 0, 0, 0]
             } else {
-                let a_out = ((sa + count / 2) / count) as u8;
                 let chan = |sum: u64| ((sum + sa / 2) / sa) as u8;
-                [chan(sr), chan(sg), chan(sb), a_out]
+                [chan(sr), chan(sg), chan(sb), avg_a]
             };
-            for yy in by..y_end {
-                let row = yy as usize * stride;
-                for xx in bx..x_end {
-                    out.over(row + xx as usize * 4, avg);
+            let ink_alpha = ((u32::from(avg_a) * layer_alpha + 127) / 255) as u8;
+            if ink_alpha == 0 {
+                continue;
+            }
+            let ink = [avg[0], avg[1], avg[2], ink_alpha];
+            for yy in out_y0..out_y1 {
+                let row = (yy - cy) as usize * stride;
+                for xx in out_x0..out_x1 {
+                    out.over(row + (xx - cx) as usize * 4, ink);
                 }
             }
-            bx = x_end;
         }
-        by = y_end;
     }
     Ok(())
 }

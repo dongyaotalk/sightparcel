@@ -523,10 +523,10 @@ impl Manifest {
                 if res.role != ResourceRole::Mask
                     || i64::from(res.width) * 16 != i64::from(rect.width_16)
                     || i64::from(res.height) * 16 != i64::from(rect.height_16)
-                    || !referenced.insert(mask_resource_id.as_str())
                 {
                     return Err(Error::InvalidManifest("invalid text mask reference"));
                 }
+                referenced.insert(mask_resource_id.as_str());
             }
         }
         for res in &self.resources {

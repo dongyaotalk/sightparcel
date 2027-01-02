@@ -159,6 +159,60 @@ class ConsumerTests(unittest.TestCase):
         rows_old, _ = reader.read_fixture(self.parent, "ab.capart")
         self.assertEqual(len(rows_old), 3)
 
+    def test_ux042_shared_mask_and_mask_pixel_contract(self):
+        root, doc = self.independent()
+        mask_pixels = bytes((255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0, 0, 0, 0, 0))
+        raw = b"".join(b"\0" + mask_pixels[y*8:(y+1)*8] for y in range(2))
+        mask_png = (b"\x89PNG\r\n\x1a\n" + generator.chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+                    + generator.chunk(b"sRGB", b"\0") + generator.chunk(b"IDAT", zlib.compress(raw))
+                    + generator.chunk(b"IEND", b""))
+        digest = hashlib.sha256(mask_png).hexdigest()
+        (root / "resources" / (digest + ".png")).write_bytes(mask_png)
+        doc["resources"].append(dict(id="mask-shared", role="mask", media_type="image/png",
+                                     sha256=digest, path=f"resources/{digest}.png",
+                                     byte_length=len(mask_png), width=2, height=2, derivation=None))
+        def ann(i, x16):
+            return dict(id=f"t{i}", order=i, visible=True, cap="round", join="round",
+                        fill=None, stroke_width_p16=32, color=[255, 0, 0, 255],
+                        geometry=dict(kind="text", x_16=x16, y_16=16, width_16=32, height_16=32,
+                                      text=f"共享{i}", font_family="system", font_size_p16=320,
+                                      mask_resource_id="mask-shared"))
+        doc["annotations"] = [ann(0, 16), ann(1, 32)]
+        doc["required_features"] = ["annotations-1", "annotations-2"]
+        manifest = root / "manifest.json"
+        manifest.write_text(json.dumps(doc), encoding="utf8")
+        rows, order = reader.read_fixture(self.parent, root.name)
+        self.assertEqual(order, ["t0", "t1"])
+        self.assertEqual(len(rows), 3)
+
+        def reject(mutator):
+            candidate = json.loads(json.dumps(doc))
+            mutator(candidate)
+            manifest.write_text(json.dumps(candidate), encoding="utf8")
+            with self.assertRaises(ValueError):
+                reader.read_fixture(self.parent, root.name)
+
+        reject(lambda d: d["annotations"][1]["geometry"].update(mask_resource_id="missing"))
+        reject(lambda d: d["annotations"][1]["geometry"].update(width_16=48))
+        reject(lambda d: d["resources"][1].update(role="source"))
+        reject(lambda d: d["annotations"].clear())
+        manifest.write_text(json.dumps(doc), encoding="utf8")
+
+        # Recompute digest, path, length and a valid PNG for [34,56,78,180].
+        bad_pixels = bytes((34, 56, 78, 180, 255, 255, 255, 128, 0, 0, 0, 0, 0, 0, 0, 0))
+        bad_raw = b"".join(b"\0" + bad_pixels[y*8:(y+1)*8] for y in range(2))
+        bad_png = (b"\x89PNG\r\n\x1a\n" + generator.chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+                   + generator.chunk(b"sRGB", b"\0") + generator.chunk(b"IDAT", zlib.compress(bad_raw))
+                   + generator.chunk(b"IEND", b""))
+        bad_digest = hashlib.sha256(bad_png).hexdigest()
+        (root / "resources" / (digest + ".png")).unlink()
+        (root / "resources" / (bad_digest + ".png")).write_bytes(bad_png)
+        entry = doc["resources"][1]
+        entry.update(sha256=bad_digest, path=f"resources/{bad_digest}.png", byte_length=len(bad_png))
+        manifest.write_text(json.dumps(doc), encoding="utf8")
+        with self.assertRaises(ValueError):
+            reader.read_fixture(self.parent, root.name)
+
     def test_refuse_invalid_subset(self):
         root, original = self.independent()
         manifest = root / "manifest.json"

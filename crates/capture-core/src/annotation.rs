@@ -218,6 +218,18 @@ impl Annotation {
     }
 }
 
+/// A text coverage mask is canonical straight RGBA8: RGB is zero where alpha
+/// is zero and white (255) wherever alpha is nonzero.
+pub fn validate_mask_pixels(pixels: &Pixels) -> Result<(), Error> {
+    for px in pixels.bytes().as_chunks::<4>().0 {
+        let rgb = [px[0], px[1], px[2]];
+        if (px[3] == 0 && rgb != [0, 0, 0]) || (px[3] != 0 && rgb != [255, 255, 255]) {
+            return Err(Error::InvalidAnnotation);
+        }
+    }
+    Ok(())
+}
+
 /// Check that every text annotation has a matching bounded mask resource.
 pub fn validate_masks(items: &[Annotation], masks: &BTreeMap<String, Pixels>) -> Result<(), Error> {
     for item in items {
@@ -241,11 +253,7 @@ pub fn validate_masks(items: &[Annotation], masks: &BTreeMap<String, Pixels>) ->
             {
                 return Err(Error::InvalidAnnotation);
             }
-            for px in mask.bytes().as_chunks::<4>().0 {
-                if px[3] == 0 && px[..3] != [0, 0, 0] {
-                    return Err(Error::InvalidAnnotation);
-                }
-            }
+            validate_mask_pixels(mask)?;
         }
     }
     Ok(())
@@ -300,7 +308,7 @@ enum Delta {
 pub struct Editor {
     source: Pixels,
     masks: BTreeMap<String, Pixels>,
-    mask_charges: Vec<Reservation>,
+    mask_charges: BTreeMap<String, Reservation>,
     commands: Vec<Annotation>,
     charges: Vec<Reservation>,
     journal: Vec<Delta>,
@@ -328,6 +336,18 @@ impl Editor {
     ) -> Result<Self, Error> {
         validate_annotations(&items, source.bounds())?;
         validate_masks(&items, &masks)?;
+        let mut referenced = std::collections::BTreeSet::new();
+        for item in &items {
+            if let AnnotationGeometry::Text {
+                mask_resource_id, ..
+            } = &item.geometry
+            {
+                referenced.insert(mask_resource_id.as_str());
+            }
+        }
+        if masks.keys().any(|id| !referenced.contains(id.as_str())) {
+            return Err(Error::InvalidAnnotation);
+        }
         let slots = source.budget().reserve(
             MAX_ITEMS * (size_of::<Annotation>() + size_of::<Reservation>())
                 + HISTORY * size_of::<Delta>(),
@@ -348,12 +368,9 @@ impl Editor {
             charges.push(Self::charge(&source, &item)?);
             commands.push(item);
         }
-        let mut mask_charges = Vec::new();
-        mask_charges
-            .try_reserve_exact(masks.len())
-            .map_err(|_| Error::AllocationFailed)?;
+        let mut mask_charges = BTreeMap::new();
         for id in masks.keys() {
-            mask_charges.push(source.budget().reserve(id.len())?);
+            mask_charges.insert(id.clone(), source.budget().reserve(id.len())?);
         }
         Ok(Self {
             source,
@@ -377,8 +394,9 @@ impl Editor {
         self.masks.get(id)
     }
 
-    /// Store a new immutable mask resource. Existing entries are never replaced
-    /// or removed by edits, so undo/redo can always find referenced masks.
+    /// Store a new immutable mask resource. Existing entries are never replaced.
+    /// Unreachable masks are reclaimed after edits and when an explicit prune is
+    /// requested for transactional failure paths.
     pub fn insert_mask(&mut self, id: String, pixels: Pixels) -> Result<(), Error> {
         let bytes = id.as_bytes();
         if !valid_mask_id(&id)
@@ -389,19 +407,44 @@ impl Editor {
             || pixels.bounds().height() > MAX_MASK_SIDE
             || u64::from(pixels.bounds().width()) * u64::from(pixels.bounds().height())
                 > MAX_MASK_PIXELS
-            || pixels
-                .bytes()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|px| px[3] == 0 && px[..3] != [0, 0, 0])
+            || validate_mask_pixels(&pixels).is_err()
         {
             return Err(Error::InvalidAnnotation);
         }
         let id_charge = self.source.budget().reserve(bytes.len())?;
-        self.masks.insert(id, pixels);
-        self.mask_charges.push(id_charge);
+        self.masks.insert(id.clone(), pixels);
+        self.mask_charges.insert(id, id_charge);
         Ok(())
+    }
+
+    /// Release masks that are referenced by neither current layers nor any
+    /// annotation snapshot stored in the reversible journal. Every state in
+    /// the journal is reachable through undo or redo, so those snapshots define
+    /// the exact keep set.
+    pub fn prune_masks(&mut self) {
+        let mut keep = std::collections::BTreeSet::new();
+        let collect = |item: &Annotation, keep: &mut std::collections::BTreeSet<String>| {
+            if let AnnotationGeometry::Text {
+                mask_resource_id, ..
+            } = &item.geometry
+            {
+                keep.insert(mask_resource_id.clone());
+            }
+        };
+        for item in &self.commands {
+            collect(item, &mut keep);
+        }
+        for delta in &self.journal {
+            if let Delta::Splice {
+                put: Some((item, _)),
+                ..
+            } = delta
+            {
+                collect(item, &mut keep);
+            }
+        }
+        self.masks.retain(|id, _| keep.contains(id));
+        self.mask_charges.retain(|id, _| keep.contains(id));
     }
 
     fn charge(source: &Pixels, item: &Annotation) -> Result<Reservation, Error> {
@@ -475,6 +518,7 @@ impl Editor {
         self.journal.push(delta);
         self.flip(self.cursor);
         self.cursor += 1;
+        self.prune_masks();
         Ok(())
     }
 

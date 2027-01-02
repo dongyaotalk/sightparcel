@@ -307,6 +307,15 @@ class SchemaTests(unittest.TestCase):
         doc["required_features"] = ["annotations-1", "annotations-2"]
         self.validate(doc)
 
+        # Multiple size-matching text annotations may share one compliant mask.
+        shared = copy.deepcopy(doc)
+        second = copy.deepcopy(shared["annotations"][0])
+        second["id"] = "ann-2"
+        second["order"] = 2
+        second["geometry"]["x_16"] = -6 * 16
+        shared["annotations"].append(second)
+        self.validate(shared)
+
         # Exact annotations-2 binding and unknown feature rejection.
         missing = copy.deepcopy(doc)
         missing["required_features"] = ["annotations-1"]
@@ -318,6 +327,9 @@ class SchemaTests(unittest.TestCase):
         # Mask refs: missing role, wrong dims, unreferenced mask, flattened leak.
         bad = copy.deepcopy(doc)
         bad["annotations"][0]["geometry"]["mask_resource_id"] = "missing"
+        self.assertRaises(cs.InvalidManifestError, self.validate, bad)
+        bad = copy.deepcopy(doc)
+        bad["resources"][-1]["role"] = "derived"
         self.assertRaises(cs.InvalidManifestError, self.validate, bad)
         bad = copy.deepcopy(doc)
         bad["annotations"][0]["geometry"]["width_16"] = 48

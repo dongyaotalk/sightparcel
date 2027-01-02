@@ -1066,3 +1066,168 @@ fn ux04_v2_annotations_text_masks_undo_save_and_reopen() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn ux042_ffi_mask_lifecycle_cancel_invalid_and_editable_current_only() {
+    let root = std::env::temp_dir().join(format!("sp-mac-ux042-ffi-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let editable = root.join("final.capart");
+    let (ed_path, ed_len) = path(&editable);
+    let side = 64u32;
+    let pixels = vec![[40u8, 80, 120, 255]; (side * side) as usize].concat();
+    let desc = CaptureInput {
+        abi_major: 1,
+        abi_minor: 6,
+        struct_size: 48,
+        width: side,
+        height: side,
+        reserved: 0,
+        generation: 1,
+        stride: u64::from(side * 4),
+        len: pixels.len() as u64,
+    };
+    let good_mask = vec![255u8; (side * side * 4) as usize];
+    let mut bad_mask = vec![0u8; (side * side * 4) as usize];
+    bad_mask[0..4].copy_from_slice(&[34, 56, 78, 180]);
+    let text = b"x";
+    let pts = [
+        CapturePoint { x16: 0, y16: 0 },
+        CapturePoint {
+            x16: i64::from(side) * 16,
+            y16: i64::from(side) * 16,
+        },
+    ];
+    let mut s = ptr::null_mut();
+    let mut t = ptr::null();
+    unsafe {
+        assert_eq!(capture_session_new(1, 6, 48, &mut s), OK);
+        assert_eq!(capture_cancel_token_new(s, 1, 0, &mut t), OK);
+        assert_eq!(
+            capture_session_ingest_rgba(s, t, &desc, pixels.as_ptr()),
+            OK
+        );
+        assert_eq!(capture_editor_start(s, t, 1, 1), OK);
+        let mut version = 0u64;
+        let apply_text = |version: &mut u64, index: u32, mask: &[u8]| -> i32 {
+            let mut d = edit_v2(12, 1, *version);
+            d.index = index;
+            d.rgba = 0xff8000ff;
+            d.aux = 320;
+            d.count = 2;
+            d.text_len = text.len() as u64;
+            d.mask_len = mask.len() as u64;
+            d.mask_width = side;
+            d.mask_height = side;
+            let code =
+                capture_editor_apply_v2(s, t, &d, pts.as_ptr(), text.as_ptr(), mask.as_ptr());
+            if code == OK {
+                *version += 1;
+            }
+            code
+        };
+        assert_eq!(apply_text(&mut version, u32::MAX, &good_mask), OK);
+        for _ in 0..299 {
+            assert_eq!(apply_text(&mut version, 0, &good_mask), OK);
+        }
+        let budget_300 = capture_budget_used();
+        for _ in 0..10 {
+            assert_eq!(apply_text(&mut version, 0, &good_mask), OK);
+        }
+        let budget_310 = capture_budget_used();
+        assert!(
+            budget_310 <= budget_300,
+            "evicting history keeps the mask ledger bounded: {budget_300} -> {budget_310}"
+        );
+        for _ in 0..256 {
+            let mut d = edit_v2(5, 1, version);
+            d.count = 0;
+            assert_eq!(
+                capture_editor_apply_v2(s, t, &d, ptr::null(), ptr::null(), ptr::null()),
+                OK
+            );
+            version += 1;
+        }
+        let budget_undo = capture_budget_used();
+        assert_eq!(
+            budget_undo, budget_300,
+            "undo/redo-reachable masks stay live"
+        );
+        // New branch: the entire redo tail becomes unreachable and its masks are released.
+        assert_eq!(apply_text(&mut version, 0, &good_mask), OK);
+        let budget_branch = capture_budget_used();
+        assert!(
+            budget_branch + 3_000_000 < budget_300,
+            "branching releases history-only masks: {budget_300} -> {budget_branch}"
+        );
+        // Invalid non-canonical mask pixels are rejected transactionally without budget growth.
+        let before_bad = capture_budget_used();
+        assert_eq!(apply_text(&mut version, 0, &bad_mask), INVALID);
+        assert_eq!(capture_budget_used(), before_bad);
+        let info_size = size_of::<CaptureEditorInfo>() as u32;
+        let mut info = CaptureEditorInfo::default();
+        assert_eq!(capture_editor_render(s, t, 1, info_size, &mut info), OK);
+        let mut raw = vec![0u8; (side * side * 4) as usize];
+        let mut copied = 0u64;
+        assert_eq!(
+            capture_result_copy_rgba(s, t, 1, raw.as_mut_ptr(), raw.len() as u64, &mut copied),
+            OK
+        );
+        assert_eq!(copied as usize, raw.len());
+        assert_eq!(&raw[0..4], &[255, 128, 0, 255]);
+        assert_eq!(
+            capture_editor_save(s, t, 1, version, 0, ed_path, ed_len),
+            OK
+        );
+        assert_eq!(capture_session_end(s, t, 1), OK);
+        assert_eq!(capture_cancel_token_release(t), OK);
+        assert_eq!(capture_editor_close(s), OK);
+
+        // Cancelled request before applying never installs a mask or changes the ledger.
+        let mut t2 = ptr::null();
+        assert_eq!(capture_cancel_token_new(s, 2, 0, &mut t2), OK);
+        let mut ingest = desc;
+        ingest.generation = 2;
+        assert_eq!(
+            capture_session_ingest_rgba(s, t2, &ingest, pixels.as_ptr()),
+            OK
+        );
+        assert_eq!(capture_editor_start(s, t2, 2, 1), OK);
+        let before_cancel = capture_budget_used();
+        assert_eq!(capture_cancel_token_request(t2), OK);
+        let mut d = edit_v2(12, 2, 0);
+        d.rgba = 0xff8000ff;
+        d.aux = 320;
+        d.text_len = text.len() as u64;
+        d.mask_len = good_mask.len() as u64;
+        d.mask_width = side;
+        d.mask_height = side;
+        assert_eq!(
+            capture_editor_apply_v2(s, t2, &d, pts.as_ptr(), text.as_ptr(), good_mask.as_ptr()),
+            CANCELLED
+        );
+        assert_eq!(capture_budget_used(), before_cancel);
+        assert_eq!(capture_session_end(s, t2, 2), OK);
+        assert_eq!(capture_cancel_token_release(t2), OK);
+        assert_eq!(capture_editor_close(s), OK);
+
+        assert_eq!(capture_session_close(s), OK);
+        assert_eq!(capture_session_free(s), OK);
+        assert_eq!(capture_budget_used(), 0);
+    }
+    let budget = Budget::default();
+    let (manifest, _, masks) =
+        sightparcel_artifact::read_canvas_with_masks(&editable, &budget, &Cancellation::default())
+            .unwrap();
+    assert_eq!(manifest.annotations.len(), 1);
+    assert_eq!(
+        manifest
+            .resources
+            .iter()
+            .filter(|r| r.role == sightparcel_artifact::ResourceRole::Mask)
+            .count(),
+        1
+    );
+    assert_eq!(masks.len(), 1);
+    assert_eq!(masks.values().next().unwrap().bytes(), &good_mask[..]);
+    fs::remove_dir_all(root).unwrap();
+}

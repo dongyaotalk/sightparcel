@@ -328,7 +328,7 @@ final class DeviceProbe: NSObject {
                 record("ux04_setup_failed"); quit(); return
             }
             NSApp.activate(ignoringOtherApps: true)
-            runUX04Fixture(worker: worker, nextTicket: nextTicket)
+            runUX04Fixture(worker: worker, nextTicket: nextTicket, directory: directory)
             return
         }
         if mode == "scroll-fixture" {
@@ -1100,7 +1100,7 @@ final class DeviceProbe: NSObject {
     // the obscured block pixels. Phase B verifies a fresh second capture; Phase C the full
     // editor (selection unification, step editing, shortcuts, undo/redo, unsaved marker).
     // Every required item feeds the final verdict.
-    private func runUX04Fixture(worker: CaptureWorker, nextTicket: @escaping () -> (UInt64, UInt64)?) {
+    private func runUX04Fixture(worker: CaptureWorker, nextTicket: @escaping () -> (UInt64, UInt64)?, directory: URL) {
         sample()
         func spin(_ condition: @escaping () -> Bool, timeout: TimeInterval = 8) -> Bool {
             let deadline = Date().addingTimeInterval(timeout)
@@ -1171,6 +1171,21 @@ final class DeviceProbe: NSObject {
                 return true
             }
             return ok ? out : nil
+        }
+        func canonicalMask(_ data: Data) -> Bool {
+            var good = !data.isEmpty && data.count % 4 == 0
+            data.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                for i in stride(from: 0, to: bytes.count, by: 4) {
+                    let a = bytes[i + 3]
+                    if a == 0 {
+                        if bytes[i] != 0 || bytes[i + 1] != 0 || bytes[i + 2] != 0 { good = false }
+                    } else if bytes[i] != 255 || bytes[i + 1] != 255 || bytes[i + 2] != 255 {
+                        good = false
+                    }
+                }
+            }
+            return good
         }
         func makeFrame(_ w: Int, _ h: Int) throws -> Frozen {
             let size = try PixelSize(w, h)
@@ -1387,7 +1402,10 @@ final class DeviceProbe: NSObject {
             sv.inlineCommitEditorForTest("你好 UX04")
             let textAdded = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .text && $0.text == "你好 UX04" } }
             let text0 = sv.inlineAnnotationsForTest.first { $0.kind == .text }
-            let textMaskOk = text0.map { $0.maskWidth > 0 && $0.maskData != nil && $0.start.x16 % 16 == 0 } == true
+            let textMaskOk = text0.map {
+                $0.maskWidth > 0 && $0.maskData != nil && $0.start.x16 % 16 == 0
+                    && canonicalMask($0.maskData!)
+            } == true
             let mask0 = text0?.maskData
             sv.keyDown(with: key(6, chars: "z", flags: .command))
             let textUndoOk = spin { !sv.inlineAnnotationsForTest.contains { $0.kind == .text } }
@@ -2103,11 +2121,256 @@ final class DeviceProbe: NSObject {
             win.orderOut(nil)
             try? FileManager.default.removeItem(at: docDir)
 
+            // Phase E (UX04.2): all five tools overlap in one synthetic editable document.
+            // Compare host preview, copied PNG, editable reopen, host/CLI export and
+            // flattened share pixel-for-pixel; verify canonical text masks and privacy.
+            var maskPixelOk = false
+            var parityHostOk = false
+            var parityCliOk = false
+            do {
+                let parityDir = directory.appendingPathComponent("ux042", isDirectory: true)
+                try FileManager.default.createDirectory(at: parityDir, withIntermediateDirectories: true)
+                let editableURL = parityDir.appendingPathComponent("parity.capart")
+                let copyURL = parityDir.appendingPathComponent("parity-copy.png")
+                let shareURL = parityDir.appendingPathComponent("parity-share.capart")
+                let side = 192
+                var bytes = [UInt8]()
+                bytes.reserveCapacity(side * side * 4)
+                for y in 0..<side {
+                    for x in 0..<side {
+                        let r = (x * 3 + y * 2) & 0xff
+                        let g = (y * 5 + 40) & 0xff
+                        let b = ((x ^ y) * 3 + 30) & 0xff
+                        bytes.append(UInt8(r))
+                        bytes.append(UInt8(g))
+                        bytes.append(UInt8(b))
+                        bytes.append(255)
+                    }
+                }
+                let rgba = Data(bytes)
+                var phaseDone = false
+                var phaseError: String?
+                var previewPixels: Data?
+                var previewVersion: UInt64 = 0
+                let sharedMask = try TextMask.make(text: "共享 UX04.2", fontSize: 20)
+                let maskCanonicalOut = canonicalMask(sharedMask.data)
+                var reopenEqual = false
+                var geometryMaskSame = false
+                worker.enqueue({ bridge -> Void in
+                    guard let (g1, e1) = nextTicket() else { throw CaptureFailure(4) }
+                    let t1 = try bridge.begin(g1, epoch: e1)
+                    do {
+                        try bridge.ingest(t1, rgba: rgba, width: side, height: side)
+                        try bridge.startEditing(t1, assumed: true)
+                        var version: UInt64 = 0
+                        func apply(_ drawing: Drawing) throws {
+                            try bridge.edit(t1, at: version, drawing)
+                            version += 1
+                        }
+                        func pt(_ x: Int, _ y: Int) -> CapturePoint {
+                            CapturePoint(x16: Int64(x) * 16, y16: Int64(y) * 16)
+                        }
+                        var ellipse = Drawing(command: UInt32(SP_ELLIPSE))
+                        ellipse.rgba = 0x00b4ffff
+                        ellipse.fillRGBA = 0x0078ff80
+                        ellipse.width16 = 32
+                        ellipse.points = [pt(12, 12), pt(140, 140)]
+                        try apply(ellipse)
+                        var highlight = Drawing(command: UInt32(SP_HIGHLIGHT))
+                        highlight.rgba = 0xffdc00a0
+                        highlight.fillRGBA = 0xffdc0050
+                        highlight.width16 = 32
+                        highlight.points = [pt(24, 24), pt(150, 150)]
+                        try apply(highlight)
+                        var mosaic = Drawing(command: UInt32(SP_MOSAIC))
+                        mosaic.rgba = 0xc8c8c880
+                        mosaic.width16 = 32
+                        mosaic.aux = 8
+                        mosaic.points = [pt(36, 36), pt(120, 120)]
+                        try apply(mosaic)
+                        var step = Drawing(command: UInt32(SP_STEP))
+                        step.rgba = 0xffffffff
+                        step.width16 = 32
+                        step.aux = 3
+                        step.points = [pt(48, 48), pt(84, 84)]
+                        try apply(step)
+                        var text = Drawing(command: UInt32(SP_TEXT))
+                        text.rgba = 0xff1e1eff
+                        text.width16 = 32
+                        text.aux = 320
+                        text.points = [pt(30, 30), pt(30 + sharedMask.width, 30 + sharedMask.height)]
+                        text.text = "共享 UX04.2"
+                        text.mask = sharedMask.data
+                        text.maskWidth = UInt32(sharedMask.width)
+                        text.maskHeight = UInt32(sharedMask.height)
+                        try apply(text)
+                        let frame = try bridge.preview(t1)
+                        previewPixels = frame.pixels
+                        previewVersion = frame.version
+                        try bridge.writeDocument(t1, to: editableURL, version: frame.version, share: false)
+                        try bridge.end(t1)
+                    } catch {
+                        _ = try? bridge.end(t1)
+                        throw error
+                    }
+                    // Preview leaves action pixels on t1; output rendering uses
+                    // a fresh ticket on the same surviving document.
+                    guard let (g1b, e1b) = nextTicket() else { throw CaptureFailure(4) }
+                    let t1b = try bridge.begin(g1b, epoch: e1b)
+                    do {
+                        try bridge.renderForOutput(t1b)
+                        try bridge.prepare(t1b)
+                        let copyPng = try bridge.png(t1b)
+                        try copyPng.write(to: copyURL)
+                        try bridge.end(t1b)
+                    } catch {
+                        _ = try? bridge.end(t1b)
+                        throw error
+                    }
+                    try bridge.closeDocument()
+                    guard let (g2, e2) = nextTicket() else { throw CaptureFailure(4) }
+                    let t2 = try bridge.begin(g2, epoch: e2)
+                    do {
+                        try bridge.openDocument(t2, editableURL)
+                        let snap = try bridge.previewSnapshot(t2)
+                        reopenEqual = snap.frame.pixels == previewPixels
+                            && snap.frame.size.width == side && snap.frame.size.height == side
+                        let texts = snap.annotations.filter { $0.kind == .text }
+                        geometryMaskSame = texts.count == 1
+                            && texts[0].maskData == sharedMask.data
+                            && canonicalMask(texts[0].maskData ?? Data())
+                        try bridge.writeDocument(t2, to: shareURL, version: snap.frame.version, share: true)
+                        try bridge.end(t2)
+                    } catch {
+                        _ = try? bridge.end(t2)
+                        throw error
+                    }
+                    try bridge.closeDocument()
+                }) { result in
+                    if case .failure(let error) = result { phaseError = error.localizedDescription }
+                    phaseDone = true
+                }
+                guard spin({ phaseDone }, timeout: 20), phaseError == nil, previewPixels != nil else {
+                    record("ux042_fixture_error parity \(phaseError ?? "missing preview")")
+                    throw CaptureFailure(Int32(SP_CODEC))
+                }
+                var preview: Data? = previewPixels
+                previewPixels = nil
+                maskPixelOk = maskCanonicalOut && geometryMaskSame
+                var copyDecodedOk = false
+                if let copyData = try? Data(contentsOf: copyURL),
+                   let decoded = decodeRGBA(copyData, width: side, height: side) {
+                    copyDecodedOk = decoded == preview!
+                }
+                var shareHostOk = false
+                if let shareManifestData = try? Data(contentsOf: shareURL.appendingPathComponent("manifest.json")),
+                   let shareJSON = try? JSONSerialization.jsonObject(with: shareManifestData) as? [String: Any],
+                   let shareResources = shareJSON["resources"] as? [[String: Any]],
+                   shareResources.count == 1,
+                   let res = shareResources.first,
+                   let role = res["role"] as? String, role == "rendered",
+                   let resPath = res["path"] as? String,
+                   let resourceFiles = try? FileManager.default.contentsOfDirectory(
+                       atPath: shareURL.appendingPathComponent("resources").path),
+                   resourceFiles == [URL(fileURLWithPath: resPath).lastPathComponent],
+                   shareJSON["source"] is NSNull,
+                   (shareJSON["annotations"] as? [Any])?.isEmpty == true,
+                   (shareJSON["required_features"] as? [Any])?.isEmpty == true,
+                   let manifestText = String(data: shareManifestData, encoding: .utf8),
+                   !manifestText.contains("共享 UX04.2") && !manifestText.contains("mask-")
+                        && !manifestText.contains("ellipse") && !manifestText.contains("mosaic"),
+                   let sharePng = try? Data(contentsOf: shareURL.appendingPathComponent(resPath)),
+                   let sharePixels = decodeRGBA(sharePng, width: side, height: side) {
+                    shareHostOk = sharePixels == preview!
+                }
+
+                // CLI export-image, share PNG/.capart and validate must match the host preview.
+                func findCLI() -> String? {
+                    if let env = ProcessInfo.processInfo.environment["SIGHTPARCEL_CLI"],
+                       FileManager.default.isExecutableFile(atPath: env) { return env }
+                    let cwd = FileManager.default.currentDirectoryPath
+                    for rel in ["target/release/sightparcel-cli", "target/x86_64-apple-darwin/release/sightparcel-cli"] {
+                        let path = URL(fileURLWithPath: cwd).appendingPathComponent(rel).path
+                        if FileManager.default.isExecutableFile(atPath: path) { return path }
+                    }
+                    return nil
+                }
+                func runCLI(_ cli: String, _ args: [String]) -> (Int32, Data, Data)? {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: cli)
+                    proc.arguments = args
+                    let outPipe = Pipe(), errPipe = Pipe()
+                    proc.standardOutput = outPipe
+                    proc.standardError = errPipe
+                    do {
+                        try proc.run()
+                        proc.waitUntilExit()
+                        return (proc.terminationStatus,
+                                outPipe.fileHandleForReading.readDataToEndOfFile(),
+                                errPipe.fileHandleForReading.readDataToEndOfFile())
+                    } catch { return nil }
+                }
+                var cliOk = false
+                if let cli = findCLI() {
+                    let cliExport = parityDir.appendingPathComponent("cli-export.png")
+                    let cliSharePng = parityDir.appendingPathComponent("cli-share.png")
+                    let cliShareDir = parityDir.appendingPathComponent("cli-share.capart")
+                    let validate = runCLI(cli, ["validate", editableURL.path])
+                    let validateOk = validate?.0 == 0
+                        && String(data: validate?.1 ?? Data(), encoding: .utf8)?.contains("\"command\":\"validate\"") == true
+                    var exportOk = false
+                    if let res = runCLI(cli, ["export-image", editableURL.path, cliExport.path]), res.0 == 0,
+                       let data = try? Data(contentsOf: cliExport),
+                       let decoded = decodeRGBA(data, width: side, height: side) {
+                        exportOk = decoded == preview!
+                    }
+                    var sharePngOk = false
+                    if let res = runCLI(cli, ["share", editableURL.path, cliSharePng.path]), res.0 == 0,
+                       let data = try? Data(contentsOf: cliSharePng),
+                       let decoded = decodeRGBA(data, width: side, height: side) {
+                        sharePngOk = decoded == preview!
+                    }
+                    var shareDirOk = false
+                    if let res = runCLI(cli, ["share", editableURL.path, cliShareDir.path]), res.0 == 0,
+                       let manifestData = try? Data(contentsOf: cliShareDir.appendingPathComponent("manifest.json")),
+                       let json = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
+                       let resources = json["resources"] as? [[String: Any]], resources.count == 1,
+                       let role = resources[0]["role"] as? String, role == "rendered",
+                       let path = resources[0]["path"] as? String,
+                       let files = try? FileManager.default.contentsOfDirectory(atPath: cliShareDir.appendingPathComponent("resources").path),
+                       files == [URL(fileURLWithPath: path).lastPathComponent],
+                       json["source"] is NSNull,
+                       (json["annotations"] as? [Any])?.isEmpty == true,
+                       (json["required_features"] as? [Any])?.isEmpty == true,
+                       let sharePng = try? Data(contentsOf: cliShareDir.appendingPathComponent(path)),
+                       let decoded = decodeRGBA(sharePng, width: side, height: side) {
+                        shareDirOk = decoded == preview!
+                    }
+                    cliOk = validateOk && exportOk && sharePngOk && shareDirOk
+                    record("ux042_cli validate \(validateOk) export \(exportOk) share_png \(sharePngOk) share_dir \(shareDirOk)")
+                } else {
+                    record("ux042_cli missing")
+                }
+                // Release the main-thread preview allocation before checking
+                // that UX04.2 left the shared capture budget at zero.
+                preview = nil
+                let parityClean = capture_budget_used() == 0
+                parityHostOk = phaseError == nil && copyDecodedOk && reopenEqual && shareHostOk && parityClean
+                parityCliOk = cliOk && parityClean
+                record("ux042_host mask_pixels \(maskPixelOk) copy \(copyDecodedOk) reopen \(reopenEqual) share \(shareHostOk) budget_zero \(parityClean) version \(previewVersion)")
+            } catch {
+                detail += " ux042:\(error.localizedDescription)"
+            }
+            let parityOk = parityHostOk && parityCliOk && maskPixelOk
+            record("ux042_verdict mask_pixels \(maskPixelOk) host \(parityHostOk) cli \(parityCliOk) ok \(parityOk)")
+            if !parityOk { detail += " ux042" }
+
             let verdict: [(String, Bool)] = [
                 ("ellipse", ellipseOk), ("highlight", highlightOk), ("frozen", frozenReleased),
                 ("budget", afterOpenBudget > 0 && afterOpenBudget < fullBytes / 2),
                 ("text", textOk), ("step", stepOk), ("mosaic", mosaicOk), ("copy", pngOk && copied),
-                ("cleanup", cleanA), ("failure", failureOk), ("fresh", freshOk), ("editor", editorOk)
+                ("cleanup", cleanA), ("failure", failureOk), ("fresh", freshOk), ("editor", editorOk),
+                ("maskpixels", maskPixelOk), ("parity", parityHostOk && parityCliOk)
             ]
             for (name, value) in verdict { record("ux04_check \(name) \(value)") }
             // Prove a single failing item fails the aggregate verdict.

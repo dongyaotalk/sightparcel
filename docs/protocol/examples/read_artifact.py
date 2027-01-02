@@ -123,6 +123,10 @@ def read_fixture(parent, name):
             require(r["derivation"] is None)
             require(0 < r["width"] <= 4096 and 0 < r["height"] <= 4096)
             require(r["width"] * r["height"] <= 4 * 1024 * 1024)
+            # Text masks are white coverage: alpha zero has zero RGB (checked by rgba),
+            # and every nonzero-alpha pixel must carry RGB 255.
+            require(all(decoded[i:i+3] == b"\xff\xff\xff"
+                        for i in range(0, len(decoded), 4) if decoded[i+3] != 0))
             masks[r["id"]] = (decoded, r["width"], r["height"])
     require({p.name for p in resources.iterdir()} == expected)
     w, h = source_w, source_h
@@ -172,7 +176,7 @@ def read_fixture(parent, name):
             require(isinstance(text, str) and text and len(text) <= 256 and len(text.encode("utf8")) <= 1024)
             require(all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in text))
             mid = g["mask_resource_id"]
-            require(mid in masks and mid not in mask_refs)
+            require(mid in masks)
             _, mw, mh = masks[mid]
             require(mw * 16 == g["width_16"] and mh * 16 == g["height_16"])
             mask_refs.add(mid)

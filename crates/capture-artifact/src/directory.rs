@@ -364,6 +364,12 @@ fn append_mask_resources(
             return Err(Error::InvalidManifest("resource count exceeds 128"));
         }
         let pixels = *by_id.get(&id).ok_or(Error::InvalidReference)?;
+        if pixels.bounds().x() != 0
+            || pixels.bounds().y() != 0
+            || sightparcel_core::validate_mask_pixels(pixels).is_err()
+        {
+            return Err(Error::InvalidManifest("invalid text mask pixels or origin"));
+        }
         let (hash, len) = encode_and_store(pixels, cancel, blobs, total_encoded)?;
         resources.push(ResourceEntry {
             id,
@@ -787,6 +793,12 @@ fn inspect_directory(
             .find(|res| res.id == source.resource_id)?;
         Some((&entry.sha256, crate::composite::Coverage::new(map)))
     });
+    let mask_hashes: BTreeSet<String> = manifest
+        .resources
+        .iter()
+        .filter(|r| r.role == ResourceRole::Mask)
+        .map(|r| r.sha256.clone())
+        .collect();
     let mut loaded_pixels = None;
     let mut loaded_masks: BTreeMap<String, Pixels> = BTreeMap::new();
     for (sha256, (expected_len, expected_w, expected_h)) in expected_hashes {
@@ -813,7 +825,8 @@ fn inspect_directory(
             .as_ref()
             .filter(|(hash, _)| **hash == sha256)
             .map(|(_, c)| c);
-        let (w, h) = verify_png_resource(&buf, budget, cancel, coverage)?;
+        let is_mask = mask_hashes.contains(&sha256);
+        let (w, h) = verify_png_resource(&buf, budget, cancel, coverage, is_mask)?;
         if (w, h) != (expected_w, expected_h) {
             return Err(Error::ResourceMismatch);
         }
