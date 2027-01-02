@@ -794,5 +794,690 @@ final class ScrollProbe {
             self.finish(ok)
         }
     }
+    // MARK: - UX06 synthetic scroll-review fixture
+
+    private func ux06Record(_ message: String) {
+        print(message)
+        fflush(stdout)
+    }
+
+    private func ux06Spin(_ condition: @escaping () -> Bool, timeout: TimeInterval = 20) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+        }
+        return condition()
+    }
+
+    private func ux06Code(_ error: Error?) -> Int32? {
+        if let failure = error as? CaptureFailure { return failure.code }
+        if let failure = error as? ScrollFailure { return failure.code }
+        return nil
+    }
+
+    private func ux06MakeTarget() -> (DisplayTopology, ScreenCapture.RegionTarget)? {
+        guard let screen = NSScreen.screens.first,
+              let topology = try? DisplayTopology.current() else { return nil }
+        guard let display = try? topology.activeSingleDisplay(at: CGPoint(x: screen.frame.midX, y: screen.frame.midY)) else {
+            return nil
+        }
+        let box = CGRect(
+            x: floor(screen.frame.midX - 320),
+            y: floor(screen.frame.midY - 240),
+            width: 640, height: 480
+        )
+        let sx = CGFloat(display.size.width) / display.frame.width
+        let sy = CGFloat(display.size.height) / display.frame.height
+        let pixels = CGRect(
+            x: (box.minX - display.frame.minX) * sx,
+            y: (display.frame.maxY - box.maxY) * sy,
+            width: box.width * sx,
+            height: box.height * sy
+        )
+        guard let target = try? ScreenCapture.RegionTarget.make(display: display, selectionPixels: pixels) else {
+            return nil
+        }
+        return (topology, target)
+    }
+
+    private func ux06Doc(width: Int, height: Int, headerRows: Int = 0) -> Data {
+        var data = Data(count: width * height * 4)
+        data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Void in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for y in 0..<height {
+                let band: Int = y / 24
+                for x in 0..<width {
+                    let i: Int = (y * width + x) * 4
+                    let r: Int
+                    let g: Int
+                    let b: Int
+                    if y < headerRows {
+                        let stripe: Bool = ((x / 16) % 2) == 0
+                        r = stripe ? 22 : 32
+                        g = stripe ? 26 : 38
+                        b = stripe ? 34 : 46
+                    } else if x % 32 == 0 || y % 24 == 0 {
+                        r = 240; g = 240; b = 240
+                    } else {
+                        let sum1: Int = y * 17 + x * 3 + band * 53
+                        let xor1: Int = (y * 7) ^ (x * 11)
+                        let sum2: Int = band * 37 + (y % 24) * 9
+                        r = sum1 & 0xFF
+                        g = xor1 & 0xFF
+                        b = sum2 & 0xFF
+                    }
+                    bytes[i] = UInt8(r)
+                    bytes[i + 1] = UInt8(g)
+                    bytes[i + 2] = UInt8(b)
+                    bytes[i + 3] = 255
+                }
+            }
+        }
+        return data
+    }
+
+    private func ux06Slice(_ doc: Data, width: Int, offset: Int, viewHeight: Int) -> Data {
+        let row = width * 4
+        return Data(doc[(offset * row)..<((offset + viewHeight) * row)])
+    }
+
+    private func ux06T10Document() -> Data {
+        let doc = ux06Doc(width: 1280, height: 1960, headerRows: 56)
+        return doc
+    }
+
+    private func ux06T10Frames(_ doc: Data) -> [Data] {
+        let width = 1280, viewHeight = 960, headerRows = 56
+        let header = doc[0..<(headerRows * width * 4)]
+        return [0, 200, 400, 600, 800, 1000].map { offset in
+            var frame = ux06Slice(doc, width: width, offset: offset, viewHeight: viewHeight)
+            frame.replaceSubrange(0..<(headerRows * width * 4), with: header)
+            return frame
+        }
+    }
+
+    private func ux06PeriodicDoc(width: Int, height: Int) -> Data {
+        var data = Data(count: width * height * 4)
+        data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Void in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for y in 0..<height {
+                let v: Int = (y % 32) * 7
+                for x in 0..<width {
+                    let i: Int = (y * width + x) * 4
+                    bytes[i] = UInt8(v & 0xFF)
+                    bytes[i + 1] = UInt8((v + 40) & 0xFF)
+                    bytes[i + 2] = 180
+                    bytes[i + 3] = 255
+                }
+            }
+        }
+        return data
+    }
+
+    private func ux06Decode(_ data: Data) -> (width: Int, height: Int, rgba: Data)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let width = image.width, height = image.height
+        var out = Data(count: width * height * 4)
+        let ok = out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? (width, height, out) : nil
+    }
+
+    private func ux06FindCLI() -> String? {
+        if let env = ProcessInfo.processInfo.environment["SIGHTPARCEL_CLI"],
+           FileManager.default.isExecutableFile(atPath: env) { return env }
+        let cwd = FileManager.default.currentDirectoryPath
+        for rel in ["target/release/sightparcel-cli", "target/x86_64-apple-darwin/release/sightparcel-cli"] {
+            let path = URL(fileURLWithPath: cwd).appendingPathComponent(rel).path
+            if FileManager.default.isExecutableFile(atPath: path) { return path }
+        }
+        return nil
+    }
+
+    private func ux06RunCLI(_ cli: String, _ args: [String]) -> (Int32, Data, Data)? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cli)
+        proc.arguments = args
+        let outPipe = Pipe(), errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return (proc.terminationStatus,
+                    outPipe.fileHandleForReading.readDataToEndOfFile(),
+                    errPipe.fileHandleForReading.readDataToEndOfFile())
+        } catch { return nil }
+    }
+
+    private func ux06FileList(_ url: URL) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: url.path).sorted()) ?? []
+    }
+
+    // Permission-free UX06 fixture: real AppKit panels, synthetic 1280x960
+    // frames, private pasteboard, isolated temporary directory, real worker/ABI.
+    func startUX06Fixture() {
+        sampleMemory()
+        let previousLanguage = L10n.overrideLanguage
+        L10n.overrideLanguage = .en
+        defer { L10n.overrideLanguage = previousLanguage }
+
+        var checks: [(String, Bool)] = []
+        var failures = [String]()
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            checks.append((name, ok))
+            if !ok { failures.append(name) }
+            ux06Record("ux06_check \(name) \(ok)\(detail.isEmpty ? "" : " \(detail)")")
+        }
+
+        guard let (topology, target) = ux06MakeTarget() else {
+            ux06Record("ux06_setup_failed")
+            ux06Record("ux06_fixture false")
+            finish(false)
+            return
+        }
+        var board = NSPasteboard.withUniqueName()
+        board.clearContents()
+        let baseBoardCount = board.changeCount
+        let root = directory.appendingPathComponent("ux06", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // Device fixture must use private clipboard and isolated output folders.
+        let compactSelection = CGRect(x: 320, y: 180, width: 160, height: 240)
+        let compactScreen = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let compactBorder = ScrollBorderPanel(selectionScreenRect: compactSelection)
+        let compactPanel = ScrollControlPanel(
+            selectionScreenRect: compactSelection, screenFrame: compactScreen,
+            onAction: { _ in }, onCancel: {}
+        )
+        let compactPanelPresent = compactPanel != nil
+        let compactInside = compactPanel.flatMap { panel -> Bool in
+            compactScreen.insetBy(dx: 8, dy: 8).contains(panel.frame)
+                && !panel.frame.intersects(compactSelection)
+                && panel.isCompactLayout
+                && panel.stripView.compact
+        } ?? false
+        let compactOK = compactBorder.ignoresMouseEvents && !compactBorder.canBecomeKey
+            && compactPanelPresent && compactInside
+        compactBorder.detach()
+        compactPanel?.detach()
+        check("control_compact", compactOK)
+
+        let fullDoc = ux06T10Document()
+        let fullFrames = ux06T10Frames(fullDoc)
+        var feedLatencies = [UInt64]()
+        var reviewLedgerBytes: UInt64 = 0
+        var previewBytes = 0
+        var secondSessionOK = false
+        var nextSessionOK = false
+
+        // A. Full T10 six-frame 1280x960 review -> explicit Copy only, no implicit output.
+        do {
+            let dir = root.appendingPathComponent("review", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var completed: (Error?, String)?
+            var attempts = 0
+            var pausedAtSix = false
+            let ctrl = ScrollCaptureController(
+                target: target, topology: topology, worker: worker, pasteboard: board,
+                isPermissionAllowed: { true }, nextTicket: nextTicket,
+                onStatus: { _ in }, onEdit: { _, _ in }, onPin: { _, _, _, _ in },
+                onComplete: { error, message in completed = (error, message) }
+            )!
+            ctrl.onSampleAttempt = { attempts += 1 }
+            ctrl.onProgress = { [weak ctrl] progress, tStart, tDone in
+                if tDone >= tStart { feedLatencies.append(tDone - tStart) }
+                if progress.framesMerged >= 6 && !pausedAtSix {
+                    pausedAtSix = true
+                    ctrl?.setSamplingPaused(true)
+                }
+            }
+            ctrl.startSynthetic(frames: fullFrames, width: 1280, height: 960)
+            let reachedSix = ux06Spin({ pausedAtSix || completed != nil }, timeout: 30)
+            if reachedSix, let panel = ctrl.controlPanel, panel.reviewButton.isEnabled {
+                panel.reviewButton.performClick(nil)
+            }
+            let reviewReady = ux06Spin({ ctrl.reviewPanel != nil || completed != nil }, timeout: 20)
+            if reviewReady, let review = ctrl.reviewPanel, let info = ctrl.reviewState {
+                reviewLedgerBytes = capture_budget_used()
+                previewBytes = review.previewByteCount
+                let attemptsAtReview = attempts
+                let boardAtReview = board.changeCount
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.65))
+                let bounded = info.totalSegments == 1 && info.width == 1280 && info.height == 1960
+                    && info.totalHeight == 1960 && info.viewportHeight == 960 && info.minOverlapRows == 240
+                    && review.previewPixelSize != nil
+                    && review.previewPixelSize!.width <= 240 && review.previewPixelSize!.height <= 360
+                    && review.hasPreview
+                    && review.copyButton.isEnabled && review.overlapLabel.isHidden
+                    && review.dimensionsLabel.stringValue.contains("1280 × 1960")
+                    && review.viewportLabel.stringValue.contains("1280 × 960")
+                    && review.segmentsLabel.stringValue.contains("1")
+                let noSamplingAfterComplete = attempts == attemptsAtReview
+                let noImplicitOutput = board.changeCount == boardAtReview && boardAtReview == baseBoardCount
+                    && ux06FileList(dir).isEmpty && reviewLedgerBytes > 0 && previewBytes > 0
+                    && previewBytes <= 240 * 360 * 4
+                check("review_bounded_no_output", bounded && noSamplingAfterComplete && noImplicitOutput,
+                      "attempts \(attempts) preview \(previewBytes) ledger \(reviewLedgerBytes)")
+                review.copyButton.performClick(nil)
+            } else {
+                check("review_bounded_no_output", false, "review_not_ready")
+            }
+            _ = ux06Spin({ completed != nil }, timeout: 20)
+            let done = completed
+            let png = board.data(forType: .png)
+            let boardAfterCopy = board.changeCount
+            let decoded = png.flatMap { ux06Decode($0) }
+            var headerOK = false
+            var seamsOK = false
+            if let decoded {
+                let rowBytes = 1280 * 4
+                let headerRow = fullDoc[0..<rowBytes]
+                headerOK = true
+                for y in 0..<56 where decoded.rgba[y * rowBytes..<(y * rowBytes + rowBytes)] != headerRow {
+                    headerOK = false; break
+                }
+                seamsOK = true
+                for y in [55, 56, 959, 960, 1159, 1160, 1559, 1560, 1959] {
+                    if decoded.rgba[y * rowBytes..<(y * rowBytes + rowBytes)]
+                        != fullDoc[y * rowBytes..<(y * rowBytes + rowBytes)] {
+                        seamsOK = false; break
+                    }
+                }
+            }
+            let copyOK = done?.0 == nil && done?.1 == L10n.scrollCopiedPng
+                && ctrl.isActiveForTest == false && ctrl.reviewPanel == nil
+                && decoded?.width == 1280 && decoded?.height == 1960
+                && decoded?.rgba == fullDoc && headerOK && seamsOK
+                && ux06FileList(dir).isEmpty && boardAfterCopy > baseBoardCount
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.45))
+            let noLate = board.changeCount == boardAfterCopy && ux06FileList(dir).isEmpty
+            board.releaseGlobally()
+            board = NSPasteboard.withUniqueName()
+            board.clearContents()
+            let budgetZero = ux06Spin({ capture_budget_used() == 0 }, timeout: 5)
+            check("t10_review_copy_pixels", copyOK && noLate && budgetZero,
+                  "error \(String(describing: done?.0)) msg \(done?.1 ?? "-") dims \(decoded.map { "\($0.width)x\($0.height)" } ?? "none") header \(headerOK) seams \(seamsOK) budget0 \(budgetZero)")
+        }
+
+        // B. Full T10 review -> explicit Save .capart and independent CLI readback.
+        do {
+            let capartURL = root.appendingPathComponent("full-scroll.capart", isDirectory: true)
+            let boardBefore = board.changeCount
+            var completed: (Error?, String)?
+            var pausedAtSix = false
+            let ctrl = ScrollCaptureController(
+                target: target, topology: topology, worker: worker, pasteboard: board,
+                isPermissionAllowed: { true }, nextTicket: nextTicket,
+                onStatus: { _ in }, onEdit: { _, _ in }, onPin: { _, _, _, _ in },
+                onComplete: { error, message in completed = (error, message) }
+            )!
+            ctrl.onProgress = { [weak ctrl] progress, _, _ in
+                if progress.framesMerged >= 6 && !pausedAtSix {
+                    pausedAtSix = true
+                    ctrl?.setSamplingPaused(true)
+                }
+            }
+            ctrl.startSynthetic(frames: fullFrames, width: 1280, height: 960)
+            let reachedSix = ux06Spin({ pausedAtSix || completed != nil }, timeout: 30)
+            if reachedSix, let panel = ctrl.controlPanel, panel.reviewButton.isEnabled {
+                panel.reviewButton.performClick(nil)
+            }
+            let reviewReady = ux06Spin({ ctrl.reviewPanel != nil || completed != nil }, timeout: 20)
+            nextSessionOK = reviewReady && ctrl.reviewPanel != nil
+            if ctrl.reviewPanel != nil {
+                ctrl.chooseReview(.saveCapart, directURL: capartURL)
+            }
+            _ = ux06Spin({ completed != nil }, timeout: 20)
+            let done = completed
+            let saved = FileManager.default.fileExists(atPath: capartURL.path)
+            let manifestURL = capartURL.appendingPathComponent("manifest.json")
+            var scrollFeature = false
+            if let data = try? Data(contentsOf: manifestURL),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let features = json["required_features"] as? [String] {
+                scrollFeature = features.contains("scroll-1")
+            }
+            var cliOK = false
+            if let cli = ux06FindCLI() {
+                let validate = ux06RunCLI(cli, ["validate", capartURL.path])
+                let validateOK = validate?.0 == 0
+                    && String(data: validate?.1 ?? Data(), encoding: .utf8)?.contains("\"command\":\"validate\"") == true
+                let cliPNG = root.appendingPathComponent("cli-export.png")
+                let exp = ux06RunCLI(cli, ["export-image", capartURL.path, cliPNG.path])
+                var exportOK = false
+                if exp?.0 == 0, let data = try? Data(contentsOf: cliPNG), let decoded = ux06Decode(data) {
+                    exportOK = decoded.width == 1280 && decoded.height == 1960 && decoded.rgba == fullDoc
+                }
+                cliOK = validateOK && exportOK
+                ux06Record("ux06_cli validate \(validateOK) export \(exportOK)")
+            } else {
+                ux06Record("ux06_cli missing")
+            }
+            let saveOK = done?.0 == nil && saved && scrollFeature && cliOK
+                && board.changeCount == boardBefore && ctrl.isActiveForTest == false
+            let budgetZero = ux06Spin({ capture_budget_used() == 0 }, timeout: 5)
+            _ = budgetZero
+            check("t10_review_save_cli", saveOK, "error \(String(describing: done?.0)) msg \(done?.1 ?? "-") saved \(saved) feature \(scrollFeature) cli \(cliOK)")
+            secondSessionOK = saveOK
+            nextSessionOK = nextSessionOK && secondSessionOK
+            check("next_session_available", nextSessionOK)
+        }
+
+        // C. Review cancel releases held segment/preview and never touches pasteboard/files.
+        let smallDoc = ux06Doc(width: 160, height: 240)
+        let smallFrames = [0, 40, 80].map { ux06Slice(smallDoc, width: 160, offset: $0, viewHeight: 120) }
+        let smallExpected = Data(smallDoc.prefix(160 * 200 * 4))
+        do {
+            let dir = root.appendingPathComponent("cancel", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let boardBefore = board.changeCount
+            var completed: (Error?, String)?
+            var attempts = 0
+            var pausedAtThree = false
+            let ctrl = ScrollCaptureController(
+                target: target, topology: topology, worker: worker, pasteboard: board,
+                isPermissionAllowed: { true }, nextTicket: nextTicket,
+                onStatus: { _ in }, onEdit: { _, _ in }, onPin: { _, _, _, _ in },
+                onComplete: { error, message in completed = (error, message) }
+            )!
+            ctrl.onSampleAttempt = { attempts += 1 }
+            ctrl.onProgress = { [weak ctrl] progress, _, _ in
+                if progress.framesMerged >= 3 && !pausedAtThree {
+                    pausedAtThree = true
+                    ctrl?.setSamplingPaused(true)
+                }
+            }
+            ctrl.startSynthetic(frames: smallFrames, width: 160, height: 120)
+            let reached = ux06Spin({ pausedAtThree || completed != nil }, timeout: 20)
+            if reached, let panel = ctrl.controlPanel, panel.reviewButton.isEnabled {
+                panel.reviewButton.performClick(nil)
+            }
+            let reviewReady = ux06Spin({ ctrl.reviewPanel != nil || completed != nil }, timeout: 15)
+            if let panel = ctrl.reviewPanel {
+                let attemptsAtReview = attempts
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+                let noSampling = attempts == attemptsAtReview
+                let pending = ctrl.reviewState?.totalSegments == 1
+                let heldAndPreview = capture_budget_used() > 0 && panel.hasPreview
+                panel.cancelButton.performClick(nil)
+                _ = ux06Spin({ completed != nil }, timeout: 15)
+                let cancelledOK = completed?.0 == nil && completed?.1 == L10n.statusCancelled
+                    && board.changeCount == boardBefore && ux06FileList(dir).isEmpty
+                    && ctrl.isActiveForTest == false && ctrl.reviewPanel == nil
+                let zero = ux06Spin({ capture_budget_used() == 0 }, timeout: 5)
+                _ = zero
+                check("review_cancel_release", reviewReady && noSampling && pending && heldAndPreview
+                      && cancelledOK && zero,
+                      "ready \(reviewReady) samples \(noSampling) pending \(pending) held \(heldAndPreview) cancelled \(cancelledOK) zero \(zero) err \(String(describing: completed?.0)) msg \(completed?.1 ?? "-")")
+            } else {
+                check("review_cancel_release", false, "review_not_ready")
+            }
+        }
+
+        // D. Preserved direct Copy fast exit after review cancel and next session usability.
+        do {
+            let boardBefore = board.changeCount
+            var completed: (Error?, String)?
+            var pausedAtThree = false
+            let ctrl = ScrollCaptureController(
+                target: target, topology: topology, worker: worker, pasteboard: board,
+                isPermissionAllowed: { true }, nextTicket: nextTicket,
+                onStatus: { _ in }, onEdit: { _, _ in }, onPin: { _, _, _, _ in },
+                onComplete: { error, message in completed = (error, message) }
+            )!
+            ctrl.onProgress = { [weak ctrl] progress, _, _ in
+                if progress.framesMerged >= 3 && !pausedAtThree {
+                    pausedAtThree = true
+                    ctrl?.setSamplingPaused(true)
+                }
+            }
+            ctrl.startSynthetic(frames: smallFrames, width: 160, height: 120)
+            let reached = ux06Spin({ pausedAtThree || completed != nil }, timeout: 20)
+            if reached { ctrl.requestFinish(.copy) }
+            _ = ux06Spin({ completed != nil }, timeout: 15)
+            let png = board.data(forType: .png)
+            let decoded = png.flatMap { ux06Decode($0) }
+            let copied = completed?.0 == nil && completed?.1 == L10n.scrollCopiedPng
+                && board.changeCount > boardBefore && decoded?.width == 160 && decoded?.height == 200
+                && decoded?.rgba == smallExpected && ctrl.isActiveForTest == false
+            board.releaseGlobally()
+            board = NSPasteboard.withUniqueName()
+            board.clearContents()
+            let budgetZero = ux06Spin({ capture_budget_used() == 0 }, timeout: 5)
+            check("direct_copy_fast", copied && budgetZero,
+                  "error \(String(describing: completed?.0)) msg \(completed?.1 ?? "-") dims \(decoded.map { "\($0.width)x\($0.height)" } ?? "none") budget0 \(budgetZero)")
+        }
+
+        // E. Multi-part review metadata, partial failure ranges and mid-save cancel.
+        let multiDoc = ux06Doc(width: 160, height: 360)
+        let multiFrames = [0, 60, 120, 180].map { ux06Slice(multiDoc, width: 160, offset: $0, viewHeight: 120) }
+        let multiFirstExpected = Data(multiDoc.prefix(160 * 240 * 4))
+        func startMultiReview(_ label: String, completed: @escaping (Error?, String) -> Void,
+                              ready: @escaping (ScrollCaptureController, ScrollReviewPanel) -> Void) -> (ScrollCaptureController, Bool) {
+            var doneFlag = false
+            var pausedAtSplit = false
+            let ctrl = ScrollCaptureController(
+                target: target, topology: topology, worker: worker, pasteboard: board,
+                isPermissionAllowed: { true }, nextTicket: nextTicket,
+                onStatus: { _ in }, onEdit: { _, _ in }, onPin: { _, _, _, _ in },
+                onComplete: { error, message in doneFlag = true; completed(error, message) }
+            )!
+            ctrl.onProgress = { [weak ctrl] progress, _, _ in
+                if progress.completedSegments == 1 && progress.framesMerged == 1 && !pausedAtSplit {
+                    pausedAtSplit = true
+                    ctrl?.setSamplingPaused(true)
+                }
+            }
+            ctrl.startSynthetic(frames: multiFrames, width: 160, height: 120, maxSegmentRows: 240)
+            let reached = ux06Spin({ pausedAtSplit || doneFlag }, timeout: 20)
+            if reached, let control = ctrl.controlPanel, control.reviewButton.isEnabled {
+                control.reviewButton.performClick(nil)
+            }
+            let panelReady = ux06Spin({ ctrl.reviewPanel != nil || doneFlag }, timeout: 15)
+            if panelReady, let panel = ctrl.reviewPanel { ready(ctrl, panel) }
+            return (ctrl, panelReady)
+        }
+
+        do {
+            let partialDir = root.appendingPathComponent("partial", isDirectory: true)
+            try? FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+            let sentinel = Data("UX06_SENTINEL_PART2".utf8)
+            let sentinelURL = partialDir.appendingPathComponent("multi-part-2.png")
+            try? sentinel.write(to: sentinelURL)
+            let baseURL = partialDir.appendingPathComponent("multi.png")
+            let boardBefore = board.changeCount
+            var completed: (Error?, String)?
+            var reviewed = false
+            let (ctrl, ready) = startMultiReview("partial", completed: { error, message in
+                completed = (error, message)
+            }, ready: { controller, panel in
+                let info = controller.reviewState
+                let boardAtReview = board.changeCount
+                let noImplicit = boardAtReview == boardBefore && self.ux06FileList(partialDir) == ["multi-part-2.png"]
+                let uiOK = info?.totalSegments == 2 && info?.height == 240 && info?.totalHeight == 360
+                    && info?.viewportHeight == 120 && info?.minOverlapRows == 30
+                    && !panel.copyButton.isEnabled && !panel.editButton.isEnabled && !panel.pinButton.isEnabled
+                    && panel.savePngButton.isEnabled && panel.saveCapartButton.isEnabled
+                    && !panel.overlapLabel.isHidden && panel.overlapLabel.stringValue.contains("30")
+                    && panel.segmentsLabel.stringValue == L10n.scrollReviewSegments(current: 1, total: 2)
+                    && panel.noteLabel.stringValue.contains("Multi-part")
+                reviewed = uiOK && noImplicit
+                if !reviewed {
+                    self.ux06Record("ux06_multi_review_failed ui \(uiOK) noImplicit \(noImplicit) info \(String(describing: info)) files \(self.ux06FileList(partialDir))")
+                }
+                if reviewed {
+                    controller.chooseReview(.savePng, directURL: baseURL)
+                } else {
+                    controller.cancel()
+                }
+            })
+            _ = ux06Spin({ completed != nil }, timeout: 20)
+            _ = ready
+            let part1 = partialDir.appendingPathComponent("multi-part-1.png")
+            let part1Data = try? Data(contentsOf: part1)
+            let decoded = part1Data.flatMap { ux06Decode($0) }
+            let sentinelAfter = try? Data(contentsOf: sentinelURL)
+            let message = completed?.1 ?? ""
+            let rangesOK = message.contains("Saved parts 1–1") && message.contains("Parts 2–2 not saved")
+                && message.contains("Adjacent parts overlap by at least 30 px")
+            let budgetZero = ux06Spin({ capture_budget_used() == 0 }, timeout: 5)
+            let ok = reviewed && completed?.0 != nil && decoded?.width == 160 && decoded?.height == 240
+                && decoded?.rgba == multiFirstExpected && sentinelAfter == sentinel
+                && rangesOK && board.changeCount == boardBefore && budgetZero
+            _ = ctrl
+            check("multi_partial_failure", ok, "reviewed \(reviewed) error \(String(describing: completed?.0)) msg \(message) dims \(decoded.map { "\($0.width)x\($0.height)" } ?? "none") ranges \(rangesOK) sentinel \(sentinelAfter == sentinel) board \(board.changeCount == boardBefore) budget0 \(budgetZero)")
+        }
+
+        do {
+            let cancelDir = root.appendingPathComponent("midcancel", isDirectory: true)
+            try? FileManager.default.createDirectory(at: cancelDir, withIntermediateDirectories: true)
+            let baseURL = cancelDir.appendingPathComponent("mid.png")
+            let boardBefore = board.changeCount
+            var completed: (Error?, String)?
+            var started = false
+            let (ctrl, ready) = startMultiReview("midcancel", completed: { error, message in
+                completed = (error, message)
+            }, ready: { controller, _ in
+                started = true
+                controller.cancelAfterFirstSavedSegment = true
+                controller.chooseReview(.savePng, directURL: baseURL)
+            })
+            _ = ux06Spin({ completed != nil }, timeout: 20)
+            _ = ready
+            let part1 = cancelDir.appendingPathComponent("mid-part-1.png")
+            let part2 = cancelDir.appendingPathComponent("mid-part-2.png")
+            let decoded = (try? Data(contentsOf: part1)).flatMap { ux06Decode($0) }
+            let message = completed?.1 ?? ""
+            let ok = started && completed?.0 != nil && FileManager.default.fileExists(atPath: part1.path)
+                && !FileManager.default.fileExists(atPath: part2.path)
+                && decoded?.width == 160 && decoded?.height == 240
+                && decoded?.rgba == multiFirstExpected
+                && message.contains("Saved parts 1–1") && message.contains("Parts 2–2 not saved")
+                && board.changeCount == boardBefore && ux06Spin({ capture_budget_used() == 0 }, timeout: 5)
+            _ = ctrl
+            check("multi_mid_save_cancel", ok, "msg \(message)")
+        }
+
+        // F. Failure modes stay fail-closed with distinct reasons and no stale review/output.
+        let failDoc = ux06Doc(width: 160, height: 300)
+        let reverseFrames = [60, 20].map { ux06Slice(failDoc, width: 160, offset: $0, viewHeight: 120) }
+        let jumpFrames = [0, 100].map { ux06Slice(failDoc, width: 160, offset: $0, viewHeight: 120) }
+        let periodicDoc = ux06PeriodicDoc(width: 160, height: 240)
+        let periodicFrames = [0, 24].map { ux06Slice(periodicDoc, width: 160, offset: $0, viewHeight: 120) }
+        let contentFrameA = Data(ux06Slice(failDoc, width: 160, offset: 0, viewHeight: 120))
+        var contentFrameB = Data(ux06Slice(failDoc, width: 160, offset: 40, viewHeight: 120))
+        contentFrameB.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            for y in 10..<20 {
+                for x in 40..<50 {
+                    let i = (y * 160 + x) * 4
+                    raw[i] = 255; raw[i + 1] = 0; raw[i + 2] = 255; raw[i + 3] = 255
+                }
+            }
+        }
+        let contentFrames = [contentFrameA, contentFrameB]
+        let validThree = [0, 40, 80].map { ux06Slice(failDoc, width: 160, offset: $0, viewHeight: 120) }
+        let lastInvalidFrames = [0, 40, 20].map { ux06Slice(failDoc, width: 160, offset: $0, viewHeight: 120) }
+
+        func runFailure(
+            _ name: String, frames: [Data], width: Int, height: Int,
+            maxRows: UInt32 = 0, maxTicks: Int? = nil,
+            expectedCodes: Set<Int32>, messageNeedles: [String],
+            completeAfterFrames: Int? = nil
+        ) {
+            let dir = root.appendingPathComponent("fail-\(name)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let boardBefore = board.changeCount
+            var completed: (Error?, String)?
+            var readyToFinish = false
+            var attempts = 0
+            let ctrl = ScrollCaptureController(
+                target: target, topology: topology, worker: worker, pasteboard: board,
+                isPermissionAllowed: { true }, nextTicket: nextTicket,
+                onStatus: { _ in }, onEdit: { _, _ in }, onPin: { _, _, _, _ in },
+                onComplete: { error, message in completed = (error, message) }
+            )!
+            ctrl.onSampleAttempt = { attempts += 1 }
+            if let threshold = completeAfterFrames {
+                ctrl.onProgress = { [weak ctrl] progress, _, _ in
+                    if progress.framesMerged >= threshold && !readyToFinish {
+                        readyToFinish = true
+                        ctrl?.setSamplingPaused(true)
+                    }
+                }
+            }
+            ctrl.startSynthetic(
+                frames: frames, width: width, height: height,
+                maxSegmentRows: maxRows, maxSampleTicks: maxTicks
+            )
+            if completeAfterFrames != nil {
+                _ = ux06Spin({ readyToFinish || completed != nil }, timeout: 15)
+                if completed == nil { ctrl.requestFinish(.review) }
+            }
+            _ = ux06Spin({ completed != nil }, timeout: 15)
+            let code = ux06Code(completed?.0)
+            let message = completed?.1 ?? ""
+            let localized = completed?.0?.localizedDescription ?? ""
+            let reasonsOK = code.map { expectedCodes.contains($0) } == true
+                && messageNeedles.contains { message.contains($0) || localized.contains($0) }
+            let noReview = ctrl.reviewPanel == nil && !ctrl.isReviewOpenForTest
+            let noOutput = board.changeCount == boardBefore && ux06FileList(dir).isEmpty
+            let zero = ux06Spin({ capture_budget_used() == 0 }, timeout: 5)
+            let budgetNow = capture_budget_used()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+            let stopped = attempts > 0 && ux06FileList(dir).isEmpty && board.changeCount == boardBefore
+            _ = ctrl
+            check(name, reasonsOK && noReview && noOutput && zero && stopped,
+                  "code \(String(describing: code)) reasons \(reasonsOK) review \(noReview) output \(noOutput) budget \(budgetNow) msg \(message)")
+        }
+
+        runFailure("fail_reverse", frames: reverseFrames, width: 160, height: 120,
+                   expectedCodes: [Int32(SP_STITCH_REVERSE)], messageNeedles: ["reverse"])
+        runFailure("fail_too_fast", frames: jumpFrames, width: 160, height: 120,
+                   expectedCodes: [Int32(SP_STITCH_NO_OVERLAP)], messageNeedles: ["too fast"])
+        runFailure("fail_repeated", frames: periodicFrames, width: 160, height: 120,
+                   expectedCodes: [Int32(SP_STITCH_AMBIGUOUS)], messageNeedles: ["repeated texture"])
+        runFailure("fail_content_change", frames: contentFrames, width: 160, height: 120,
+                   expectedCodes: [Int32(SP_STITCH_LOW_CONFIDENCE), Int32(SP_STITCH_NO_OVERLAP)],
+                   messageNeedles: ["content changed", "too fast"])
+        runFailure("fail_limit", frames: validThree, width: 160, height: 120, maxTicks: 2,
+                   expectedCodes: [Int32(SP_LIMIT)], messageNeedles: ["limit reached"])
+        runFailure("fail_last_frame", frames: lastInvalidFrames, width: 160, height: 120,
+                   expectedCodes: [Int32(SP_STITCH_REVERSE)], messageNeedles: ["reverse"],
+                   completeAfterFrames: 2)
+
+        // G. Resource/performance ledger and aggregate verdict.
+        let finalBudget = capture_budget_used()
+        let budgetZero = finalBudget == 0
+        check("budget_zero", budgetZero, "used \(finalBudget)")
+        let sortedFeed = feedLatencies.sorted()
+        let feedP50 = sortedFeed.isEmpty ? 0 : sortedFeed[(sortedFeed.count - 1) / 2]
+        let feedP95 = sortedFeed.isEmpty ? 0 : sortedFeed[(sortedFeed.count * 95 - 1) / 100]
+        ux06Record("ux06_perf feeds \(sortedFeed.count) p50_us \(feedP50) p95_us \(feedP95) review_ledger \(reviewLedgerBytes) preview_bytes \(previewBytes)")
+
+        var aggregationOK = true
+        for index in checks.indices {
+            var flipped = checks
+            flipped[index].1 = false
+            if flipped.allSatisfy({ $0.1 }) { aggregationOK = false }
+        }
+        ux06Record("ux06_verdict_single_failure \(aggregationOK)")
+        let allOK = !checks.isEmpty && checks.allSatisfy { $0.1 } && aggregationOK
+        sampleMemory()
+        ux06Record("ux06_fixture_ok \(allOK) checks \(checks.count) detail \(failures.joined(separator: ","))")
+        ux06Record("drained \(budgetZero)")
+        ux06Record("ux06_fixture \(allOK)")
+        finish(allOK)
+    }
+
 }
 #endif

@@ -1,0 +1,31 @@
+# Decision 0018 · Bounded macOS scroll review and completion
+
+## Scope
+
+UX06 builds on the T10 stitcher ([Decision 0012](0012-bounded-stitch.md)), the UX01 precheck and external controls, and UX02 localization. It changes only the macOS presentation and completion state machine around the existing safe Rust stitcher. CaptureArtifact 0.1, internal ABI 1.6 (`65542`), the Rust core/artifact/FFI/CLI/schema, versions, dependencies, fonts and permissions are unchanged. The user still scrolls manually; SightParcel injects no scroll or pointer events.
+
+## Control panel and review preview
+
+The external `ScrollControlPanel` remains strictly outside the captured rectangle and keeps the pass-through `ScrollBorderPanel` (`ignoresMouseEvents` and no key/main behavior). The panel adds a bounded vertical `ScrollPreviewStripView` that retains only the existing `64 × 48` RGBA thumbnail (copied out of the ledger-owned preview buffer so AppKit cannot retain a capture lease), draws a bottom-anchored current-viewport band and completed-segment notches, and exposes the current viewport, cumulative height (sum of segment heights; adjacent segments may overlap), segment count and adjacent-overlap hint (`≥` the configured minimum overlap) in the status label, tooltip and accessibility value.
+
+`ScrollControlPanel.layout` first tries the full `860 × 56` panel and then the `660 × 56` compact layout when the regular width cannot fit strictly outside the selection on the usable screen. The compact layout keeps Complete, Copy, Save PNG and Cancel titled; secondary Save .capart, Edit and Pin controls become icon buttons with the same tooltips and accessibility labels. The vertical requirement stays `56 + 20 = 76 pt`, so the UX01 precheck keeps refusing insufficient margins and keeps the frozen overlay open for adjustment. The controller still opens exactly one region stream over the selected rectangle, excludes both guide and control panel windows, and stops output on space/lost-panel changes.
+
+## Complete, direct outputs, cancel and refusal
+
+The capture panel offers **Complete…** as the explicit review path while retaining the fast direct **Copy**, **Save PNG…**, **Save .capart…**, **Edit**, **Pin** and **Cancel Scroll** exits. Complete performs the same single newest-sample drain as the direct exits so the last frame is validated by the existing stitcher rules; it then finalizes with `scrollFinish`. Only a successful finish creates a review generation, pops the first segment into a held ticket and requests one bounded RGBA preview from `scrollPreview` (nearest-neighbour downsample bounded to `240 × 360`, so at most 345,600 preview bytes; the full-size temporary copy and preview are ledger-charged only for the duration of the worker call). The review panel's displayed image is a bounded UI copy; detaching the panel clears its CGImage/Data.
+
+`ScrollReviewPanel` is a separate bounded floating panel shown only after capture has stopped and the border/control panels are detached. It shows the bounded preview, dimensions, cumulative height, current viewport height, part index (`1 / N`), adjacent-overlap minimum for multi-part captures, and an explicit statement that nothing has been written to disk or the clipboard yet. It waits for an explicit choice:
+
+- Single part: **Copy**, **Save PNG…**, **Save .capart…**, **Edit**, **Pin** or **Cancel Scroll**.
+- Multi part: only **Save PNG…** and **Save .capart…** are enabled; **Copy**, **Edit** and **Pin** are disabled with the multi-part reason, while the panel shows part numbering and adjacent overlap.
+- Capture panel direct actions keep their original behavior and do not open review.
+
+The held first segment ticket is reused directly for the chosen output (single-part Copy/Edit/Pin/Save, or the first part of a multi-part save); remaining parts are popped in order with fresh tickets as before. Saving multi-part results keeps `-part-1`, `-part-2`, … names, reports the current part, lists saved/unsaved ranges on partial success, preserves committed parts, and never overwrites an existing destination. Cancel while review is open cancels/retires the held ticket and closes the scroll session; cancel during a segmented save cancels only the pending ticket, preserving already committed files. Failure or cancel never emits a deferred output, never opens a stale review, and never deletes saved files.
+
+## Refusal reasons and ownership
+
+Stitch errors keep failing closed before review: no-overlap reports scroll-too-fast/no overlap, reverse reports reverse direction, ambiguous overlap reports repeated texture, low confidence reports content change/animation/tearing, and the sample budget reports the scroll limit reason (`ScrollFailure` carries the scroll-specific limit text while preserving status code `SP_LIMIT`). A failed last-frame drain fails the whole capture and never presents the previous valid viewport as a complete long image. The shared ledger remains authoritative for captured pixels, held segments, temporary preview copies and prepared PNGs; UI copies are bounded and explicitly released on detach. Clipboard publication copies the encoded PNG out of ledger-owned storage before handing it to `NSPasteboard`, so the capture ledger returns to zero even if AppKit retains the pasteboard data; the fixture also releases its private pasteboard before asserting a zero ledger.
+
+## Verification and limits
+
+`--device-test ux06-fixture <folder>` runs without Screen Recording permission using real AppKit panels, the real worker/FFI, synthetic `1280 × 960` frames from the T10 six-frame synthetic document, a private `NSPasteboard.withUniqueName()` clipboard and a dedicated temporary folder. It verifies the `1280 × 1960` result, 56-pixel fixed header, seams, viewport metadata, bounded preview, no sampling after Complete, no implicit file/clipboard output, explicit Copy/PNG/.capart save, independent ImageIO decode and `sightparcel-cli validate`/`export-image` pixel equality, cancel/partial/mid-save behavior, failure reasons and last-frame refusal, compact layout/pass-through, single-failure aggregation and zero ledger. See [acceptance](../development/acceptance.md#ux06-macos-scroll-review-and-completion) and [measurements](../development/benchmark.md#ux06-scroll-review-and-completion).

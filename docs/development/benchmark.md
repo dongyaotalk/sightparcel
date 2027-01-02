@@ -243,3 +243,27 @@ device-wide gpu% before 85 elapsed_s,percent [(0.0, 43), (0.47, 75), (0.94, 46),
 ```
 
 The GPU readings are machine-wide IOAccelerator observations. They cannot isolate SightParcel or WindowServer. A pasteboard may retain the last PNG (277687 bytes). No sample was requested during the one-second post-stop observation. This is a functional trial, with no throughput or system idle guarantee.
+
+## UX06 scroll review and completion
+
+Single-run Intel Mac observation (`x86_64` Macmini8,1, macOS 15.8.5, 8 GiB, Swift 6.2.4, Rust 1.100.1, `CARGO_BUILD_JOBS=1`, `RUST_TEST_THREADS=1`) from the permission-free `ux06-fixture` on the final `-O` device build. The host was shared with other load during the run, so these are individual observations rather than a target or a paired before/after comparison.
+
+| Observation | Value |
+| --- | ---: |
+| Synthetic feed round trip (`feeds 7`, request to worker callback, includes conversion/stitch/preview preparation) | p50 `21,281` µs / p95 `46,235` µs |
+| Ledger while review holds one `1280 × 1960` segment (excluding detached UI copy) | `10,035,200` bytes |
+| Bounded review preview (`235 × 360` RGBA, UI copy kept outside capture ledger) | `338,400` bytes |
+| Ledger after review copy, review cancel, direct copy, partial multi-part, failures and final shutdown | `0` bytes (`budget_zero true used 0`) |
+| Process sample at fixture start (`ux06-fixture`) | `rss 29,310,976` / `phys_footprint 10,477,568` bytes, `budget 0` |
+| Process sample after all 16 checks (`ux06-fixture`) | `rss 95,510,528` / `phys_footprint 67,960,832` bytes, `budget 0` |
+| T10 result verified (synthetic six-frame document, review path) | `1280 × 1960` RGBA, fixed 56 px header, exact pixel parity through copy/save/ImageIO/CLI |
+
+The worker's `scrollPreview` holds a temporary full-size copy for the duration of the request and releases it before returning; the thumbnail strip and review panel copy their bounded RGBA images out of ledger-owned buffers, and clipboard publication copies the encoded PNG out of ledger-owned data before calling `NSPasteboard.setData`. End-of-fixture RSS/footprint includes warm AppKit/ImageIO/window caches, the test harness and pasteboard objects; it is not an isolated UI-memory comparison and the capture ledger is `0` at every failed/cancelled/successful session boundary and at close.
+
+`ux06_perf` raw observation:
+
+```text
+feeds 7 p50_us 21281 p95_us 46235 review_ledger 10035200 preview_bytes 338400
+```
+
+No same-machine before/after latency comparison, long-duration memory profile, live ScreenCaptureKit scroll timeline or multiple-display GPU measurement was performed for UX06. The existing T10 stress measurements above remain the reference for the Rust stitcher; UX06 changes presentation and completion state only.
