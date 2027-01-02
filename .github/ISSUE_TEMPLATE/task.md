@@ -30,7 +30,13 @@ title: "[Task] "
 
 ### Acceptance criteria
 
-<observable outcomes>
+<observable outcomes, failure cases and exclusions>
+
+For Rust changes, replace the prompts with testable outcomes or explain N/A. Rust 变更逐项写明验收结果，不适用时说明原因。
+
+- Data flow / 数据流向 — Who owns each buffer? Why clone? 谁持有缓冲区？为何克隆？
+- Type boundaries / 类型边界 — Which states and errors are valid? 如何表达合法状态、缺失与失败？
+- Capability contracts / 能力契约 — Which trait and test double exercise failure? 通过什么 Trait 和替身验证失败及清理？
 
 ### Required checks
 
