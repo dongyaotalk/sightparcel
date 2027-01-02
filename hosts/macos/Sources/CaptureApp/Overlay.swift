@@ -125,6 +125,11 @@ final class Overlay: NSPanel {
         display: Display,
         frozen: Frozen,
         restorablePixels: CGRect? = nil,
+        showsMagnifier: Bool = true,
+        toolDefaults: ((Int) -> ToolStyle)? = nil,
+        rememberToolStyles: Bool = true,
+        onSetDefaultStyle: ((Int, ToolStyle) -> Void)? = nil,
+        windowCandidates: [WindowCandidate] = [],
         scrollPrecheck: ((CGRect) -> String?)? = nil,
         openInline: ((CGRect, @escaping (Result<InlineSnapshot, Error>) -> Void) -> Void)? = nil,
         editInline: ((UInt64, Drawing, @escaping (Result<InlineSnapshot, Error>) -> Void) -> Void)? = nil,
@@ -150,6 +155,11 @@ final class Overlay: NSPanel {
             scale: CGFloat(display.size.width) / display.frame.width,
             multiDisplayNote: display.totalDisplays > 1,
             restorablePixels: restorablePixels,
+            showsMagnifier: showsMagnifier,
+            toolDefaults: toolDefaults,
+            rememberToolStyles: rememberToolStyles,
+            onSetDefaultStyle: onSetDefaultStyle,
+            windowCandidates: windowCandidates,
             scrollPrecheck: scrollPrecheck
         )
         canvas.confirm = confirm
@@ -172,6 +182,10 @@ final class Overlay: NSPanel {
 
     func showScrollNotice(_ message: String) {
         canvas.showScrollNotice(message)
+    }
+
+    func setWindowCandidates(_ candidates: [WindowCandidate]) {
+        canvas.setWindowCandidates(candidates)
     }
 
     func inlineOutputFailed(_ message: String) {
@@ -228,6 +242,14 @@ final class SelectionView: NSView {
     private var directPreview = false
     private var restorablePixels: CGRect?
     private var scrollPrecheck: ((CGRect) -> String?)?
+    private var magnifierEnabled = true
+    private var toolDefaultsProvider: ((Int) -> ToolStyle)?
+    private var rememberToolStyles = true
+    private var sessionToolStyles: [Int: ToolStyle] = [:]
+    private var onSetDefaultStyle: ((Int, ToolStyle) -> Void)?
+    private var windowCandidates: [WindowCandidate] = []
+    private var windowCandidateIndex: Int?
+    private var windowNoticeText: String?
     private var hasConfirmed = false
     private var inlineOutputInFlight = false
     private var deferredInlineOutput: Destination?
@@ -343,6 +365,26 @@ final class SelectionView: NSView {
     // Test seam: lets harnesses inject a preview installation failure after an accepted edit.
     var inlinePreviewBuilder: ((InlineSnapshot) throws -> CGImage)?
 
+    func setWindowCandidates(_ candidates: [WindowCandidate]) {
+        windowCandidates = candidates
+        windowCandidateIndex = nil
+        windowNoticeText = nil
+        guard !inlineActive, !hasConfirmed, let frameSize = framePixelSize else { rebuildHUD(); return }
+        // Never overwrite an in-progress gesture or a manual selection when metadata arrives late.
+        if interaction == nil, selectedPixels == nil, let first = candidates.first {
+            selectedPixels = frameSize.clampPixels(first.boundaryPixels)
+            windowCandidateIndex = 0
+            manualToolbarOrigin = nil
+            windowNoticeText = L10n.windowCandidateProgress(1, candidates.count)
+            rebuildHUD()
+        } else {
+            rebuildHUD()
+        }
+    }
+
+    var windowCandidatesForTest: [WindowCandidate] { windowCandidates }
+    var windowCandidateIndexForTest: Int? { windowCandidateIndex }
+
     func inlineCommitEditorForTest(_ value: String) {
         inlineTextField?.stringValue = value
         commitInlineTextEditor()
@@ -425,6 +467,12 @@ final class SelectionView: NSView {
             deleteItem.isEnabled = canDelete
             deleteItem.toolTip = L10n.tooltip(L10n.actionDeleteAnnotation, reason: canDelete ? nil : L10n.reasonNoSelectedObject)
             menu.addItem(deleteItem)
+            let defaultItem = NSMenuItem(title: L10n.editorSetDefaultStyle,
+                                         action: #selector(menuSetDefaultStyle), keyEquivalent: "")
+            defaultItem.target = self
+            defaultItem.isEnabled = editable && (activeTool != nil || selectedAnnotationIndex != nil)
+            defaultItem.toolTip = L10n.preferencesToolDefaultsNote
+            menu.addItem(defaultItem)
             let editorItem = NSMenuItem(title: L10n.actionAnnotate, action: #selector(editSelection), keyEquivalent: "e")
             editorItem.target = self
             editorItem.image = ActionIcon.annotate.image(pointSize: 12.5, description: L10n.actionAnnotate)
@@ -495,6 +543,11 @@ final class SelectionView: NSView {
         scale: CGFloat,
         multiDisplayNote: Bool = false,
         restorablePixels: CGRect? = nil,
+        showsMagnifier: Bool = true,
+        toolDefaults: ((Int) -> ToolStyle)? = nil,
+        rememberToolStyles: Bool = true,
+        onSetDefaultStyle: ((Int, ToolStyle) -> Void)? = nil,
+        windowCandidates: [WindowCandidate] = [],
         scrollPrecheck: ((CGRect) -> String?)? = nil
     ) {
         frozen = frame
@@ -504,10 +557,23 @@ final class SelectionView: NSView {
         self.multiDisplayNote = multiDisplayNote
         self.restorablePixels = restorablePixels.flatMap { frame.size.clampPixels($0) }
         self.scrollPrecheck = scrollPrecheck
+        self.magnifierEnabled = showsMagnifier
+        self.toolDefaultsProvider = toolDefaults
+        self.rememberToolStyles = rememberToolStyles
+        self.sessionToolStyles = [:]
+        self.onSetDefaultStyle = onSetDefaultStyle
+        self.windowCandidates = windowCandidates
+        self.windowCandidateIndex = nil
+        self.windowNoticeText = nil
         hasConfirmed = false
         inlineOutputInFlight = false
         deferredInlineOutput = nil
         selectedPixels = nil
+        if let first = windowCandidates.first, let frameSize = framePixelSize {
+            selectedPixels = frameSize.clampPixels(first.boundaryPixels)
+            windowCandidateIndex = 0
+            windowNoticeText = L10n.windowCandidateProgress(1, windowCandidates.count)
+        }
         interaction = nil
         hoverPoint = nil
         hoveredHandle = nil
@@ -710,6 +776,13 @@ final class SelectionView: NSView {
         inlineAnnotations = []
         inlineBaseImage = nil
         inlinePreviewImage = nil
+        windowCandidates = []
+        windowCandidateIndex = nil
+        windowNoticeText = nil
+        toolDefaultsProvider = nil
+        onSetDefaultStyle = nil
+        sessionToolStyles = [:]
+        magnifierEnabled = true
         inlineCropWidth = 0
         inlineCropHeight = 0
         inlineUndoCount = 0
@@ -1215,11 +1288,19 @@ final class SelectionView: NSView {
             ColorSwatchBar.Entry(name: $0.0, rgba: $0.1)
         }
         let colorBar = ColorSwatchBar(entries: entries, selected: colorIndex)
-        colorBar.onSelect = { [weak self] index in self?.colorIndex = index }
+        colorBar.onSelect = { [weak self] index in
+            guard let self else { return }
+            self.colorIndex = index
+            self.rememberCurrentStyle()
+        }
         colorBar.isControlEnabled = editable
         views.append(colorBar)
         let widthBar = StrokeWidthBar(selected: widthIndex)
-        widthBar.onSelect = { [weak self] index in self?.widthIndex = index }
+        widthBar.onSelect = { [weak self] index in
+            guard let self else { return }
+            self.widthIndex = index
+            self.rememberCurrentStyle()
+        }
         widthBar.isControlEnabled = editable
         views.append(widthBar)
         views.append(ToolbarDividerView())
@@ -1497,7 +1578,7 @@ final class SelectionView: NSView {
 
     private func updateLoupe(safe: CGRect, avoiding blocked: [CGRect]) {
         let shouldShow: Bool
-        if inlineActive {
+        if !magnifierEnabled || inlineActive {
             shouldShow = false
         } else if let active = interaction {
             switch active {
@@ -1791,6 +1872,8 @@ final class SelectionView: NSView {
         let noticeText: String?
         if let scrollNoticeText {
             noticeText = scrollNoticeText
+        } else if let windowNoticeText {
+            noticeText = assumed ? "\(windowNoticeText)\n\(L10n.noticeAssumedSrgb)" : windowNoticeText
         } else if let inlineNoticeText {
             noticeText = assumed ? "\(inlineNoticeText)\n\(L10n.noticeAssumedSrgb)" : inlineNoticeText
         } else if selectedPixels == nil {
@@ -1839,7 +1922,7 @@ final class SelectionView: NSView {
             }
             noticeFrame = chosenNotice
             noticeBgLayer.frame = chosenNotice
-            noticeBgLayer.backgroundColor = (scrollNoticeText != nil || inlineNoticeText != nil)
+            noticeBgLayer.backgroundColor = (scrollNoticeText != nil || inlineNoticeText != nil || windowNoticeText != nil)
                 ? CGColor(srgbRed: 0.72, green: 0.25, blue: 0.12, alpha: 0.94)
                 : CGColor(srgbRed: 0.10, green: 0.12, blue: 0.17, alpha: 0.88)
             noticeBgLayer.isHidden = false
@@ -2734,6 +2817,19 @@ final class SelectionView: NSView {
     private func selectTool(_ tool: InlineTool, toggle: Bool) {
         guard !hasConfirmed, !inlineOutputInFlight, deferredInlineOutput == nil, !inlineDragActive else { return }
         if toggle, activeTool == tool { activeTool = nil } else { activeTool = tool }
+        if let activeTool {
+            let command = Int(activeTool.command)
+            let style: ToolStyle
+            if rememberToolStyles, let remembered = sessionToolStyles[command] {
+                style = remembered
+            } else if let provided = toolDefaultsProvider?(command) {
+                style = provided
+            } else {
+                style = .defaultStyle
+            }
+            colorIndex = style.colorIndex
+            widthIndex = style.widthIndex
+        }
         if activeTool == .mosaic {
             inlineNoticeText = L10n.mosaicNotRedaction
         } else if inlineNoticeText == L10n.mosaicNotRedaction {
@@ -2753,12 +2849,32 @@ final class SelectionView: NSView {
     @objc private func menuSelectColor(_ sender: NSMenuItem) {
         guard sender.tag >= 0, sender.tag < Self.inlinePalette.count else { return }
         colorIndex = sender.tag
+        rememberCurrentStyle()
         rebuildHUD()
     }
 
     @objc private func menuSelectWidth(_ sender: NSMenuItem) {
         guard sender.tag >= 0, sender.tag < StrokeWidthBar.defaultOptions.count else { return }
         widthIndex = sender.tag
+        rememberCurrentStyle()
+        rebuildHUD()
+    }
+
+    private func rememberCurrentStyle() {
+        guard activeTool != nil else { return }
+        let style = ToolStyle(colorIndex: colorIndex, widthIndex: widthIndex)
+        if rememberToolStyles, let tool = activeTool {
+            sessionToolStyles[Int(tool.command)] = style
+        }
+    }
+
+    @objc private func menuSetDefaultStyle() {
+        guard let command = activeTool.map({ Int($0.command) })
+                ?? selectedAnnotationIndex.flatMap({ idx in inlineAnnotations.first(where: { $0.index == idx }).map { Int($0.kind.command) } })
+        else { return }
+        let style = ToolStyle(colorIndex: colorIndex, widthIndex: widthIndex)
+        onSetDefaultStyle?(command, style)
+        inlineNoticeText = L10n.editorStyleDefaultSet
         rebuildHUD()
     }
 
@@ -3259,6 +3375,11 @@ final class SelectionView: NSView {
             commitInlineTextEditor()
         }
         scrollNoticeText = nil
+        if windowNoticeText != nil {
+            windowNoticeText = nil
+            windowCandidateIndex = nil
+            rebuildHUD()
+        }
         if inlineNoticeText != nil && activeTool != .mosaic {
             inlineNoticeText = nil
             rebuildHUD()
@@ -3361,6 +3482,8 @@ final class SelectionView: NSView {
             toolbarContainer?.frame.origin = next
             rebuildHUD()
         case .resizing(let h, let down, let anchor):
+            windowCandidateIndex = nil
+            windowNoticeText = nil
             let dxPx = Int(((end.x - down.x) * sx).rounded())
             let dyPx = Int((-(end.y - down.y) * sy).rounded())
             selectedPixels = frameSize.resizePixels(anchor, handle: h, dx: dxPx, dy: dyPx)
@@ -3368,6 +3491,8 @@ final class SelectionView: NSView {
             applyCursor(at: end)
             rebuildHUD()
         case .moving(let down, let anchor, let moved):
+            windowCandidateIndex = nil
+            windowNoticeText = nil
             let dxPx = Int(((end.x - down.x) * sx).rounded())
             let dyPx = Int((-(end.y - down.y) * sy).rounded())
             if moved || dxPx != 0 || dyPx != 0 {
@@ -3378,6 +3503,8 @@ final class SelectionView: NSView {
                 rebuildHUD()
             }
         case .creating(let startPt, _):
+            windowCandidateIndex = nil
+            windowNoticeText = nil
             let raw = CGRect(x: startPt.x, y: startPt.y, width: end.x - startPt.x, height: end.y - startPt.y)
                 .standardized.intersection(bounds)
             if !raw.isNull && !raw.isEmpty {
@@ -3592,6 +3719,8 @@ final class SelectionView: NSView {
             selectedPixels = frameSize.translatePixels(px, dx: dx, dy: dy)
             manualToolbarOrigin = nil
             scrollNoticeText = nil
+            windowCandidateIndex = nil
+            windowNoticeText = nil
             rebuildHUD()
         case 15 where !flags.contains(.command): // R: restore last confirmed selection on matching display.
             guard !inlineActive, let frameSize = framePixelSize, let restore = restorablePixels,
@@ -3600,6 +3729,8 @@ final class SelectionView: NSView {
             selectedPixels = clamped
             manualToolbarOrigin = nil
             scrollNoticeText = nil
+            windowCandidateIndex = nil
+            windowNoticeText = nil
             rebuildHUD()
         case 1 where !flags.contains(.command): if !inlineActive { scrollSelection() }
         case 8 where !flags.contains(.command):
@@ -3608,6 +3739,18 @@ final class SelectionView: NSView {
             }
         case 14 where !flags.contains(.command): editSelection()
         case 35 where !flags.contains(.command): if !inlineActive { pinSelection() }
+        case 13 where !flags.contains(.command): // W: cycle credible window candidates, manual drag falls back.
+            guard !inlineActive, !windowCandidates.isEmpty, let frameSize = framePixelSize else { return }
+            let next = ((windowCandidateIndex ?? -1) + 1) % windowCandidates.count
+            windowCandidateIndex = next
+            interaction = nil
+            selectedPixels = frameSize.clampPixels(windowCandidates[next].boundaryPixels)
+            manualToolbarOrigin = nil
+            scrollNoticeText = nil
+            windowNoticeText = L10n.windowCandidateProgress(next + 1, windowCandidates.count)
+            hoveredHandle = nil
+            rebuildHUD()
+            if let pt = hoverPoint { applyCursor(at: pt) }
         case 36, 76: copySelection()
         case 6: // Z key
             if flags == .command { undoInline() }

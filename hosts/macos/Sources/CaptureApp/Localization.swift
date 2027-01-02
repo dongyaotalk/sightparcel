@@ -69,6 +69,8 @@ enum L10n {
     static var menuDoubleClickClose: String { pick("关闭贴图", "Close Pin") }
     static var menuDoubleClickReedit: String { pick("重新标注…", "Re-edit…") }
     static var menuDoubleClickReset: String { pick("恢复 1:1", "Reset 1:1") }
+    static var menuToggleAllPins: String { pick("切换全部贴图显隐", "Toggle All Pins") }
+    static var menuPreferences: String { pick("偏好设置…", "Preferences…") }
     static var menuAbout: String { pick("关于 SightParcel", "About SightParcel") }
     static var menuQuit: String { pick("退出 SightParcel", "Quit SightParcel") }
 
@@ -88,9 +90,12 @@ enum L10n {
         language == .zhHans ? "已复制 \(value)" : "Copied \(value)"
     }
 
-    static var issueHotkeyUnavailable: String {
-        pick("快捷键 ⌃⌥S 被占用，请通过状态栏菜单开始截图", "Shortcut ⌃⌥S unavailable — use the status menu to capture")
+    static func issueHotkeyUnavailable(shortcut: String) -> String {
+        language == .zhHans
+            ? "快捷键 \(shortcut) 被占用，请通过状态栏菜单开始截图或到偏好设置改键"
+            : "Shortcut \(shortcut) unavailable — use the status menu to capture or change it in Preferences"
     }
+    static var issueHotkeyUnavailable: String { issueHotkeyUnavailable(shortcut: "⌃⌥S") }
     static var issuePermissionMissing: String {
         pick("需要屏幕录制权限：前往系统设置 → 隐私与安全性开启后重试", "Screen Recording needed: enable in System Settings → Privacy & Security")
     }
@@ -104,9 +109,10 @@ enum L10n {
     static var reasonEditorOpen: String {
         pick("请先完成或关闭当前标注窗口", "Finish or close the open annotation window first")
     }
-    static var reasonNoClipboardImage: String {
-        pick("剪贴板中没有可用的 PNG 或 TIFF 图像", "No PNG or TIFF image on the clipboard")
+    static var reasonNoClipboardContent: String {
+        pick("剪贴板中没有可用的图像或文字", "No image or text on the clipboard")
     }
+    static var reasonNoClipboardImage: String { reasonNoClipboardContent }
     static var reasonNoOpenPins: String {
         pick("当前没有打开的贴图", "No open pins")
     }
@@ -409,6 +415,7 @@ enum L10n {
     // MARK: - Floating Pins & File Panels
 
     static var pinMenuCopyPng: String { pick("复制 PNG", "Copy PNG") }
+    static var pinMenuCopyText: String { pick("复制文字", "Copy Text") }
     static var pinMenuSavePng: String { pick("保存 PNG…", "Save PNG…") }
     static var pinMenuReedit: String { pick("重新标注…", "Re-edit…") }
     static var pinMenuDuplicate: String { pick("复制共享视图", "Duplicate View") }
@@ -493,4 +500,134 @@ enum L10n {
                 : "The capture could not be processed (code \(code))."
         }
     }
+    // MARK: - Preferences, Shortcuts & Window Candidates (UX05)
+
+    static var preferencesWindowTitle: String { pick("SightParcel 偏好设置", "SightParcel Preferences") }
+    static var preferencesTabGeneral: String { pick("通用", "General") }
+    static var preferencesTabCapture: String { pick("标注", "Annotations") }
+    static var preferencesTabSave: String { pick("保存", "Saving") }
+    static var preferencesTabPins: String { pick("贴图", "Pins") }
+    static var preferencesTabShortcuts: String { pick("快捷键", "Shortcuts") }
+    static var preferencesTabPrivacy: String { pick("隐私与关于", "Privacy & About") }
+    static var preferencesFollowSystem: String { pick("跟随系统", "Follow System") }
+    static var preferencesAppearanceLight: String { pick("浅色", "Light") }
+    static var preferencesAppearanceDark: String { pick("深色", "Dark") }
+    static var preferencesLanguage: String { pick("语言", "Language") }
+    static var preferencesAppearance: String { pick("外观", "Appearance") }
+    static var preferencesLaunchAtLogin: String { pick("登录时启动 SightParcel", "Launch SightParcel at login") }
+    static var preferencesLaunchNote: String {
+        pick("仅在您主动勾选或取消时更新系统登录项；恢复默认不会改动它。", "Only your explicit checkbox action updates the system login item; reset does not change it.")
+    }
+    static func preferencesLaunchFailed(_ detail: String) -> String {
+        language == .zhHans ? "无法更新登录启动：\(detail)" : "Could not update launch at login: \(detail)"
+    }
+    static var preferencesCompletionSound: String { pick("完成后提示音", "Completion sound") }
+    static var preferencesCompletionHaptic: String { pick("完成后触控板反馈", "Completion haptic") }
+    static var preferencesGeneralHeader: String { pick("通用与完成反馈", "General & Completion") }
+    static var preferencesCaptureShortcut: String { pick("截图快捷键", "Capture shortcut") }
+    static var preferencesSaveDirectory: String { pick("保存位置", "Save location") }
+    static var preferencesNoSaveDirectory: String { pick("每次询问（未选择目录）", "Ask every time (no folder selected)") }
+    static var preferencesChooseDirectory: String { pick("选择…", "Choose…") }
+    static var preferencesClearDirectory: String { pick("清除", "Clear") }
+    static var preferencesResetFeedback: String { pick("重置反馈", "Reset Feedback") }
+    static var preferencesCaptureHeader: String { pick("截图与标注", "Capture & Annotations") }
+    static var preferencesShowMagnifier: String { pick("显示定位放大镜", "Show positioning magnifier") }
+    static var preferencesRestoreSelection: String { pick("恢复上次选区", "Restore last selection") }
+    static var preferencesToolMemory: String { pick("工具记忆", "Remember tool styles") }
+    static var preferencesResetCapture: String { pick("重置标注设置", "Reset Annotation Settings") }
+    static var preferencesToolDefaultsHeader: String { pick("工具默认样式", "Tool Default Styles") }
+    static var preferencesToolDefaultsNote: String {
+        pick("这里只影响对应工具的新对象；选中已有对象时的修改可撤销且不会自动改写默认。", "These affect only new objects for each tool; current-object edits are undoable and never rewrite defaults automatically.")
+    }
+    static var preferencesSetDefaultStyle: String { pick("设为默认样式", "Set as Default") }
+    static var preferencesResetThisTool: String { pick("重置此工具", "Reset This Tool") }
+    static var preferencesResetToolDefaults: String { pick("恢复全部工具默认", "Reset All Tool Defaults") }
+    static var preferencesSaveHeader: String { pick("保存与文件名", "Saving & Filenames") }
+    static var preferencesFileNameRule: String { pick("文件名规则", "File name rule") }
+    static var preferencesFileNameExample: String { pick("示例", "Example") }
+    static func preferencesFileNameExample(_ value: String) -> String { pick("示例：\(value)", "Example: \(value)") }
+    static var preferencesRuleTimestamp: String { pick("时间", "Timestamp") }
+    static var preferencesRuleSequence: String { pick("序号", "Sequence") }
+    static var preferencesSaveNote: String {
+        pick("显式保存仍为 PNG；目录失效或未选择时返回保存面板；重名会自动避让，不会覆盖已有文件；清除目录不会删除文件。", "Explicit saves remain PNG; an invalid or missing folder falls back to the save panel; existing names are never overwritten; clearing the folder deletes no files.")
+    }
+    static var preferencesResetSave: String { pick("重置保存设置", "Reset Save Settings") }
+    static var preferencesPinsHeader: String { pick("贴图", "Pins") }
+    static var preferencesPinDoubleClick: String { pick("双击已有贴图时", "Double-click an existing pin") }
+    static var preferencesPinWheelZoom: String { pick("滚轮缩放贴图", "Scroll wheel zooms pins") }
+    static var preferencesPinAutoFit: String { pick("大图自动适应屏幕", "Fit large clipboard images to screen") }
+    static var preferencesPinSelectionNote: String {
+        pick("双击选区空白处仍会新建贴图，与已有贴图双击行为分开。", "Double-clicking a blank selection still creates a new pin, separate from existing-pin double-click behavior.")
+    }
+    static var preferencesPinHistoryHeader: String { pick("本会话贴图候选", "Session Pin Candidates") }
+    static var preferencesPinHistorySwitch: String { pick("贴图", "Pin") }
+    static var preferencesPinHistoryClear: String { pick("清除候选", "Clear Candidates") }
+    static var preferencesPinHistoryNote: String {
+        pick("只保留您主动从剪贴板贴图的本次会话候选，最多 8 项且受内存预算限制；不轮询剪贴板，不保存截图历史，退出即清空。", "Retains only items you explicitly pinned from the clipboard this session, up to 8 bounded by the memory budget; no clipboard polling, no screenshot history, cleared on quit.")
+    }
+    static var preferencesPinHistoryEmpty: String { pick("暂无候选", "No candidates") }
+    static var preferencesResetPins: String { pick("重置贴图设置", "Reset Pin Settings") }
+    static var preferencesShortcutsHeader: String { pick("快捷键", "Shortcuts") }
+    static var preferencesShortcutNote: String {
+        pick("点击录制后按新组合键；Esc 取消录制。冲突或注册失败会保留旧键与菜单入口；输入框和中文组词时不会抢键。", "Click a recorder and press a new combination; Esc cancels recording. A conflict or failed registration keeps the old shortcut and menu entry; text fields and IME input are never intercepted.")
+    }
+    static func preferencesShortcutName(_ action: HotkeyAction) -> String {
+        switch action {
+        case .capture: return pick("开始截图", "Start Capture")
+        case .pinClipboard: return pick("从剪贴板贴图", "Pin from Clipboard")
+        case .toggleAllPins: return pick("切换全部贴图显隐", "Toggle All Pins")
+        }
+    }
+    static var preferencesShortcutClear: String { pick("清除", "Clear") }
+    static var preferencesShortcutRestoreDefault: String { pick("恢复默认", "Restore Default") }
+    static var preferencesRecordingShortcut: String { pick("请按快捷键…", "Press shortcut…") }
+    static var preferencesShortcutNone: String { pick("未设置", "Not set") }
+    static var preferencesShortcutRecorderTip: String { pick("点击后录制新快捷键，Esc 取消", "Click to record a new shortcut; Esc cancels") }
+    static var preferencesShortcutRecorder: String { pick("快捷键录制", "Shortcut recorder") }
+    static func preferencesHotkeyConflict(_ shortcut: String) -> String {
+        language == .zhHans ? "快捷键 \(shortcut) 被占用或注册失败，已保留旧键" : "Shortcut \(shortcut) is in use or failed to register; the previous shortcut was kept"
+    }
+    static var preferencesPrivacyHeader: String { pick("隐私与权限", "Privacy & Permissions") }
+    static var preferencesPermissionGranted: String {
+        pick("屏幕录制权限：已允许（仅供您主动截图时读取选区）。", "Screen Recording: allowed (used only for the selection you explicitly capture).")
+    }
+    static var preferencesPermissionNeeded: String {
+        pick("屏幕录制权限：尚未允许。打开此窗口不会申请权限或采集屏幕，请在系统设置中由您手动开启。", "Screen Recording: not allowed. Opening this window requests nothing and captures nothing; enable it yourself in System Settings.")
+    }
+    static var preferencesOpenPrivacySettings: String { pick("打开系统设置…", "Open System Settings…") }
+    static var preferencesPrivacyRetention: String {
+        pick("选区记忆仅在本次运行内存中保留；贴图不写入磁盘，显式剪贴板候选随退出清空；不轮询剪贴板，不默认保存截图历史。", "Selection memory stays in process memory; pins are not written to disk; explicit clipboard candidates clear on quit; no clipboard polling and no default screenshot history.")
+    }
+    static var preferencesResetAll: String { pick("恢复全部偏好默认值", "Reset All Preferences") }
+    static var preferencesAboutHeader: String { pick("关于", "About") }
+    static func preferencesVersion(_ version: String) -> String {
+        language == .zhHans ? "SightParcel（视笺）版本 \(version)" : "SightParcel version \(version)"
+    }
+    static var preferencesLicenseLine: String { pick("许可协议：MIT。所有处理均在本地完成。", "License: MIT. All processing stays local.") }
+    static var pinClipboardEmpty: String { pick("剪贴板为空或没有可贴图的文字或图像",
+        "Clipboard is empty or contains no pinnable text or image") }
+    static var pinTextTooLong: String { pick("剪贴板文字过长，无法创建贴图（最多 2048 个字符且不超过 8192 字节）",
+        "Clipboard text is too long to pin (max 2048 characters and 8192 UTF-8 bytes)") }
+    static var pinTextInvalid: String { pick("剪贴板文字包含不可显示的控制字符", "Clipboard text contains unsupported control characters") }
+    static func pinStatusText(_ count: Int) -> String {
+        language == .zhHans ? "已贴文字（共 \(count) 张）" : "Pinned text (\(count) open)"
+    }
+    static func pinHistoryImageSummary(_ width: Int, _ height: Int) -> String {
+        language == .zhHans ? "图像 \(width)×\(height)" : "Image \(width)×\(height)"
+    }
+    static func pinHistoryTextSummary(_ text: String) -> String {
+        let compact = text.replacingOccurrences(of: "\n", with: " ")
+        let prefix = compact.prefix(16)
+        let suffix = compact.count > 16 ? "…" : ""
+        return language == .zhHans ? "文字 \(prefix)\(suffix)" : "Text \(prefix)\(suffix)"
+    }
+    static var windowCandidateNotice: String { pick("窗口候选", "Window candidate") }
+    static var windowCandidateHint: String { pick("W 切换候选窗口 · 拖动或调整改为手框", "W cycles windows · drag or resize for manual framing") }
+    static func windowCandidateProgress(_ current: Int, _ total: Int) -> String {
+        language == .zhHans ? "窗口候选 \(current)/\(total) · W 切换 · 拖动改手框" : "Window candidate \(current)/\(total) · W cycles · drag for manual"
+    }
+    static var editorSetDefaultStyle: String { pick("设为默认", "Set Default") }
+    static var editorStyleDefaultSet: String { pick("已设为该工具的新对象默认样式", "Set as the new-object default for this tool") }
+    static var editorStyleCurrent: String { pick("已修改所选对象的样式（可撤销）", "Changed the selected object's style (undoable)") }
+
 }

@@ -105,6 +105,7 @@ func editorTests() throws {
     print("Swift editor, 16 worker wakeups, cancellation, stale callback, reopen and release passed")
     try textMaskPixelContract()
     try editorWindowInteractionTests()
+    try editorUX05PreferencesTest()
 }
 
 // UX04.2: host-created coverage masks must already be canonical straight RGBA:
@@ -424,4 +425,181 @@ private func editorWindowInteractionTests() throws {
     }
     precondition(editorSpin { workerClosed })
     flushChecks("UX04.1 full editor")
+}
+
+
+// UX05: default styles for new objects, current-object style edits (single undo), "set as default",
+// and preferred PNG destination without touching a save panel.
+private func editorUX05PreferencesTest() throws {
+    _ = NSApplication.shared
+    let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("sightparcel-editor-ux05-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let docURL = folder.appendingPathComponent("editor-ux05.capart")
+    let worker = CaptureWorker()
+    var gen: UInt64 = 0
+    let next: () -> (UInt64, UInt64)? = { gen += 1; return (gen, 1) }
+    var docReady = false
+    worker.enqueue({ bridge -> Void in
+        guard let (g, e) = next() else { throw CaptureFailure(4) }
+        let t = try bridge.begin(g, epoch: e)
+        defer { _ = try? bridge.end(t) }
+        let side = 128
+        var rgba = Data(count: side * side * 4)
+        rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            for y in 0..<side {
+                for x in 0..<side {
+                    let i = (y * side + x) * 4
+                    raw[i] = UInt8((x * 2) & 0xff)
+                    raw[i + 1] = UInt8((y * 2) & 0xff)
+                    raw[i + 2] = 90
+                    raw[i + 3] = 255
+                }
+            }
+        }
+        try bridge.ingest(t, rgba: rgba, width: side, height: side)
+        try bridge.startEditing(t, assumed: true)
+        _ = try bridge.previewSnapshot(t)
+        try bridge.writeDocument(t, to: docURL, version: 0, share: false)
+    }, { result in
+        if case .failure(let error) = result { preconditionFailure("ux05 doc fixture: \(error)") }
+        docReady = true
+    })
+    precondition(editorSpin { docReady }, "ux05 document fixture")
+    var closed = false
+    worker.enqueue({ bridge in try bridge.closeDocument() }) { _ in closed = true }
+    precondition(editorSpin { closed } && capture_budget_used() == 0)
+
+    let arrowStyle = ToolStyle(colorIndex: 2, widthIndex: 3)
+    let rectStyle = ToolStyle(colorIndex: 4, widthIndex: 0)
+    var defaults: [Int: ToolStyle] = [
+        Int(InlineTool.arrow.command): arrowStyle,
+        Int(InlineTool.rectangle.command): rectStyle
+    ]
+    var defaultCalls: [(Int, ToolStyle)] = []
+    var preferredPNG: URL?
+    var finished = false
+    var editorError: String?
+    let win = EditorWindow(worker: worker, next: next, finished: { error in
+        if let error { editorError = error.localizedDescription }
+        finished = true
+    }, toolDefaults: { defaults[$0] ?? .defaultStyle }, rememberToolStyles: true,
+       onSetDefaultStyle: { command, style in
+           defaultCalls.append((command, style))
+           defaults[command] = style
+       }, resolvePNGDestination: { preferredPNG })
+    win.layoutIfNeeded()
+    precondition(win.currentStyleForTest == arrowStyle, "initial arrow uses configured default style")
+    win.open(docURL)
+    precondition(editorSpin { win.snapshot != nil && win.canvas.enabled && win.canvas.imageBox.width > 0 },
+                 "ux05 editor open: \(editorError ?? "-")")
+    win.layoutIfNeeded()
+    let canvas = win.canvas
+    let box = canvas.imageBox
+    func ep(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: box.minX + x / 128.0 * box.width, y: box.maxY - y / 128.0 * box.height)
+    }
+    func cevent(_ type: NSEvent.EventType, _ pt: CGPoint) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: canvas.convert(pt, to: nil), modifierFlags: [],
+                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                           context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    func cdrag(_ a: CGPoint, _ b: CGPoint) {
+        canvas.mouseDown(with: cevent(.leftMouseDown, a))
+        canvas.mouseDragged(with: cevent(.leftMouseDragged, CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)))
+        canvas.mouseDragged(with: cevent(.leftMouseDragged, b))
+        canvas.mouseUp(with: cevent(.leftMouseUp, b))
+    }
+    func keyEvent(_ code: Int, _ chars: String, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                         context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                         isARepeat: false, keyCode: UInt16(code))!
+    }
+
+    win.selectTool(0) // rectangle
+    precondition(win.currentStyleForTest == rectStyle, "rectangle uses its configured default, not arrow's")
+    cdrag(ep(20, 90), ep(70, 40))
+    precondition(editorSpin { canvas.annotationsForTest.contains { $0.kind == .rectangle } }, "rectangle drawn")
+    guard let originalRect = canvas.annotationsForTest.first(where: { $0.kind == .rectangle }) else {
+        preconditionFailure("rectangle missing")
+    }
+    precondition(originalRect.rgba == 0xffffffff
+                 && originalRect.width16 == StrokeWidthBar.defaultOptions[0].width16)
+    let depthAfterDraw = win.undoDepthForTest
+    precondition(depthAfterDraw == 1)
+
+    // Selecting an existing object syncs the style controls, and changing them edits that object in one undo step.
+    win.layers.selectItem(at: originalRect.index + 1)
+    win.pickLayer()
+    precondition(win.currentStyleForTest == rectStyle)
+    win.applyUserStyleForTest(color: 1, width: 2)
+    precondition(editorSpin {
+        canvas.annotationsForTest.first(where: { $0.index == originalRect.index })?.rgba == 0x007affff
+    }, "current object color changed")
+    precondition(canvas.annotationsForTest.first(where: { $0.index == originalRect.index })?.width16
+                 == StrokeWidthBar.defaultOptions[2].width16)
+    precondition(win.undoDepthForTest == depthAfterDraw + 1, "style edit is one undo step")
+    _ = win.performKeyEquivalent(with: keyEvent(kVK_ANSI_Z, "z", [.command]))
+    precondition(editorSpin {
+        canvas.annotationsForTest.first(where: { $0.index == originalRect.index })?.rgba == 0xffffffff
+    }, "undo restores prior object style")
+    precondition(win.undoDepthForTest == depthAfterDraw && win.redoDepthForTest == 1)
+    _ = win.performKeyEquivalent(with: keyEvent(kVK_ANSI_Z, "z", [.command, .shift]))
+    precondition(editorSpin {
+        canvas.annotationsForTest.first(where: { $0.index == originalRect.index })?.rgba == 0x007affff
+    }, "redo reapplies object style")
+    precondition(win.undoDepthForTest == depthAfterDraw + 1 && win.redoDepthForTest == 0)
+
+    // "Set as Default" persists the current style via callback without modifying the document or undo depth.
+    precondition(!win.defaultStyleButtonForTest.isHidden)
+    let depthBeforeDefault = win.undoDepthForTest
+    win.setAsDefaultStyleForTest()
+    precondition(defaultCalls.count == 1 && defaultCalls[0].0 == Int(InlineTool.rectangle.command)
+                 && defaultCalls[0].1 == ToolStyle(colorIndex: 1, widthIndex: 2))
+    precondition(win.undoDepthForTest == depthBeforeDefault && win.isDocumentEdited)
+
+    // PNG export uses the preferred destination directly (no panel) and keeps editable document unsaved state intact.
+    let pngOut = folder.appendingPathComponent("SightParcel-001.png")
+    preferredPNG = pngOut
+    let handled = win.performKeyEquivalent(with: keyEvent(kVK_ANSI_S, "s", [.command, .shift]))
+    precondition(handled, "Shift-Cmd-S triggers PNG export")
+    precondition(editorSpin { FileManager.default.fileExists(atPath: pngOut.path) && !win.working },
+                 "preferred PNG destination written")
+    let decoded = CGImageSourceCreateWithURL(pngOut as CFURL, nil).flatMap {
+        CGImageSourceCreateImageAtIndex($0, 0, nil)
+    }
+    precondition(decoded?.width == 128 && decoded?.height == 128)
+    precondition(win.isDocumentEdited, "PNG export does not mark the editable document saved")
+
+    let editableOut = folder.appendingPathComponent("saved.capart")
+    win.export(.editable, to: editableOut)
+    precondition(editorSpin {
+        FileManager.default.fileExists(atPath: editableOut.appendingPathComponent("COMMITTED").path)
+            && !win.isDocumentEdited
+    }, "editable save after style changes")
+    win.shutDown()
+    precondition(editorSpin { finished && capture_budget_used() == 0 })
+    win.orderOut(nil)
+
+    // A fresh editor window created after updating defaults picks up the new default for new objects.
+    var secondFinished = false
+    let win2 = EditorWindow(worker: worker, next: next, finished: { _ in secondFinished = true },
+                            toolDefaults: { defaults[$0] ?? .defaultStyle }, rememberToolStyles: true,
+                            onSetDefaultStyle: { _, _ in }, resolvePNGDestination: { nil })
+    precondition(win2.currentStyleForTest == arrowStyle)
+    win2.selectTool(0)
+    precondition(win2.currentStyleForTest == ToolStyle(colorIndex: 1, widthIndex: 2),
+                 "fresh editor uses updated new-object default")
+    win2.shutDown()
+    _ = editorSpin { secondFinished }
+    win2.orderOut(nil)
+
+    var drained = false
+    worker.shutdown { error in
+        precondition(error == nil)
+        drained = true
+    }
+    precondition(editorSpin { drained } && capture_budget_used() == 0)
 }

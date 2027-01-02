@@ -241,6 +241,7 @@ final class PinPanel: NSPanel {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard manager?.wheelZoomAllowed != false else { return }
         let flags = event.modifierFlags
         if flags.contains(.shift) {
             let dx = Int64((-event.scrollingDeltaX * backingScale).rounded())
@@ -309,7 +310,7 @@ final class PinPanel: NSPanel {
         }
         if flags.isEmpty, let key {
             switch key {
-            case "e": menuReedit(); return true
+            case " ", "e": menuReedit(); return true
             case "h": menuHide(); return true
             case "0": menuReset(); return true
             case "+", "=":
@@ -355,27 +356,53 @@ final class PinManager {
     private let onReedit: (UInt64, Bool) -> Void
     private let onCountChanged: () -> Void
     private var panels: [UInt64: PinPanel] = [:]
+    private var textPanels: [UInt64: TextPinPanel] = [:]
     private var imageCache: [UInt64: WeakPinImage] = [:]
     private var picker: NSSavePanel?
+    private var nextTextPinId: UInt64 = 1 << 63
+    private var history: [PinHistoryItem] = []
     var doubleClickAction: PinDoubleClickAction = .close
+    var wheelZoomEnabled: () -> Bool = { true }
+    var autoFitClipboard: () -> Bool = { true }
+    var resolvePNGURL: (() -> URL?)?
+    var onHistoryChanged: (() -> Void)?
+    let historyLimit = 8
+    let historyByteLimit = 8 * 1024 * 1024
+    static let maxTextCharacters = 2048
+    static let maxTextBytes = 8192
 
-    var openCount: Int { panels.count }
-    var hiddenCount: Int { panels.values.filter { !$0.snapshot.visible }.count }
-    var pinIds: [UInt64] { panels.keys.sorted() }
+    var wheelZoomAllowed: Bool { wheelZoomEnabled() }
+    var openCount: Int { panels.count + textPanels.count }
+    var hiddenCount: Int {
+        panels.values.filter { !$0.snapshot.visible }.count
+            + textPanels.values.filter { !$0.state.visible }.count
+    }
+    var visibleCount: Int { openCount - hiddenCount }
+    var pinIds: [UInt64] { (Array(panels.keys) + Array(textPanels.keys)).sorted() }
+    var historyCount: Int { history.count }
+    var historyBytes: Int { history.reduce(0) { $0 + $1.byteCount } }
     func panel(_ id: UInt64) -> PinPanel? { panels[id] }
+    func textPanel(_ id: UInt64) -> TextPinPanel? { textPanels[id] }
+    func historyInfos() -> [PinHistoryInfo] { history.map(\.info) }
 
     init(worker: CaptureWorker,
          nextTicket: @escaping () -> (UInt64, UInt64)?,
          onStatus: @escaping (String) -> Void,
          onError: @escaping (Error) -> Void,
          onReedit: @escaping (UInt64, Bool) -> Void,
-         onCountChanged: @escaping () -> Void) {
+         onCountChanged: @escaping () -> Void,
+         wheelZoomEnabled: @escaping () -> Bool = { true },
+         autoFitClipboard: @escaping () -> Bool = { true },
+         resolvePNGURL: (() -> URL?)? = nil) {
         self.worker = worker
         self.nextTicket = nextTicket
         self.onStatus = onStatus
         self.onError = onError
         self.onReedit = onReedit
         self.onCountChanged = onCountChanged
+        self.wheelZoomEnabled = wheelZoomEnabled
+        self.autoFitClipboard = autoFitClipboard
+        self.resolvePNGURL = resolvePNGURL
     }
 
     private func cachedImage(for sourceId: UInt64) -> SharedPinImage? {
@@ -430,17 +457,32 @@ final class PinManager {
     }
 
     // Explicit user-triggered clipboard pin only. Never polled automatically.
+    // Image and plain-text payloads are read only for this explicit command.
     func pinFromClipboard(on screen: NSScreen, board: NSPasteboard = .general,
                           completion: ((Result<PinSnapshot, Error>) -> Void)? = nil) {
         precondition(Thread.isMainThread)
-        guard let data = board.data(forType: .png) ?? board.data(forType: .tiff),
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            let err = CaptureFailure(Int32(SP_CODEC))
-            onError(err)
-            completion?(.failure(err))
+        if let data = board.data(forType: .png) ?? board.data(forType: .tiff) {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                let err = CaptureFailure(Int32(SP_CODEC))
+                onError(err)
+                completion?(.failure(err))
+                return
+            }
+            pinImageFromClipboard(cgImage, on: screen, completion: completion)
             return
         }
+        if let text = board.string(forType: .string) {
+            pinTextFromClipboard(text, on: screen, completion: completion)
+            return
+        }
+        let err = PinError.emptyClipboard
+        onError(err)
+        completion?(.failure(err))
+    }
+
+    private func pinImageFromClipboard(_ cgImage: CGImage, on screen: NSScreen,
+                                       completion: ((Result<PinSnapshot, Error>) -> Void)?) {
         guard let (gen, ep) = nextTicket() else {
             let err = CaptureFailure(Int32(SP_CLOSED))
             onError(err)
@@ -451,22 +493,186 @@ final class PinManager {
         let visible = screen.visibleFrame
         let wPts = CGFloat(cgImage.width) / scale
         let hPts = CGFloat(cgImage.height) / scale
-        let fitRatio = min(1.0, 0.85 * min(visible.width / max(1, wPts), visible.height / max(1, hPts)))
+        let fitRatio = autoFitClipboard()
+            ? min(1.0, 0.85 * min(visible.width / max(1, wPts), visible.height / max(1, hPts))) : 1.0
         let fitBp = fitRatio < 1.0 ? UInt32(max(1, Int((fitRatio * 10_000.0).rounded()))) : 0
         let drawW = wPts * (fitBp > 0 ? CGFloat(fitBp) / 10_000.0 : 1.0)
         let drawH = hPts * (fitBp > 0 ? CGFloat(fitBp) / 10_000.0 : 1.0)
         let origin = CGPoint(x: visible.midX - drawW / 2, y: visible.midY - drawH / 2)
-
-        worker.enqueue({ bridge -> (PinSnapshot, SharedPinImage) in
+        let size: PixelSize
+        do { size = try PixelSize(cgImage.width, cgImage.height) }
+        catch { onError(error); completion?(.failure(error)); return }
+        precondition(Thread.isMainThread)
+        worker.enqueue({ bridge -> (PinSnapshot, SharedPinImage, Data) in
             let ticket = try bridge.begin(gen, epoch: ep)
             defer { _ = try? bridge.end(ticket) }
-            let size = try PixelSize(cgImage.width, cgImage.height)
             let bytes: Data = try autoreleasepool {
                 try Self.normalizeClipboardImage(cgImage, size: size, ticket: ticket)
             }
             try bridge.ingest(ticket, rgba: bytes, width: size.width, height: size.height)
             let ox = Int64(origin.x.rounded())
             let oy = Int64(origin.y.rounded())
+            let snap = try bridge.pinFromIngest(ticket, originX: ox, originY: oy,
+                                                initialFitBp: fitBp, assumed: false)
+            return (snap, try bridge.imageForNewPin(snap), bytes)
+        }) { [weak self] result in
+            guard let self else { return }
+            do {
+                let (snap, image, bytes) = try result.get()
+                let img = self.cache(image, for: snap.sourceId)
+                let panel = PinPanel(snapshot: snap, image: img, backingScale: scale, manager: self)
+                self.panels[snap.pinId] = panel
+                self.onCountChanged()
+                self.onStatus(L10n.pinStatusFromClipboard(self.panels.count + self.textPanels.count))
+                self.recordImageHistory(bytes, width: size.width, height: size.height)
+                completion?(.success(snap))
+            } catch {
+                self.onError(error)
+                completion?(.failure(error))
+            }
+        }
+    }
+
+    func pinTextFromClipboard(_ raw: String, on screen: NSScreen,
+                              completion: ((Result<PinSnapshot, Error>) -> Void)?) {
+        let text = raw
+        guard !text.isEmpty, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let err = PinError.emptyClipboard
+            onError(err)
+            completion?(.failure(err))
+            return
+        }
+        guard text.count <= Self.maxTextCharacters, text.utf8.count <= Self.maxTextBytes else {
+            let err = PinError.textTooLong
+            onError(err)
+            completion?(.failure(err))
+            return
+        }
+        let scalars = text.unicodeScalars
+        guard !scalars.contains(where: { ($0.value < 32 && ![9, 10, 13].contains($0.value)) || $0.value == 127 }) else {
+            let err = PinError.invalidText
+            onError(err)
+            completion?(.failure(err))
+            return
+        }
+        let payload: BudgetedText
+        do { payload = try BudgetedText(text) }
+        catch {
+            onError(error)
+            completion?(.failure(error))
+            return
+        }
+        let visible = screen.visibleFrame
+        let scale = max(1, screen.backingScaleFactor)
+        let base = TextPinPanel.measureFrame(text: text, zoomBp: 10_000, originX: 0, originY: 0)
+        let fitRatio = autoFitClipboard()
+            ? min(1.0, 0.85 * min(visible.width / max(1, base.width),
+                                   visible.height / max(1, base.height))) : 1.0
+        let zoomBp = UInt32(max(1, Int((min(1.0, max(0.25, fitRatio)) * 10_000.0).rounded())))
+        let frame = TextPinPanel.measureFrame(text: text, zoomBp: zoomBp,
+                                             originX: Int64((visible.midX - base.width * CGFloat(zoomBp) / 10_000.0 / 2).rounded()),
+                                             originY: Int64((visible.midY - base.height * CGFloat(zoomBp) / 10_000.0 / 2).rounded()))
+        let snapshot = TextPinState(pinId: nextTextPinId, text: text, originX: frame.originX,
+                                    originY: frame.originY, zoomBp: zoomBp, opacity: 255, visible: true)
+        nextTextPinId += 1
+        let panel = TextPinPanel(snapshot: snapshot, payload: payload, backingScale: scale, manager: self)
+        textPanels[snapshot.pinId] = panel
+        recordTextHistory(payload)
+        onCountChanged()
+        onStatus(L10n.pinStatusText(textPanels.count + panels.count))
+        let result = PinSnapshot(textState: snapshot)
+        completion?(.success(result))
+    }
+
+    private func recordImageHistory(_ bytes: Data, width: Int, height: Int) {
+        // Only explicitly pinned clipboard payloads enter the bounded session list.
+        if let idx = history.firstIndex(where: { $0.matchesImage(bytes, width, height) }) {
+            let existing = history.remove(at: idx)
+            history.insert(existing, at: 0)
+            onHistoryChanged?()
+            return
+        }
+        let item = PinHistoryItem(info: PinHistoryInfo(id: nextHistoryID(), kind: .image,
+                                                        summary: L10n.pinHistoryImageSummary(width, height),
+                                                        byteCount: bytes.count),
+                                  payload: .image(bytes, width, height))
+        insertHistory(item)
+    }
+
+    private func recordTextHistory(_ payload: BudgetedText) {
+        if let idx = history.firstIndex(where: { $0.matchesText(payload) }) {
+            let existing = history.remove(at: idx)
+            history.insert(existing, at: 0)
+            onHistoryChanged?()
+            return
+        }
+        let text = String(data: payload.data, encoding: .utf8) ?? ""
+        let item = PinHistoryItem(info: PinHistoryInfo(id: nextHistoryID(), kind: .text,
+                                                        summary: L10n.pinHistoryTextSummary(text),
+                                                        byteCount: payload.count),
+                                  payload: .text(payload))
+        insertHistory(item)
+    }
+
+    private var historyCounter = 0
+    private func nextHistoryID() -> Int { historyCounter += 1; return historyCounter }
+
+    private func insertHistory(_ item: PinHistoryItem) {
+        guard item.byteCount <= historyByteLimit else { return }
+        while history.count >= historyLimit { history.removeLast() }
+        while !history.isEmpty && historyBytes + item.byteCount > historyByteLimit { history.removeLast() }
+        history.insert(item, at: 0)
+        onHistoryChanged?()
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        onHistoryChanged?()
+    }
+
+    func switchToHistory(at index: Int, on screen: NSScreen, completion: ((Result<PinSnapshot, Error>) -> Void)? = nil) {
+        guard index >= 0, index < history.count else {
+            let err = PinError.emptyClipboard
+            onError(err)
+            completion?(.failure(err))
+            return
+        }
+        let item = history.remove(at: index)
+        history.insert(item, at: 0)
+        onHistoryChanged?()
+        switch item.payload {
+        case .text(let payload):
+            guard let text = String(data: payload.data, encoding: .utf8) else {
+                let err = PinError.invalidText
+                onError(err); completion?(.failure(err)); return
+            }
+            pinTextFromClipboard(text, on: screen, completion: completion)
+        case .image(let data, let width, let height):
+            pinImageBytesFromHistory(data, width: width, height: height, on: screen, completion: completion)
+        }
+    }
+
+    private func pinImageBytesFromHistory(_ data: Data, width: Int, height: Int, on screen: NSScreen,
+                                          completion: ((Result<PinSnapshot, Error>) -> Void)?) {
+        guard let (gen, ep) = nextTicket() else {
+            let err = CaptureFailure(Int32(SP_CLOSED)); onError(err); completion?(.failure(err)); return
+        }
+        let size: PixelSize
+        do { size = try PixelSize(width, height); guard data.count == size.bytes else { throw CaptureFailure(Int32(SP_INVALID)) } }
+        catch { onError(error); completion?(.failure(error)); return }
+        let scale = max(1, screen.backingScaleFactor)
+        let visible = screen.visibleFrame
+        let fitRatio = autoFitClipboard()
+            ? min(1.0, 0.85 * min(visible.width / max(1, CGFloat(width) / scale), visible.height / max(1, CGFloat(height) / scale))) : 1.0
+        let fitBp = fitRatio < 1.0 ? UInt32(max(1, Int((fitRatio * 10_000.0).rounded()))) : 0
+        let drawW = CGFloat(width) / scale * (fitBp > 0 ? CGFloat(fitBp) / 10_000.0 : 1.0)
+        let drawH = CGFloat(height) / scale * (fitBp > 0 ? CGFloat(fitBp) / 10_000.0 : 1.0)
+        let ox = Int64((visible.midX - drawW / 2).rounded())
+        let oy = Int64((visible.midY - drawH / 2).rounded())
+        worker.enqueue({ bridge -> (PinSnapshot, SharedPinImage) in
+            let ticket = try bridge.begin(gen, epoch: ep)
+            defer { _ = try? bridge.end(ticket) }
+            try bridge.ingest(ticket, rgba: data, width: width, height: height)
             let snap = try bridge.pinFromIngest(ticket, originX: ox, originY: oy,
                                                 initialFitBp: fitBp, assumed: false)
             return (snap, try bridge.imageForNewPin(snap))
@@ -477,15 +683,15 @@ final class PinManager {
                 let img = self.cache(image, for: snap.sourceId)
                 let panel = PinPanel(snapshot: snap, image: img, backingScale: scale, manager: self)
                 self.panels[snap.pinId] = panel
+                self.onHistoryChanged?()
                 self.onCountChanged()
-                self.onStatus(L10n.pinStatusFromClipboard(self.panels.count))
+                self.onStatus(L10n.pinStatusFromClipboard(self.channels()))
                 completion?(.success(snap))
-            } catch {
-                self.onError(error)
-                completion?(.failure(error))
-            }
+            } catch { self.onError(error); completion?(.failure(error)) }
         }
     }
+
+    private func channels() -> Int { panels.count + textPanels.count }
 
     private static func normalizeClipboardImage(_ image: CGImage, size: PixelSize, ticket: Ticket) throws -> Data {
         try ticket.check()
@@ -555,6 +761,29 @@ final class PinManager {
     func applyView(_ id: UInt64, command: Int, u0: UInt32 = 0, u1: UInt32 = 0,
                    i0: Int64 = 0, i1: Int64 = 0, badge: String? = nil,
                    completion: ((Result<PinSnapshot, Error>) -> Void)? = nil) {
+        if panels[id] == nil, let text = textPanels[id] {
+            var next = text.state
+            switch command {
+            case Int(SP_PIN_VISIBLE):
+                next = next.with(visible: u0 == 1)
+            case Int(SP_PIN_RESET), Int(SP_PIN_SET_ZOOM):
+                let zoom = command == Int(SP_PIN_RESET) ? 10_000 : Int(u0)
+                next = next.with(zoomBp: UInt32(min(160_000, max(1_000, zoom))))
+            case Int(SP_PIN_STEP_ZOOM):
+                let zoom = Int(next.zoomBp) + Int(i0) * 500
+                next = next.with(zoomBp: UInt32(min(160_000, max(1_000, zoom))))
+            case Int(SP_PIN_OPACITY):
+                next = next.with(opacity: UInt8(min(255, max(16, Int(u0)))))
+            case Int(SP_PIN_MOVE):
+                next = next.with(originX: i0, originY: i1)
+            default:
+                break
+            }
+            text.apply(next, badge: badge)
+            onCountChanged()
+            completion?(.success(PinSnapshot(textState: next)))
+            return
+        }
         guard let existing = panels[id] else { return }
         let showing = command == Int(SP_PIN_VISIBLE) && u0 == 1
         let sourceId = existing.snapshot.sourceId
@@ -591,13 +820,27 @@ final class PinManager {
     }
 
     func hideAll(completion: (() -> Void)? = nil) {
-        let targets = pinIds.filter { panels[$0]?.snapshot.visible == true }
+        let targets = pinIds.filter { id in
+            if let p = panels[id] { return p.snapshot.visible }
+            if let t = textPanels[id] { return t.state.visible }
+            return false
+        }
         setVisibilityBatch(targets, visible: false, completion: completion)
     }
 
     func showAll(completion: (() -> Void)? = nil) {
-        let targets = pinIds.filter { panels[$0]?.snapshot.visible == false }
+        let targets = pinIds.filter { id in
+            if let p = panels[id] { return !p.snapshot.visible }
+            if let t = textPanels[id] { return !t.state.visible }
+            return false
+        }
         setVisibilityBatch(targets, visible: true, completion: completion)
+    }
+
+    func toggleAllVisibility(completion: (() -> Void)? = nil) {
+        if hiddenCount > 0 { showAll(completion: completion) }
+        else if visibleCount > 0 { hideAll(completion: completion) }
+        else { completion?() }
     }
 
     // Serialize batch view changes so 12 pins never overflow CaptureWorker's 8-job queue.
@@ -615,14 +858,49 @@ final class PinManager {
     func handleDoubleClick(_ id: UInt64) {
         switch doubleClickAction {
         case .close: closePin(id)
-        case .reEdit: reedit(id)
+        case .reEdit:
+            if let text = textPanels[id] { text.beginEditing() } else { reedit(id) }
         case .resetZoom: applyView(id, command: Int(SP_PIN_RESET), badge: "100%")
         }
     }
 
     func reedit(_ id: UInt64) {
+        if let text = textPanels[id] { text.beginEditing(); return }
         guard panels[id] != nil else { return }
         onReedit(id, false)
+    }
+
+    func editTextPin(_ id: UInt64, text: String) -> Result<Void, Error> {
+        guard let panel = textPanels[id] else { return .failure(CaptureFailure(Int32(SP_STALE))) }
+        do {
+            let payload = try Self.budgetedTextPayload(text)
+            let next = panel.state.with(text: text)
+            panel.replacePayload(payload, state: next)
+            onCountChanged()
+            return .success(())
+        } catch { onError(error); return .failure(error) }
+    }
+
+    static func budgetedTextPayload(_ text: String, requireNonEmpty: Bool = true) throws -> BudgetedText {
+        if requireNonEmpty {
+            guard !text.isEmpty, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw PinError.emptyClipboard
+            }
+        }
+        guard text.count <= maxTextCharacters, text.utf8.count <= maxTextBytes else {
+            throw PinError.textTooLong
+        }
+        guard !text.unicodeScalars.contains(where: {
+            ($0.value < 32 && ![9, 10, 13].contains($0.value)) || $0.value == 127
+        }) else { throw PinError.invalidText }
+        return try BudgetedText(text)
+    }
+
+    func copyTextPin(_ id: UInt64, board: NSPasteboard = .general) {
+        guard let text = textPanels[id]?.state.text else { return }
+        board.clearContents()
+        _ = board.setString(text, forType: .string)
+        onStatus(L10n.pinStatusCopied)
     }
 
     func copyPinPng(_ id: UInt64, completion: ((Result<Int, Error>) -> Void)? = nil) {
@@ -656,6 +934,10 @@ final class PinManager {
         guard panels[id] != nil else { return }
         if let explicitUrl {
             writePinPng(id, to: explicitUrl, completion: completion)
+            return
+        }
+        if let url = resolvePNGURL?(), !FileManager.default.fileExists(atPath: url.path) {
+            writePinPng(id, to: url, completion: completion)
             return
         }
         guard picker == nil else { return }
@@ -695,6 +977,13 @@ final class PinManager {
     }
 
     func closePin(_ id: UInt64, completion: ((Result<Void, Error>) -> Void)? = nil) {
+        if let text = textPanels.removeValue(forKey: id) {
+            text.detach()
+            onCountChanged()
+            onStatus(openCount == 0 ? L10n.statusReady : L10n.pinStatusOpen(openCount))
+            completion?(.success(()))
+            return
+        }
         guard let panel = panels.removeValue(forKey: id) else { return }
         panel.detach()
         imageCache = imageCache.filter { $0.value.value != nil }
@@ -713,7 +1002,9 @@ final class PinManager {
     }
 
     func closeAll(completion: ((Result<Void, Error>) -> Void)? = nil) {
-        detachAllUI()
+        for panel in textPanels.values { panel.detach() }
+        textPanels.removeAll()
+        detachAllUI(clearHistory: false)
         onCountChanged()
         worker.enqueue({ try $0.closeAllPins() }) { [weak self] result in
             guard let self else { return }
@@ -728,12 +1019,358 @@ final class PinManager {
         }
     }
 
-    func detachAllUI() {
+    func detachAllUI(clearHistory: Bool = true) {
         let activePicker = picker
         picker = nil
         activePicker?.cancel(nil)
         for panel in panels.values { panel.detach() }
         panels.removeAll()
         imageCache.removeAll()
+        for panel in textPanels.values { panel.detach() }
+        textPanels.removeAll()
+        if clearHistory { history.removeAll() }
     }
+}
+
+enum PinError: LocalizedError {
+    case emptyClipboard
+    case textTooLong
+    case invalidText
+    var errorDescription: String? {
+        switch self {
+        case .emptyClipboard: return L10n.pinClipboardEmpty
+        case .textTooLong: return L10n.pinTextTooLong
+        case .invalidText: return L10n.pinTextInvalid
+        }
+    }
+}
+
+enum PinHistoryKind: String, Equatable {
+    case image
+    case text
+}
+
+struct PinHistoryInfo: Equatable {
+    let id: Int
+    let kind: PinHistoryKind
+    let summary: String
+    let byteCount: Int
+}
+
+// Holds a small text payload and its capture-budget lease together.
+// Using a dedicated object avoids Foundation small-Data inline copies
+// releasing the reservation before the payload is gone.
+final class BudgetedText {
+    let data: Data
+    private let lease: Lease
+    init(_ text: String) throws {
+        let data = Data(text.utf8)
+        guard !data.isEmpty else { throw PinError.emptyClipboard }
+        self.lease = try Lease(data.count)
+        self.data = data
+    }
+    var count: Int { data.count }
+}
+
+private enum PinHistoryPayload {
+    case image(Data, Int, Int)
+    case text(BudgetedText)
+}
+
+private struct PinHistoryItem {
+    let info: PinHistoryInfo
+    let payload: PinHistoryPayload
+    var byteCount: Int { info.byteCount }
+
+    func matchesImage(_ data: Data, _ width: Int, _ height: Int) -> Bool {
+        guard case .image(let existing, let w, let h) = payload else { return false }
+        return w == width && h == height && existing == data
+    }
+    func matchesText(_ text: BudgetedText) -> Bool {
+        guard case .text(let existing) = payload else { return false }
+        return existing.data == text.data
+    }
+}
+
+struct TextPinState: Equatable {
+    let pinId: UInt64
+    let text: String
+    let originX: Int64
+    let originY: Int64
+    let zoomBp: UInt32
+    let opacity: UInt8
+    let visible: Bool
+
+    func with(text: String? = nil, originX: Int64? = nil, originY: Int64? = nil,
+              zoomBp: UInt32? = nil, opacity: UInt8? = nil, visible: Bool? = nil) -> TextPinState {
+        TextPinState(pinId: pinId, text: text ?? self.text,
+                     originX: originX ?? self.originX, originY: originY ?? self.originY,
+                     zoomBp: zoomBp ?? self.zoomBp, opacity: opacity ?? self.opacity,
+                     visible: visible ?? self.visible)
+    }
+}
+
+struct TextPinFrame {
+    let originX: Int64
+    let originY: Int64
+    let width: CGFloat
+    let height: CGFloat
+}
+
+final class TextPinPanel: NSPanel, NSTextFieldDelegate {
+    override var canBecomeKey: Bool { true }
+    private(set) var state: TextPinState
+    private(set) var payload: BudgetedText?
+    private weak var manager: PinManager?
+    private let field: NSTextField
+    private let backingScale: CGFloat
+    private var editing = false
+    var isEditingForTest: Bool { editing }
+    var fieldTextForTest: String { field.stringValue }
+    var textForTest: String { state.text }
+    var payloadForTest: Data { payload?.data ?? Data() }
+    func setEditingTextForTest(_ value: String) { field.stringValue = value }
+
+    static func font(for zoomBp: UInt32) -> NSFont {
+        let scale = max(0.25, CGFloat(zoomBp) / 10_000.0)
+        return .systemFont(ofSize: max(9, 14 * scale))
+    }
+
+    static func measureFrame(text: String, zoomBp: UInt32, originX: Int64, originY: Int64) -> TextPinFrame {
+        let scale = max(0.25, CGFloat(zoomBp) / 10_000.0)
+        let maxTextWidth = max(120, 360 * scale)
+        let font = font(for: zoomBp)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font]
+        let bounds = (text as NSString).boundingRect(
+            with: NSSize(width: maxTextWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes)
+        let width = min(max(ceil(bounds.width) + 20, 64), maxTextWidth + 20)
+        let height = max(ceil(bounds.height) + 16, 32)
+        return TextPinFrame(originX: originX, originY: originY, width: width, height: height)
+    }
+
+    private static func frameRect(_ state: TextPinState) -> CGRect {
+        let f = measureFrame(text: state.text, zoomBp: state.zoomBp,
+                             originX: state.originX, originY: state.originY)
+        return CGRect(x: CGFloat(state.originX), y: CGFloat(state.originY), width: f.width, height: f.height)
+    }
+
+    init(snapshot: TextPinState, payload: BudgetedText, backingScale: CGFloat, manager: PinManager) {
+        self.state = snapshot
+        self.payload = payload
+        self.manager = manager
+        self.backingScale = max(1, backingScale)
+        self.field = NSTextField(wrappingLabelWithString: snapshot.text)
+        let rect = Self.frameRect(snapshot)
+        super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        isFloatingPanel = true
+        level = .floating
+        hidesOnDeactivate = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        hasShadow = true
+        isOpaque = false
+        backgroundColor = .windowBackgroundColor
+        animationBehavior = .none
+        field.frame = CGRect(origin: .zero, size: rect.size).insetBy(dx: 10, dy: 8)
+        field.autoresizingMask = [.width, .height]
+        field.isEditable = false
+        field.isSelectable = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.font = Self.font(for: snapshot.zoomBp)
+        field.textColor = .labelColor
+        field.alignment = .left
+        field.lineBreakMode = .byWordWrapping
+        field.maximumNumberOfLines = 0
+        field.delegate = self
+        field.textColor = .labelColor
+        field.isHidden = false
+        contentView = field
+        alphaValue = CGFloat(snapshot.opacity) / 255.0
+        setAccessibilityLabel(L10n.pinAccessibilityWindow)
+        field.setAccessibilityLabel(snapshot.text)
+        orderFront(nil)
+    }
+
+    func apply(_ next: TextPinState, badge: String?) {
+        if editing && (!next.visible || next.text != state.text) { cancelEditing() }
+        state = next
+        alphaValue = CGFloat(next.opacity) / 255.0
+        field.font = Self.font(for: next.zoomBp)
+        if !editing { field.stringValue = next.text; field.setAccessibilityLabel(next.text) }
+        setFrame(Self.frameRect(next), display: next.visible)
+        if next.visible {
+            if !isVisible { orderFront(nil) }
+        } else {
+            orderOut(nil)
+        }
+    }
+
+    func replacePayload(_ next: BudgetedText, state: TextPinState) {
+        payload = next
+        self.state = state
+        if !editing { field.stringValue = state.text; field.setAccessibilityLabel(state.text) }
+        setFrame(Self.frameRect(state), display: state.visible)
+    }
+
+    func beginEditing() {
+        guard !editing, state.visible else { return }
+        makeKey()
+        // End any previous field editor without treating the transition as a user commit.
+        field.delegate = nil
+        makeFirstResponder(self)
+        field.isEditable = true
+        field.isSelectable = true
+        field.drawsBackground = true
+        field.backgroundColor = .textBackgroundColor
+        field.stringValue = state.text
+        makeFirstResponder(field)
+        let editor = field.currentEditor()
+        editor?.selectedRange = NSRange(location: 0, length: (state.text as NSString).length)
+        editing = true
+        field.delegate = self
+    }
+
+    func commitEditing() {
+        guard editing else { return }
+        let raw = field.stringValue
+        editing = false
+        field.delegate = nil
+        field.isEditable = false
+        field.isSelectable = false
+        field.drawsBackground = false
+        makeFirstResponder(self)
+        if raw != state.text, let manager {
+            if case .failure = manager.editTextPin(state.pinId, text: raw) {
+                field.stringValue = state.text
+            }
+        } else {
+            field.stringValue = state.text
+        }
+        field.delegate = self
+        field.setAccessibilityLabel(state.text)
+    }
+
+    func cancelEditing() {
+        guard editing else { return }
+        editing = false
+        field.delegate = nil
+        field.isEditable = false
+        field.isSelectable = false
+        field.drawsBackground = false
+        field.stringValue = state.text
+        makeFirstResponder(self)
+        field.delegate = self
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            cancelEditing()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            commitEditing()
+            return true
+        }
+        return false
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if editing { commitEditing() }
+    }
+
+    func detach() {
+        cancelEditing()
+        manager = nil
+        field.delegate = nil
+        field.stringValue = ""
+        payload = nil
+        autoreleasepool {
+            orderOut(nil)
+            contentView = nil
+            close()
+            CATransaction.flush()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if editing { return }
+        if event.clickCount == 2 {
+            manager?.handleDoubleClick(state.pinId)
+            return
+        }
+        makeKey()
+        performDrag(with: event)
+        let movedX = Int64(frame.origin.x.rounded())
+        let movedY = Int64(frame.origin.y.rounded())
+        if movedX != state.originX || movedY != state.originY {
+            manager?.applyView(state.pinId, command: Int(SP_PIN_MOVE), i0: movedX, i1: movedY)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard manager?.wheelZoomAllowed != false else { return }
+        var delta = event.scrollingDeltaY
+        if event.hasPreciseScrollingDeltas { delta /= 12.0 }
+        let steps = Int(delta)
+        guard steps != 0 else { return }
+        manager?.applyView(state.pinId, command: Int(SP_PIN_STEP_ZOOM), i0: Int64(steps))
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard manager?.wheelZoomAllowed != false, event.magnification != 0 else { return }
+        let next = max(1_000, min(160_000, Int((Double(state.zoomBp) * (1.0 + Double(event.magnification))).rounded())))
+        manager?.applyView(state.pinId, command: Int(SP_PIN_SET_ZOOM), u0: UInt32(next))
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector, _ key: String = "", mods: NSEvent.ModifierFlags = [.command]) {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.target = self
+            item.keyEquivalentModifierMask = key.isEmpty ? [] : mods
+        }
+        add(L10n.pinMenuCopyText, #selector(menuCopy), "c")
+        add(L10n.pinMenuReedit, #selector(menuReedit), "e", mods: [])
+        add(L10n.pinMenuReset, #selector(menuReset), "0", mods: [])
+        add(L10n.pinMenuHide, #selector(menuHide), "h", mods: [])
+        menu.addItem(.separator())
+        add(L10n.pinMenuClose, #selector(menuClose), "w")
+        if let view = contentView { NSMenu.popUpContextMenu(menu, with: event, for: view) }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if editing { return super.performKeyEquivalent(with: event) }
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if event.keyCode == 53 { menuClose(); return true }
+        if flags == .command {
+            switch key {
+            case "c": menuCopy(); return true
+            case "w": menuClose(); return true
+            default: break
+            }
+        }
+        if flags.isEmpty, let key {
+            switch key {
+            case " ", "e": menuReedit(); return true
+            case "h": menuHide(); return true
+            case "0": menuReset(); return true
+            case "+", "=":
+                manager?.applyView(state.pinId, command: Int(SP_PIN_STEP_ZOOM), i0: 1); return true
+            case "-":
+                manager?.applyView(state.pinId, command: Int(SP_PIN_STEP_ZOOM), i0: -1); return true
+            default: break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc private func menuCopy() { manager?.copyTextPin(state.pinId) }
+    @objc private func menuReedit() { beginEditing() }
+    @objc private func menuReset() { manager?.applyView(state.pinId, command: Int(SP_PIN_RESET), badge: "100%") }
+    @objc private func menuHide() { manager?.applyView(state.pinId, command: Int(SP_PIN_VISIBLE), u0: 0) }
+    @objc private func menuClose() { manager?.closePin(state.pinId) }
 }

@@ -96,6 +96,131 @@ private final class Stimulus: NSView {
     }
 }
 
+
+// MARK: - UX05 synthetic fixture support (device-test bundle only)
+
+private struct DeviceUX05Failure: Error, CustomStringConvertible {
+    let message: String
+    var description: String { message }
+}
+
+final class DeviceUX05Registrar: HotkeyRegistering {
+    final class Token {
+        var onRelease: (() -> Void)?
+        deinit { onRelease?() }
+    }
+    var failNext = false
+    var blocked: HotkeySpec?
+    private(set) var liveTokens = 0
+    private(set) var callbacks: [UInt32: () -> Void] = [:]
+    func register(_ spec: HotkeySpec, id: UInt32, action: @escaping () -> Void) -> AnyObject? {
+        if failNext { failNext = false; return nil }
+        guard blocked != spec, callbacks[id] == nil else { return nil }
+        let token = Token()
+        liveTokens += 1
+        token.onRelease = { [weak self] in self?.liveTokens -= 1; self?.callbacks[id] = nil }
+        callbacks[id] = action
+        return token
+    }
+    func fire(_ spec: HotkeySpec) { callbacks[spec.registrationID]?() }
+}
+
+private final class DeviceUX05Login: LoginItemControlling {
+    private var stored = false
+    var failNext = false
+    private(set) var setCalls: [Bool] = []
+    private(set) var readCount = 0
+    var isEnabled: Bool {
+        get { readCount += 1; return stored }
+        set { stored = newValue }
+    }
+    func setEnabled(_ enabled: Bool) throws {
+        setCalls.append(enabled)
+        if failNext {
+            failNext = false
+            throw NSError(domain: "sightparcel.device.ux05.login", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "isolated login failure"])
+        }
+        stored = enabled
+    }
+}
+
+private final class DeviceUX05Metadata: PasteboardMetadataChecking {
+    var hasImage = false
+    var hasText = false
+    func hasPinImageType() -> Bool { hasImage }
+    func hasPinTextType() -> Bool { hasText }
+}
+
+private func deviceUX05Key(_ code: UInt16, _ chars: String = "", _ flags: NSEvent.ModifierFlags = [],
+                           window: Int = 0) -> NSEvent {
+    NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window,
+                     context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                     isARepeat: false, keyCode: code)!
+}
+
+private func deviceUX05Mouse(_ type: NSEvent.EventType, at point: CGPoint, clicks: Int = 1) -> NSEvent {
+    NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                       context: nil, eventNumber: 1, clickCount: clicks, pressure: 1)!
+}
+
+private func deviceUX05Drag(_ view: SelectionView, from a: CGPoint, to b: CGPoint) {
+    view.mouseDown(with: deviceUX05Mouse(.leftMouseDown, at: a))
+    view.mouseDragged(with: deviceUX05Mouse(.leftMouseDragged, at: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)))
+    view.mouseDragged(with: deviceUX05Mouse(.leftMouseDragged, at: b))
+    view.mouseUp(with: deviceUX05Mouse(.leftMouseUp, at: b))
+}
+
+private func deviceUX05Frame(width: Int, height: Int) throws -> Frozen {
+    let size = try PixelSize(width, height)
+    var rgba = Data(count: size.bytes)
+    rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                raw[i] = UInt8(((x * 3 + y * 5) & 0x7f) + 60)
+                raw[i + 1] = UInt8(((y * 7 + 13) & 0x7f) + 40)
+                raw[i + 2] = UInt8((((x ^ y) * 2) & 0x5f) + 25)
+                raw[i + 3] = 255
+            }
+        }
+    }
+    let bmp = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                        bytesPerRow: size.stride, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGBitmapInfo(rawValue: bmp),
+                        provider: CGDataProvider(data: rgba as CFData)!, decode: nil,
+                        shouldInterpolate: false, intent: .defaultIntent)!
+    return try Frozen(image, size: size, lease: Lease(size.bytes))
+}
+
+private func deviceUX05PNG(width: Int, height: Int, seed: UInt8) -> Data {
+    var rgba = Data(count: width * height * 4)
+    rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                raw[i] = UInt8((x + Int(seed)) & 255)
+                raw[i + 1] = UInt8((y + Int(seed) * 3) & 255)
+                raw[i + 2] = UInt8((Int(seed) & 0x7f) + 32)
+                raw[i + 3] = 255
+            }
+        }
+    }
+    let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                        bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                        provider: CGDataProvider(data: rgba as CFData)!, decode: nil,
+                        shouldInterpolate: false, intent: .defaultIntent)!
+    let out = NSMutableData()
+    let dest = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(dest, image, nil)
+    precondition(CGImageDestinationFinalize(dest))
+    return out as Data
+}
+
 final class DeviceProbe: NSObject {
     // Only the opt-in paired trial uses the previous draw path as a control.
     private(set) static var referenceDrawing = false
@@ -329,6 +454,14 @@ final class DeviceProbe: NSObject {
             }
             NSApp.activate(ignoringOtherApps: true)
             runUX04Fixture(worker: worker, nextTicket: nextTicket, directory: directory)
+            return
+        }
+        if mode == "ux05-fixture" {
+            guard let worker, let nextTicket else {
+                record("ux05_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            runUX05Fixture(worker: worker, nextTicket: nextTicket, outputDirectory: directory)
             return
         }
         if mode == "scroll-fixture" {
@@ -2789,6 +2922,1015 @@ final class DeviceProbe: NSObject {
         }
         record("ux03_fixture_ok geometry \(allOk) detail \(detail)")
         record("ux03_fixture \(allOk)")
+        quit()
+    }
+
+    private func runUX05Fixture(worker: CaptureWorker,
+                                nextTicket: @escaping () -> (UInt64, UInt64)?,
+                                outputDirectory: URL) {
+        sample()
+        var checks: [(String, Bool)] = []
+        var failures: [String] = []
+        func spin(_ condition: @escaping () -> Bool, timeout: TimeInterval = 10) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+            }
+            return condition()
+        }
+        func must(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+            if !condition() { throw DeviceUX05Failure(message: message) }
+        }
+        func check(_ name: String, _ body: () throws -> Void) {
+            do {
+                try body()
+                checks.append((name, true))
+                record("ux05_check \(name) true")
+            } catch {
+                checks.append((name, false))
+                failures.append("\(name):\(error)")
+                record("ux05_check \(name) false \(error)")
+            }
+        }
+        let workRoot = outputDirectory.appendingPathComponent("ux05-work-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workRoot) }
+        let screen = NSScreen.main ?? NSScreen.screens.first
+
+        // 1. Actual app menu -> single preferences window without any permission request.
+        check("permissions_preferences_menu") {
+            let beforeRequests = Permissions.requestAttempts
+            guard let menu = self.menu else { throw DeviceUX05Failure(message: "device menu missing") }
+            guard let idx = menu.items.firstIndex(where: { $0.identifier?.rawValue == StatusMenuController.ItemID.preferences }) else {
+                throw DeviceUX05Failure(message: "preferences item missing from app menu")
+            }
+            let item = menu.items[idx]
+            try must(item.isEnabled && item.keyEquivalent == "," && item.keyEquivalentModifierMask == [.command],
+                     "preferences menu item shortcut/enabled")
+            menu.performActionForItem(at: idx)
+            try must(spin({ NSApp.windows.contains { $0.isVisible && $0.title == L10n.preferencesWindowTitle } }),
+                     "preferences window did not appear from app menu")
+            guard let first = NSApp.windows.first(where: { $0.isVisible && $0.title == L10n.preferencesWindowTitle }) else {
+                throw DeviceUX05Failure(message: "preferences window missing")
+            }
+            let number = first.windowNumber
+            menu.performActionForItem(at: idx)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            guard let second = NSApp.windows.first(where: { $0.isVisible && $0.title == L10n.preferencesWindowTitle }) else {
+                throw DeviceUX05Failure(message: "preferences window missing on reopen")
+            }
+            try must(second.windowNumber == number, "preferences window must be a single reused instance")
+            try must(Permissions.requestAttempts == beforeRequests,
+                     "opening preferences must not request screen access")
+            second.orderOut(nil)
+        }
+
+        // 2. Isolated preferences store: defaults, readback, single reset, language, appearance, feedback flags.
+        check("preferences_store") {
+            let defaults = InMemoryPreferencesDefaults()
+            defer {
+                NSApp.appearance = nil
+                L10n.overrideLanguage = nil
+            }
+            let store = PreferencesStore(defaults: defaults)
+            try must(store.language == .system && store.appearance == .system, "default language/appearance")
+            try must(!store.completionSound && !store.completionHaptic, "default feedback off")
+            try must(store.showMagnifier && store.restoreLastSelection && store.toolMemory, "default capture toggles")
+            try must(store.saveDirectoryPath == nil && store.fileNameRule == .timestamp, "default save prefs")
+            try must(store.pinDoubleClickAction == .close && store.pinWheelZoom && store.pinAutoFitClipboard,
+                     "default pin prefs")
+            try must(store.resolvedHotkey(for: .capture) == .defaultCapture
+                     && HotkeySpec.defaultCapture.display == "⌃⌥S", "default capture hotkey")
+            try must(store.resolvedHotkey(for: .pinClipboard) == .defaultPinClipboard
+                     && store.resolvedHotkey(for: .toggleAllPins) == .defaultToggleAllPins, "default pin hotkeys")
+            store.language = .en; store.applyLanguage()
+            try must(L10n.language == .en && L10n.preferencesTabGeneral == "General", "English applies")
+            store.language = .zhHans; store.applyLanguage()
+            try must(L10n.language == .zhHans && L10n.preferencesTabGeneral == "通用", "zh-Hans applies")
+            store.language = .system; store.applyLanguage()
+            try must(L10n.overrideLanguage == nil, "follow system clears language override")
+            store.appearance = .dark; store.applyAppearance()
+            try must(NSApp.appearance?.name == .darkAqua, "dark appearance")
+            store.appearance = .light; store.applyAppearance()
+            try must(NSApp.appearance?.name == .aqua, "light appearance")
+            store.appearance = .system; store.applyAppearance()
+            try must(NSApp.appearance == nil, "follow system appearance")
+            store.completionSound = true; store.completionHaptic = true
+            store.showMagnifier = false; store.restoreLastSelection = false; store.toolMemory = false
+            store.saveDirectoryPath = "/tmp/ux05-device-isolated"
+            store.fileNameRule = .sequence
+            store.pinDoubleClickAction = .reEdit; store.pinWheelZoom = false; store.pinAutoFitClipboard = false
+            let arrowCmd = Int(InlineTool.arrow.command)
+            let rectCmd = Int(InlineTool.rectangle.command)
+            store.setToolStyle(ToolStyle(colorIndex: 4, widthIndex: 2), for: arrowCmd)
+            store.setToolStyle(ToolStyle(colorIndex: 1, widthIndex: 0), for: rectCmd)
+            let custom = HotkeySpec(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(cmdKey | shiftKey))
+            store.setHotkey(custom, for: .capture)
+            store.setHotkey(nil, for: .pinClipboard)
+            store.resetHotkey(for: .toggleAllPins)
+            let reopened = PreferencesStore(defaults: defaults)
+            try must(reopened.completionSound && reopened.completionHaptic
+                     && !reopened.showMagnifier && !reopened.restoreLastSelection && !reopened.toolMemory,
+                     "readback capture/feedback")
+            try must(reopened.saveDirectoryPath == "/tmp/ux05-device-isolated" && reopened.fileNameRule == .sequence,
+                     "readback save")
+            try must(reopened.pinDoubleClickAction == .reEdit && !reopened.pinWheelZoom && !reopened.pinAutoFitClipboard,
+                     "readback pins")
+            try must(reopened.toolStyle(for: arrowCmd) == ToolStyle(colorIndex: 4, widthIndex: 2), "readback tool style")
+            try must(reopened.hotkeySetting(for: .capture) == .custom(custom)
+                     && reopened.resolvedHotkey(for: .pinClipboard) == nil
+                     && reopened.resolvedHotkey(for: .toggleAllPins) == .defaultToggleAllPins,
+                     "readback hotkeys")
+            reopened.resetToolStyle(for: arrowCmd)
+            try must(!reopened.hasToolStyle(for: arrowCmd)
+                     && reopened.toolStyle(for: rectCmd) == ToolStyle(colorIndex: 1, widthIndex: 0),
+                     "single tool reset preserves other tool")
+            reopened.setToolStyle(ToolStyle(colorIndex: 2, widthIndex: 1), for: Int(InlineTool.pen.command))
+            reopened.resetAllToolStyles()
+            try must(!reopened.hasToolStyle(for: Int(InlineTool.pen.command)), "all tool defaults reset")
+            reopened.resetFeedback(); reopened.resetSave(); reopened.resetPins(); reopened.resetCapture()
+            try must(!reopened.completionSound && !reopened.completionHaptic && reopened.saveDirectoryPath == nil
+                     && reopened.pinDoubleClickAction == .close && reopened.showMagnifier && reopened.restoreLastSelection
+                     && reopened.toolMemory, "group resets")
+            reopened.resetHotkey(for: .capture)
+            try must(reopened.resolvedHotkey(for: .capture) == .defaultCapture, "hotkey reset")
+            reopened.resetAll()
+            try must(reopened.language == .system && reopened.appearance == .system
+                     && reopened.resolvedHotkey(for: .capture) == .defaultCapture
+                     && reopened.saveDirectoryPath == nil && reopened.pinDoubleClickAction == .close,
+                     "reset all")
+        }
+
+        // 3. Hotkey registration/conflict/clear/restore, menu synchronization and recorder key protection.
+        check("hotkeys_menu_recorder") {
+            let bare = HotkeySpec(keyCode: UInt32(kVK_ANSI_A), modifiers: 0)
+            let shifted = HotkeySpec(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(shiftKey))
+            let controlA = HotkeySpec(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(controlKey))
+            let f13 = HotkeySpec(keyCode: UInt32(kVK_F13), modifiers: 0)
+            try must(!bare.isUsable && !shifted.isUsable && controlA.isUsable && f13.isUsable,
+                     "bare/shift only keys rejected")
+            let event = deviceUX05Key(UInt16(kVK_ANSI_S), "s", [.control, .option])
+            try must(HotkeySpec.from(event: event) == .defaultCapture, "modifier chord parsing")
+            let menuSpec = HotkeySpec.defaultCapture.menuKeyEquivalent
+            try must(menuSpec?.key == "s" && menuSpec?.modifiers == [.control, .option], "menu key equivalent")
+            let registrar = DeviceUX05Registrar()
+            var fired: [HotkeyAction] = []
+            let manager = HotkeyManager(registrar: registrar, handlers: [
+                .capture: { fired.append(.capture) },
+                .pinClipboard: { fired.append(.pinClipboard) },
+                .toggleAllPins: { fired.append(.toggleAllPins) }
+            ])
+            try must(manager.configure(.capture, spec: .defaultCapture)
+                     && manager.configure(.pinClipboard, spec: .defaultPinClipboard), "initial hotkey register")
+            try must(registrar.liveTokens == 2, "two live registrations")
+            registrar.fire(.defaultCapture); registrar.fire(.defaultPinClipboard)
+            try must(fired == [.capture, .pinClipboard], "hotkey callbacks fire")
+            let custom = HotkeySpec(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(cmdKey | shiftKey))
+            registrar.failNext = true
+            try must(!manager.configure(.capture, spec: custom), "conflict registration fails")
+            try must(manager.activeSpec(for: .capture) == .defaultCapture
+                     && manager.hasFailure(for: .capture) && registrar.liveTokens == 2,
+                     "conflict retains old key and token")
+            registrar.fire(.defaultCapture)
+            try must(fired.count == 3 && fired.last == .capture, "old callback remains active after conflict")
+            try must(manager.configure(.capture, spec: custom) && manager.activeSpec(for: .capture) == custom
+                     && !manager.hasFailure(for: .capture) && registrar.liveTokens == 2,
+                     "replace key releases old token")
+            registrar.fire(custom)
+            try must(fired.count == 4, "new callback active after replacement")
+            registrar.failNext = true
+            try must(!manager.restoreDefault(.capture) && manager.activeSpec(for: .capture) == custom,
+                     "failed restore keeps custom key")
+            try must(manager.configure(.capture, spec: nil) && manager.activeSpec(for: .capture) == nil
+                     && registrar.liveTokens == 1, "clear releases token")
+            try must(manager.restoreDefault(.capture) && manager.activeSpec(for: .capture) == .defaultCapture,
+                     "restore default succeeds")
+
+            let spy = DeviceUX05Metadata()
+            spy.hasImage = true
+            let status = StatusMenuController(pasteboardChecker: spy)
+            status.menuWillOpen(status.menu)
+            status.setHotkeySpecs(capture: .defaultCapture, pinClipboard: .defaultPinClipboard,
+                                  toggleAllPins: .defaultToggleAllPins)
+            let start = status.item(id: StatusMenuController.ItemID.startCapture)!
+            let pinItem = status.item(id: StatusMenuController.ItemID.pinClipboard)!
+            let toggleItem = status.item(id: StatusMenuController.ItemID.toggleAllPins)!
+            let issue = status.item(id: StatusMenuController.ItemID.issueHint)!
+            try must(start.keyEquivalent == "s" && start.keyEquivalentModifierMask == [.control, .option]
+                     && pinItem.keyEquivalent == "p" && toggleItem.keyEquivalent == "h" && issue.isHidden,
+                     "menu sync default keys")
+            status.setHotkeySpecs(capture: custom, pinClipboard: nil, toggleAllPins: nil, conflict: false)
+            try must(start.keyEquivalent == "g" && start.keyEquivalentModifierMask == [.command, .shift]
+                     && pinItem.keyEquivalent == "" && toggleItem.keyEquivalent == "" && issue.isHidden
+                     && start.isEnabled, "cleared shortcut keeps menu entry without conflict issue")
+            status.setHotkeySpecs(capture: nil, pinClipboard: nil, toggleAllPins: nil, conflict: true)
+            try must(!issue.isHidden && start.isEnabled
+                     && issue.title == L10n.issueHotkeyUnavailable(shortcut: HotkeySpec.defaultCapture.display),
+                     "conflict shows hint and keeps menu entry")
+            status.setHotkeyActive(true)
+            try must(start.keyEquivalent == "s" && issue.isHidden, "menu recovers default key")
+            manager.unregisterAll()
+            try must(registrar.liveTokens == 0, "unregister releases all tokens")
+
+            let recorder = ShortcutRecorderButton(spec: .defaultCapture)
+            var recorded: HotkeySpec?
+            var cancelled = 0
+            recorder.onRecorded = { recorded = $0 }
+            recorder.onCancelled = { cancelled += 1 }
+            recorder.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_A), "a"))
+            try must(recorded == nil && recorder.spec == .defaultCapture && !recorder.isRecording,
+                     "inactive recorder does not consume typing keys")
+            try must(!recorder.performKeyEquivalent(with: deviceUX05Key(UInt16(kVK_ANSI_A), "a", [.command])),
+                     "recorder does not intercept command keys while inactive")
+            recorder.beginRecording()
+            try must(recorder.isRecording && recorder.title == L10n.preferencesRecordingShortcut, "recording state")
+            recorder.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_A), "a"))
+            try must(recorder.isRecording && recorded == nil, "bare typing key rejected while recording")
+            recorder.keyDown(with: deviceUX05Key(53, "\u{1b}"))
+            try must(!recorder.isRecording && cancelled == 1 && recorded == nil, "Esc cancels recording")
+            recorder.beginRecording()
+            recorder.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_S), "s", [.control, .option]))
+            try must(!recorder.isRecording && recorded == .defaultCapture, "valid chord recorded")
+        }
+
+        // 4. Single preferences window content, isolated login toggle, feedback, tool defaults, save example, shortcuts.
+        check("preferences_window_login_feedback") {
+            let defaults = InMemoryPreferencesDefaults()
+            defer {
+                NSApp.appearance = nil
+                L10n.overrideLanguage = nil
+                NSApp.windows.filter { $0.title == L10n.preferencesWindowTitle }.forEach { $0.orderOut(nil) }
+            }
+            let store = PreferencesStore(defaults: defaults)
+            let login = DeviceUX05Login()
+            let registrar = DeviceUX05Registrar()
+            var resetFired: [HotkeyAction] = []
+            let manager = HotkeyManager(registrar: registrar, handlers: [
+                .capture: { resetFired.append(.capture) }, .pinClipboard: { resetFired.append(.pinClipboard) },
+                .toggleAllPins: { resetFired.append(.toggleAllPins) }
+            ])
+            try must(manager.configure(.capture, spec: .defaultCapture)
+                     && manager.configure(.pinClipboard, spec: .defaultPinClipboard)
+                     && manager.configure(.toggleAllPins, spec: .defaultToggleAllPins), "prefs hotkeys")
+            let controller = PreferencesWindowController(store: store, loginItem: login, hotkeyManager: manager)
+            var permissionReads = 0
+            var privacyOpened = 0
+            var languageChanged = 0
+            var appearanceChanged = 0
+            var hotkeysChanged = 0
+            controller.permissionStatus = { permissionReads += 1; return false }
+            controller.onOpenPrivacySettings = { privacyOpened += 1 }
+            controller.onLanguageChanged = { languageChanged += 1 }
+            controller.onAppearanceChanged = { appearanceChanged += 1 }
+            controller.onHotkeysChanged = { hotkeysChanged += 1 }
+            controller.refresh()
+            try must(permissionReads > 0 && privacyOpened == 0 && controller.tabView.numberOfTabViewItems == 6,
+                     "preferences tabs and passive permission read")
+            try must(controller.toolColorPopUps.count == 9 && controller.toolWidthPopUps.count == 9
+                     && controller.window.isReleasedWhenClosed == false, "preferences tool controls")
+            let window = controller.window
+            controller.show(); controller.show()
+            try must(controller.window === window && controller.openCountForTest == 2 && privacyOpened == 0,
+                     "single preferences window instance without privacy action")
+            let loginCalls = login.setCalls.count
+            controller.refresh()
+            try must(login.setCalls.count == loginCalls && login.readCount > 0,
+                     "refresh reads login state without changing it")
+            controller.launchCheck.state = .on
+            _ = controller.launchCheck.sendAction(controller.launchCheck.action, to: controller.launchCheck.target)
+            try must(login.setCalls == [true] && login.isEnabled && controller.launchCheck.state == .on,
+                     "login toggle uses injected controller")
+            let callsAfterEnable = login.setCalls.count
+            login.failNext = true
+            controller.launchCheck.state = .off
+            _ = controller.launchCheck.sendAction(controller.launchCheck.action, to: controller.launchCheck.target)
+            try must(login.setCalls.count == callsAfterEnable + 1 && login.isEnabled
+                     && controller.launchCheck.state == .on
+                     && controller.conflictLabel.stringValue.contains("isolated login failure"),
+                     "login failure reverts checkbox")
+            controller.soundCheck.state = .on
+            _ = controller.soundCheck.sendAction(controller.soundCheck.action, to: controller.soundCheck.target)
+            controller.hapticCheck.state = .on
+            _ = controller.hapticCheck.sendAction(controller.hapticCheck.action, to: controller.hapticCheck.target)
+            var sounds = 0
+            var haptics = 0
+            let feedback = CompletionFeedback(store: store, playSound: { sounds += 1 }, performHaptic: { haptics += 1 })
+            feedback.outputCompleted(success: false)
+            try must(sounds == 0 && haptics == 0, "failed completion gives no feedback")
+            feedback.outputCompleted(success: true)
+            try must(sounds == 1 && haptics == 1, "successful completion feedback")
+            store.completionSound = false
+            feedback.outputCompleted(success: true)
+            try must(sounds == 1 && haptics == 2, "feedback respects individual toggles")
+            controller.resetFeedbackButton?.sendAction(controller.resetFeedbackButton?.action,
+                                                        to: controller.resetFeedbackButton?.target)
+            try must(!store.completionSound && !store.completionHaptic, "reset feedback")
+            controller.languagePopUp.selectItem(at: PreferenceLanguage.allCases.firstIndex(of: .en)!)
+            _ = controller.languagePopUp.sendAction(controller.languagePopUp.action, to: controller.languagePopUp.target)
+            try must(store.language == .en && L10n.language == .en && languageChanged > 0, "preferences language en")
+            controller.languagePopUp.selectItem(at: PreferenceLanguage.allCases.firstIndex(of: .zhHans)!)
+            _ = controller.languagePopUp.sendAction(controller.languagePopUp.action, to: controller.languagePopUp.target)
+            try must(store.language == .zhHans && L10n.language == .zhHans, "preferences language zh-Hans")
+            controller.languagePopUp.selectItem(at: PreferenceLanguage.allCases.firstIndex(of: .system)!)
+            _ = controller.languagePopUp.sendAction(controller.languagePopUp.action, to: controller.languagePopUp.target)
+            controller.appearancePopUp.selectItem(at: PreferenceAppearance.allCases.firstIndex(of: .dark)!)
+            _ = controller.appearancePopUp.sendAction(controller.appearancePopUp.action, to: controller.appearancePopUp.target)
+            try must(store.appearance == .dark && NSApp.appearance?.name == .darkAqua && appearanceChanged > 0,
+                     "preferences appearance dark")
+            controller.appearancePopUp.selectItem(at: PreferenceAppearance.allCases.firstIndex(of: .system)!)
+            _ = controller.appearancePopUp.sendAction(controller.appearancePopUp.action, to: controller.appearancePopUp.target)
+            try must(NSApp.appearance == nil, "preferences appearance follow system")
+            let rect = InlineTool.rectangle.command
+            let line = InlineTool.line.command
+            controller.toolColorPopUps[rect]!.selectItem(at: 4)
+            _ = controller.toolColorPopUps[rect]!.sendAction(controller.toolColorPopUps[rect]!.action,
+                                                              to: controller.toolColorPopUps[rect]!.target)
+            controller.toolWidthPopUps[rect]!.selectItem(at: 2)
+            _ = controller.toolWidthPopUps[rect]!.sendAction(controller.toolWidthPopUps[rect]!.action,
+                                                              to: controller.toolWidthPopUps[rect]!.target)
+            controller.toolColorPopUps[line]!.selectItem(at: 1)
+            _ = controller.toolColorPopUps[line]!.sendAction(controller.toolColorPopUps[line]!.action,
+                                                              to: controller.toolColorPopUps[line]!.target)
+            controller.toolResetButtons[rect]!.sendAction(controller.toolResetButtons[rect]!.action,
+                                                           to: controller.toolResetButtons[rect]!.target)
+            try must(!store.hasToolStyle(for: Int(rect)) && store.toolStyle(for: Int(line)).colorIndex == 1,
+                     "preferences tool single reset")
+            let dir = workRoot.appendingPathComponent("save-dir", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let sentinel = dir.appendingPathComponent("SightParcel-001.png")
+            try Data("keep".utf8).write(to: sentinel)
+            store.saveDirectoryPath = dir.path; store.fileNameRule = .sequence
+            controller.refresh()
+            try must(controller.saveDirectoryLabel.stringValue == dir.path
+                     && controller.fileNameExampleLabel.stringValue.contains("SightParcel-001.png"),
+                     "save directory label/example")
+            controller.resetSaveButton?.sendAction(controller.resetSaveButton?.action,
+                                                    to: controller.resetSaveButton?.target)
+            let kept = try Data(contentsOf: sentinel)
+            try must(store.saveDirectoryPath == nil && kept == Data("keep".utf8), "clear directory keeps files")
+            var items = ["Text: one", "Image: 32 × 24"]
+            var switched = -1
+            var cleared = 0
+            controller.pinHistoryProvider = { items }
+            controller.onPinHistorySwitch = { switched = $0 }
+            controller.onPinHistoryClear = { cleared += 1; items = [] }
+            controller.refresh()
+            controller.pinHistoryPopUp.selectItem(at: 1)
+            controller.pinHistorySwitchButton?.sendAction(controller.pinHistorySwitchButton?.action,
+                                                           to: controller.pinHistorySwitchButton?.target)
+            controller.pinHistoryClearButton?.sendAction(controller.pinHistoryClearButton?.action,
+                                                          to: controller.pinHistoryClearButton?.target)
+            try must(switched == 1 && cleared == 1 && !controller.pinHistoryPopUp.isEnabled,
+                     "pin history list actions")
+            let capture = controller.shortcutButtons[.capture]!
+            let newSpec = HotkeySpec(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(cmdKey | shiftKey))
+            capture.onRecorded?(newSpec)
+            try must(manager.activeSpec(for: .capture) == newSpec && store.hotkeySetting(for: .capture) == .custom(newSpec)
+                     && capture.spec == newSpec && controller.conflictLabel.stringValue.isEmpty,
+                     "record shortcut persists and updates menu")
+            let changesBefore = hotkeysChanged
+            registrar.failNext = true
+            capture.onRecorded?(HotkeySpec(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey)))
+            try must(manager.activeSpec(for: .capture) == newSpec && capture.spec == newSpec
+                     && store.hotkeySetting(for: .capture) == .custom(newSpec)
+                     && controller.conflictLabel.stringValue.contains(HotkeySpec(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey)).display)
+                     && hotkeysChanged == changesBefore,
+                     "shortcut conflict retains old key")
+            controller.clearShortcutButtons[.capture]!.sendAction(controller.clearShortcutButtons[.capture]!.action,
+                                                                   to: controller.clearShortcutButtons[.capture]!.target)
+            try must(manager.activeSpec(for: .capture) == nil && store.resolvedHotkey(for: .capture) == nil
+                     && capture.spec == nil && controller.conflictLabel.stringValue.isEmpty,
+                     "clear shortcut keeps menu entry")
+            controller.resetShortcutButtons[.capture]!.sendAction(controller.resetShortcutButtons[.capture]!.action,
+                                                                   to: controller.resetShortcutButtons[.capture]!.target)
+            try must(manager.activeSpec(for: .capture) == .defaultCapture && capture.spec == .defaultCapture,
+                     "restore default shortcut")
+            let menu = StatusMenuController(pasteboardChecker: DeviceUX05Metadata())
+            controller.onHotkeysChanged = {
+                menu.setHotkeySpecs(capture: manager.activeSpec(for: .capture),
+                                    pinClipboard: manager.activeSpec(for: .pinClipboard),
+                                    toggleAllPins: manager.activeSpec(for: .toggleAllPins),
+                                    conflict: manager.hasFailure(for: .capture))
+            }
+            let loginCallsBeforeReset = login.setCalls
+            controller.shortcutButtons[.capture]!.onRecorded?(newSpec)
+            let clearPin = controller.clearShortcutButtons[.pinClipboard]!
+            _ = clearPin.sendAction(clearPin.action, to: clearPin.target)
+            controller.shortcutButtons[.capture]!.onRecorded?(.defaultToggleAllPins)
+            try must(manager.hasFailure(for: .capture), "duplicate application chord is refused")
+            controller.shortcutButtons[.capture]!.onRecorded?(newSpec)
+            try must(!manager.hasFailure(for: .capture), "re-selecting the retained chord clears stale failure")
+
+            // Fail the second acquisition: first staged S must release, G and H must stay live.
+            registrar.blocked = .defaultPinClipboard
+            controller.resetAllForTest()
+            let reopened = PreferencesStore(defaults: defaults)
+            try must(manager.activeSpec(for: .capture) == newSpec && reopened.resolvedHotkey(for: .capture) == newSpec
+                     && manager.activeSpec(for: .pinClipboard) == nil && reopened.resolvedHotkey(for: .pinClipboard) == nil
+                     && manager.activeSpec(for: .toggleAllPins) == .defaultToggleAllPins
+                     && registrar.liveTokens == 2 && registrar.callbacks[HotkeySpec.defaultCapture.registrationID] == nil
+                     && controller.resetConflictLabel.stringValue.contains(HotkeySpec.defaultPinClipboard.display)
+                     && menu.item(id: StatusMenuController.ItemID.startCapture)?.keyEquivalent == "g"
+                     && menu.item(id: StatusMenuController.ItemID.pinClipboard)?.keyEquivalent == "",
+                     "failed global reset retains all active, displayed and persisted shortcuts")
+            registrar.blocked = nil
+            controller.resetAllForTest()
+            try must(HotkeyAction.allCases.allSatisfy { action in
+                        manager.activeSpec(for: action) == action.defaultSpec
+                        && controller.shortcutButtons[action]?.spec == action.defaultSpec
+                        && reopened.hotkeySetting(for: action) == .notSet
+                     } && manager.failedActions.isEmpty && registrar.liveTokens == 3
+                     && controller.resetConflictLabel.stringValue.isEmpty && login.setCalls == loginCallsBeforeReset
+                     && menu.item(id: StatusMenuController.ItemID.startCapture)?.keyEquivalent == "s"
+                     && menu.item(id: StatusMenuController.ItemID.pinClipboard)?.keyEquivalent == "p"
+                     && menu.item(id: StatusMenuController.ItemID.toggleAllPins)?.keyEquivalent == "h",
+                     "reset custom and disabled chords updates live menu and isolated restart readback")
+
+            // Swap two in-app chords, then restore without releasing either or dispatching to its old action.
+            let clearCapture = controller.clearShortcutButtons[.capture]!
+            _ = clearCapture.sendAction(clearCapture.action, to: clearCapture.target)
+            controller.shortcutButtons[.pinClipboard]!.onRecorded?(.defaultCapture)
+            controller.shortcutButtons[.capture]!.onRecorded?(.defaultPinClipboard)
+            registrar.fire(.defaultCapture); registrar.fire(.defaultPinClipboard)
+            controller.resetAllForTest()
+            registrar.fire(.defaultCapture); registrar.fire(.defaultPinClipboard); registrar.fire(.defaultToggleAllPins)
+            try must(resetFired == [.pinClipboard, .capture, .capture, .pinClipboard, .toggleAllPins]
+                     && registrar.liveTokens == 3 && registrar.callbacks.count == 3, "swapped callback ownership")
+            try must(store.language == .system && store.appearance == .system
+                     && store.saveDirectoryPath == nil && store.resolvedHotkey(for: .capture) == .defaultCapture,
+                     "preferences reset all")
+            window.orderOut(nil)
+        }
+
+        // 5. Save path resolver: fallback, no silent overwrite, sequence/timestamp, untouched files.
+        check("save_path_resolver") {
+            let dir = workRoot.appendingPathComponent("resolver-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+            try must(SavePathResolver.example(rule: .sequence) == "SightParcel-001.png"
+                     && SavePathResolver.sequenceBase(4) == "SightParcel-004", "filename examples")
+            try must(SavePathResolver.usableDirectory(nil) == nil
+                     && SavePathResolver.usableDirectory("/no/such/dir/\(UUID().uuidString)") == nil
+                     && SavePathResolver.usableDirectory(dir.path)?.path == dir.path,
+                     "invalid directory returns nil for save-panel fallback")
+            let base = SavePathResolver.timestamp(for: baseDate) + ".png"
+            let first = dir.appendingPathComponent(base)
+            try Data("first".utf8).write(to: first)
+            let second = SavePathResolver.uniqueURL(in: dir, rule: .timestamp, date: baseDate)!
+            try must(second.lastPathComponent == base.replacingOccurrences(of: ".png", with: "-2.png"),
+                     "timestamp collision suffix")
+            try Data("second".utf8).write(to: second)
+            let third = SavePathResolver.uniqueURL(in: dir, rule: .timestamp, date: baseDate)!
+            try must(third.lastPathComponent == base.replacingOccurrences(of: ".png", with: "-3.png"),
+                     "timestamp second collision")
+            let seq1 = dir.appendingPathComponent("SightParcel-001.png")
+            let seq4 = dir.appendingPathComponent("SightParcel-004.png")
+            try Data("one".utf8).write(to: seq1); try Data("four".utf8).write(to: seq4)
+            let nextSeq = SavePathResolver.uniqueURL(in: dir, rule: .sequence)!
+            try must(nextSeq.lastPathComponent == "SightParcel-005.png", "sequence next name")
+            for n in [999, 1_000, Int(Int32.max), Int(Int32.max) + 1, Int.max] {
+                try must(SavePathResolver.sequenceBase(n) == "SightParcel-\(n)", "wide sequence \(n)")
+            }
+            for name in ["SightParcel-+999999.png", "SightParcel--5.png", "SightParcel-999x.png",
+                         "SightParcel-2147483647.txt"] {
+                try Data().write(to: dir.appendingPathComponent(name), options: .withoutOverwriting)
+            }
+            try must(SavePathResolver.uniqueURL(in: dir, rule: .sequence) == nextSeq, "malformed names ignored")
+            for (existing, expected) in [(999, 1000), (Int(Int32.max), Int(Int32.max) + 1),
+                                         (Int(Int32.max) + 1, Int(Int32.max) + 2), (Int.max - 1, Int.max)] {
+                try Data().write(to: dir.appendingPathComponent("SightParcel-\(existing).png"), options: .withoutOverwriting)
+                try must(SavePathResolver.uniqueURL(in: dir, rule: .sequence)?.lastPathComponent ==
+                         "SightParcel-\(expected).png", "safe successor \(existing)")
+            }
+            let last = dir.appendingPathComponent("SightParcel-\(Int.max).png")
+            try Data("last".utf8).write(to: last, options: .withoutOverwriting)
+            try must(SavePathResolver.uniqueURL(in: dir, rule: .sequence) == nil, "exhausted: save-panel fallback")
+            let lastData = try Data(contentsOf: last)
+            try must(lastData == Data("last".utf8), "exhausted last file untouched")
+            try FileManager.default.removeItem(at: last)
+            try Data().write(to: dir.appendingPathComponent("SightParcel-\(Int.max)0.png"), options: .withoutOverwriting)
+            try must(SavePathResolver.uniqueURL(in: dir, rule: .sequence) == nil, "out-of-range numeric name: fallback")
+            let firstData = try Data(contentsOf: first)
+            let seqData = try Data(contentsOf: seq1)
+            try must(firstData == Data("first".utf8) && seqData == Data("one".utf8),
+                     "existing files untouched")
+        }
+
+        // 6. Credible window candidates and synthetic-window boundary mapping.
+        check("window_candidates") {
+            let displayFrame = CGRect(x: 0, y: 0, width: 1280, height: 720)
+            let pixels = try PixelSize(2560, 1440)
+            let descriptors: [WindowBoundaryDescriptor] = [
+                WindowBoundaryDescriptor(id: 10, processID: 900, layer: 0, frame: CGRect(x: 100, y: 100, width: 100, height: 100), onScreen: true),
+                WindowBoundaryDescriptor(id: 5, processID: 900, layer: 0, frame: CGRect(x: 200, y: 200, width: 200, height: 200), onScreen: true),
+                WindowBoundaryDescriptor(id: 3, processID: 900, layer: 0, frame: CGRect(x: 400, y: 200, width: 200, height: 200), onScreen: true),
+                WindowBoundaryDescriptor(id: 20, processID: 900, layer: 1, frame: CGRect(x: 50, y: 50, width: 500, height: 500), onScreen: true),
+                WindowBoundaryDescriptor(id: 21, processID: 900, layer: 0, frame: CGRect(x: 50, y: 50, width: 63, height: 500), onScreen: true),
+                WindowBoundaryDescriptor(id: 22, processID: 900, layer: 0, frame: CGRect(x: -200, y: 50, width: 500, height: 300), onScreen: true),
+                WindowBoundaryDescriptor(id: 23, processID: 900, layer: 0, frame: CGRect(x: 50, y: 50, width: 300, height: 300), onScreen: false),
+                WindowBoundaryDescriptor(id: 24, processID: 42, layer: 0, frame: CGRect(x: 50, y: 50, width: 400, height: 400), onScreen: true),
+                WindowBoundaryDescriptor(id: 25, processID: 900, layer: 0, frame: CGRect(x: CGFloat.nan, y: 0, width: 300, height: 300), onScreen: true),
+                WindowBoundaryDescriptor(id: 26, processID: 900, layer: 0, frame: CGRect(x: -50, y: 250, width: 1000, height: 300), onScreen: true)
+            ]
+            let found = WindowCandidateFilter.credible(descriptors, displayFrame: displayFrame,
+                                                       displayPixels: pixels, ownPID: 42, excludedIDs: [10])
+            try must(found.map(\.id) == [26, 3, 5], "credible order/filter \(found.map(\.id))")
+            try must(found.first { $0.id == 5 }?.boundaryPixels == CGRect(x: 400, y: 640, width: 400, height: 400),
+                     "pixel boundary y-flip")
+            try must(WindowCandidateFilter.credible(descriptors, displayFrame: displayFrame,
+                                                    displayPixels: pixels, ownPID: 42,
+                                                    maxCount: 1).map(\.id) == [26], "candidate count bound")
+            try must(WindowCandidateFilter.credible([], displayFrame: displayFrame,
+                                                    displayPixels: pixels, ownPID: 42).isEmpty,
+                     "no credible candidate falls back to manual")
+            // Synthetic window only: validates metadata mapping without enumerating any personal desktop window.
+            guard let screen = screen else { throw DeviceUX05Failure(message: "screen unavailable") }
+            let ww = min(320, max(80, screen.frame.width * 0.4))
+            let hh = min(200, max(80, screen.frame.height * 0.4))
+            let window = NSWindow(contentRect: NSRect(x: screen.frame.midX - ww / 2, y: screen.frame.midY - hh / 2,
+                                                      width: ww, height: hh),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.orderFront(nil)
+            defer { window.orderOut(nil); window.close() }
+            let id = window.windowNumber
+            let frame = window.frame
+            let displayPixels = try PixelSize(Int((screen.frame.width * screen.backingScaleFactor).rounded()),
+                                              Int((screen.frame.height * screen.backingScaleFactor).rounded()))
+            let own = WindowBoundaryDescriptor(id: id, processID: Int(getpid()), layer: 0,
+                                               frame: frame, onScreen: true)
+            let single = WindowCandidateFilter.credible([own], displayFrame: screen.frame,
+                                                        displayPixels: displayPixels, ownPID: Int(getpid()),
+                                                        includeOwnID: id)
+            try must(single.count == 1 && single[0].id == id, "synthetic window candidate accepted")
+            let sx = CGFloat(displayPixels.width) / screen.frame.width
+            let sy = CGFloat(displayPixels.height) / screen.frame.height
+            let expected = CGRect(x: ((frame.minX - screen.frame.minX) * sx).rounded(),
+                                  y: ((screen.frame.maxY - frame.maxY) * sy).rounded(),
+                                  width: (frame.width * sx).rounded(),
+                                  height: (frame.height * sy).rounded())
+            try must(single[0].boundaryPixels == expected, "synthetic candidate pixel boundary")
+        }
+
+        // 7. Overlay: magnifier toggle, tool defaults vs session memory, set-default callback, W candidate cycle & manual fallback.
+        check("overlay_ux05") {
+            try autoreleasepool {
+                let v = SelectionView(frame: CGRect(x: 0, y: 0, width: 1280, height: 720))
+                defer { v.reset() }
+                let frozen = try deviceUX05Frame(width: 2560, height: 1440)
+                v.install(frozen, scale: 2, showsMagnifier: false)
+                v.mouseMoved(with: deviceUX05Mouse(.mouseMoved, at: CGPoint(x: 24, y: 24)))
+                try must(v.loupeFrame == nil, "magnifier off hides loupe")
+            }
+            try autoreleasepool {
+                let v = SelectionView(frame: CGRect(x: 0, y: 0, width: 1280, height: 720))
+                defer { v.reset() }
+                let frozen = try deviceUX05Frame(width: 2560, height: 1440)
+                var defaults: [Int: ToolStyle] = [
+                    Int(InlineTool.arrow.command): ToolStyle(colorIndex: 4, widthIndex: 0),
+                    Int(InlineTool.rectangle.command): ToolStyle(colorIndex: 2, widthIndex: 3)
+                ]
+                var defaultCalls: [(Int, ToolStyle)] = []
+                v.install(frozen, scale: 2, showsMagnifier: true,
+                          toolDefaults: { defaults[$0] ?? .defaultStyle }, rememberToolStyles: true,
+                          onSetDefaultStyle: { cmd, style in
+                              defaultCalls.append((cmd, style)); defaults[cmd] = style
+                          })
+                v.mouseMoved(with: deviceUX05Mouse(.mouseMoved, at: CGPoint(x: 24, y: 24)))
+                try must(v.loupeFrame != nil, "magnifier on shows loupe")
+                deviceUX05Drag(v, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+                v.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_3)))
+                try must(v.activeToolForTest == .arrow, "arrow selected")
+                let colorBar = v.toolbarColorBar!
+                let widthBar = v.toolbarWidthBar!
+                try must(colorBar.selectedIndex == 4 && widthBar.selectedIndex == 0, "arrow starts at injected default")
+                colorBar.swatchButtons[1].performClick(nil)
+                widthBar.widthButtons[2].performClick(nil)
+                v.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_1)))
+                try must(v.toolbarColorBar!.selectedIndex == 2 && v.toolbarWidthBar!.selectedIndex == 3,
+                         "rectangle uses its own default")
+                v.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_3)))
+                try must(v.toolbarColorBar!.selectedIndex == 1 && v.toolbarWidthBar!.selectedIndex == 2,
+                         "arrow session memory restored")
+                let defaultItem = v.overflowMenu().items.first { $0.title == L10n.editorSetDefaultStyle }!
+                _ = defaultItem.target?.perform(defaultItem.action, with: defaultItem)
+                try must(defaultCalls.count == 1 && defaultCalls[0].0 == Int(InlineTool.arrow.command)
+                         && defaultCalls[0].1 == ToolStyle(colorIndex: 1, widthIndex: 2),
+                         "set default callback from overlay")
+            }
+            try autoreleasepool {
+                let v = SelectionView(frame: CGRect(x: 0, y: 0, width: 1280, height: 720))
+                defer { v.reset() }
+                let frozen = try deviceUX05Frame(width: 2560, height: 1440)
+                let arrowDefault = ToolStyle(colorIndex: 4, widthIndex: 0)
+                v.install(frozen, scale: 2, toolDefaults: { cmd in
+                    cmd == Int(InlineTool.arrow.command) ? arrowDefault : .defaultStyle
+                }, rememberToolStyles: false)
+                deviceUX05Drag(v, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+                v.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_3)))
+                v.toolbarColorBar!.swatchButtons[1].performClick(nil)
+                v.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_1)))
+                v.keyDown(with: deviceUX05Key(UInt16(kVK_ANSI_3)))
+                try must(v.toolbarColorBar!.selectedIndex == 4 && v.toolbarWidthBar!.selectedIndex == 0,
+                         "tool memory disabled restores default")
+            }
+            try autoreleasepool {
+                let v = SelectionView(frame: CGRect(x: 0, y: 0, width: 1280, height: 720))
+                defer { v.reset() }
+                let frozen = try deviceUX05Frame(width: 2560, height: 1440)
+                let candidates = [
+                    WindowCandidate(id: 101, boundaryPixels: CGRect(x: 100, y: 120, width: 600, height: 400)),
+                    WindowCandidate(id: 202, boundaryPixels: CGRect(x: 800, y: 200, width: 500, height: 300))
+                ]
+                v.install(frozen, scale: 2, windowCandidates: candidates)
+                try must(v.windowCandidateIndexForTest == 0 && v.selectedPixels == candidates[0].boundaryPixels,
+                         "first credible candidate preselected")
+                v.keyDown(with: deviceUX05Key(13, "w"))
+                try must(v.windowCandidateIndexForTest == 1 && v.selectedPixels == candidates[1].boundaryPixels,
+                         "W advances candidate")
+                v.keyDown(with: deviceUX05Key(13, "w"))
+                try must(v.windowCandidateIndexForTest == 0 && v.selectedPixels == candidates[0].boundaryPixels,
+                         "W cycles candidate")
+                deviceUX05Drag(v, from: CGPoint(x: 30, y: 30), to: CGPoint(x: 300, y: 200))
+                let manual = v.selectedPixels
+                try must(v.windowCandidateIndexForTest == nil && manual != nil
+                         && manual != candidates[0].boundaryPixels && manual != candidates[1].boundaryPixels,
+                         "manual drag falls back to manual frame")
+                v.keyDown(with: deviceUX05Key(13, "w"))
+                try must(v.windowCandidateIndexForTest == 0 && v.selectedPixels == candidates[0].boundaryPixels,
+                         "W resumes candidates after manual fallback")
+                v.keyDown(with: deviceUX05Key(123))
+                try must(v.windowCandidateIndexForTest == nil && v.selectedPixels != candidates[0].boundaryPixels,
+                         "arrow nudge abandons candidate state")
+                let manualBefore = v.selectedPixels
+                v.setWindowCandidates([])
+                v.keyDown(with: deviceUX05Key(13, "w"))
+                try must(v.windowCandidatesForTest.isEmpty && v.windowCandidateIndexForTest == nil
+                         && v.selectedPixels == manualBefore, "empty candidates keep manual frame")
+            }
+        }
+
+        // 8. Explicit clipboard pins: text editing/keys, bounded candidate history, image pins, double-click actions, budgets.
+        check("pins_ux05") {
+            guard let screen = screen else { throw DeviceUX05Failure(message: "screen unavailable") }
+            var errors: [Error] = []
+            var reeditCalls: [UInt64] = []
+            let pm = PinManager(worker: worker, nextTicket: nextTicket,
+                                onStatus: { _ in },
+                                onError: { errors.append($0) },
+                                onReedit: { id, _ in reeditCalls.append(id) },
+                                onCountChanged: {})
+            defer {
+                var done = false
+                pm.closeAll { _ in done = true }
+                _ = spin({ done }, timeout: 10)
+                pm.detachAllUI()
+            }
+            func closeWait(_ id: UInt64) throws {
+                var done = false
+                pm.closePin(id) { _ in done = true }
+                try must(spin({ done }), "pin close timed out")
+            }
+            let board = NSPasteboard(name: NSPasteboard.Name("sightparcel.device.ux05.\(UUID().uuidString)"))
+            board.clearContents()
+            func pinText(_ text: String) -> Result<PinSnapshot, Error>? {
+                board.clearContents()
+                guard board.setString(text, forType: .string) else { return nil }
+                var result: Result<PinSnapshot, Error>?
+                pm.pinFromClipboard(on: screen, board: board) { result = $0 }
+                return result
+            }
+            // Empty clipboard.
+            errors.removeAll()
+            if case .success? = pinText("") { throw DeviceUX05Failure(message: "empty text accepted") }
+            try must(errors.count == 1 && pm.openCount == 0 && pm.historyCount == 0 && capture_budget_used() == 0,
+                     "empty clipboard clean rejection")
+            errors.removeAll()
+            // Small text budget still counted with dedicated payload holder.
+            guard case .success(let first)? = pinText("hi") else {
+                throw DeviceUX05Failure(message: "small text pin failed")
+            }
+            try must(first.textState?.text == "hi" && pm.openCount == 1 && pm.historyCount == 1
+                     && capture_budget_used() == 2, "small text pin budget")
+            guard case .success(let second)? = pinText("hi") else {
+                throw DeviceUX05Failure(message: "duplicate text pin failed")
+            }
+            try must(second.pinId != first.pinId && pm.openCount == 2 && pm.historyCount == 1
+                     && capture_budget_used() == 4, "duplicate text dedup")
+            try closeWait(second.pinId)
+            try must(capture_budget_used() == 2, "closing duplicate releases its payload")
+            let panel = pm.textPanel(first.pinId)!
+            pm.doubleClickAction = .reEdit
+            pm.handleDoubleClick(first.pinId)
+            try must(panel.isEditingForTest && panel.fieldTextForTest == "hi", "double-click re-edit opens original")
+            panel.cancelEditing()
+            try must(!panel.isEditingForTest && panel.state.text == "hi", "cancel edit preserves original")
+            let space = deviceUX05Key(49, " ", window: panel.windowNumber)
+            try must(panel.performKeyEquivalent(with: space) && panel.isEditingForTest, "Space re-edits text pin")
+            panel.cancelEditing()
+            let eKey = deviceUX05Key(14, "e", window: panel.windowNumber)
+            try must(panel.performKeyEquivalent(with: eKey) && panel.isEditingForTest, "E re-edits text pin")
+            panel.cancelEditing()
+            panel.beginEditing()
+            panel.setEditingTextForTest("hello")
+            panel.commitEditing()
+            try must(panel.state.text == "hello" && panel.fieldTextForTest == "hello"
+                     && panel.payloadForTest == Data("hello".utf8)
+                     && capture_budget_used() == 7, "text edit updates payload and budget")
+            panel.beginEditing(); panel.setEditingTextForTest("discard"); panel.cancelEditing()
+            try must(panel.state.text == "hello" && capture_budget_used() == 7, "cancel edit keeps budget/text")
+            errors.removeAll()
+            panel.beginEditing(); panel.setEditingTextForTest(""); panel.commitEditing()
+            try must(panel.state.text == "hello" && panel.fieldTextForTest == "hello" && errors.count == 1,
+                     "empty edit rejected without mutation")
+            panel.beginEditing()
+            panel.setEditingTextForTest(String(repeating: "x", count: PinManager.maxTextCharacters + 1))
+            panel.commitEditing()
+            try must(panel.state.text == "hello" && panel.fieldTextForTest == "hello" && errors.count == 2
+                     && capture_budget_used() == 7, "too long edit rejected without mutation")
+            errors.removeAll()
+            var applied = false
+            pm.applyView(first.pinId, command: Int(SP_PIN_SET_ZOOM), u0: 15000) { _ in applied = true }
+            try must(applied && panel.state.zoomBp == 15000, "text pin zoom")
+            pm.doubleClickAction = .resetZoom
+            pm.handleDoubleClick(first.pinId)
+            try must(panel.state.zoomBp == 10000, "double-click reset zoom")
+            pm.applyView(first.pinId, command: Int(SP_PIN_VISIBLE), u0: 0)
+            try must(!panel.state.visible && pm.hiddenCount == 1 && !panel.isVisible, "text pin hide")
+            pm.toggleAllVisibility()
+            try must(panel.state.visible && pm.hiddenCount == 0 && panel.isVisible, "toggle all shows hidden text pin")
+            pm.hideAll(); try must(pm.hiddenCount == 1, "hide all")
+            pm.showAll(); try must(pm.hiddenCount == 0 && panel.state.visible, "show all")
+            let copyBoard = NSPasteboard(name: NSPasteboard.Name("sightparcel.device.ux05copy.\(UUID().uuidString)"))
+            copyBoard.clearContents()
+            pm.copyTextPin(first.pinId, board: copyBoard)
+            try must(copyBoard.string(forType: .string) == "hello", "copy text pin")
+            pm.doubleClickAction = .close
+            pm.handleDoubleClick(first.pinId)
+            try must(pm.openCount == 0 && pm.textPanel(first.pinId) == nil && pm.historyCount == 1
+                     && capture_budget_used() == 2, "double-click close keeps history budget")
+            pm.clearHistory()
+            try must(pm.historyCount == 0 && capture_budget_used() == 0, "clear history releases budget")
+            // Rejections.
+            let rejections: [(String, String)] = [
+                ("", L10n.pinClipboardEmpty),
+                (" \n\t ", L10n.pinClipboardEmpty),
+                (String(repeating: "a", count: PinManager.maxTextCharacters + 1), L10n.pinTextTooLong),
+                ("a" + String(repeating: "\u{0301}", count: 4100), L10n.pinTextTooLong),
+                ("bad\u{0000}text", L10n.pinTextInvalid)
+            ]
+            for (raw, expectedMessage) in rejections {
+                let before = errors.count
+                if case .success? = pinText(raw) { throw DeviceUX05Failure(message: "invalid text accepted") }
+                try must(errors.count == before + 1 && errors.last?.localizedDescription == expectedMessage
+                         && pm.openCount == 0 && pm.historyCount == 0 && capture_budget_used() == 0,
+                         "text rejection boundary")
+            }
+            errors.removeAll()
+            // Candidate count bound (8) and raw budget.
+            for i in 0..<10 {
+                guard case .success(let snap)? = pinText("candidate-\(i)") else {
+                    throw DeviceUX05Failure(message: "candidate pin failed")
+                }
+                try closeWait(snap.pinId)
+            }
+            try must(pm.historyCount == 8 && pm.historyInfos().first?.summary.contains("candidate-9") == true
+                     && pm.historyInfos().map(\.summary).contains { $0.contains("candidate-2") }
+                     && !pm.historyInfos().map(\.summary).contains { $0.contains("candidate-1") }
+                     && pm.historyBytes == 88 && capture_budget_used() == 88,
+                     "history count bound/dedup/budget")
+            board.clearContents()
+            var switched: Result<PinSnapshot, Error>?
+            pm.switchToHistory(at: 0, on: screen) { switched = $0 }
+            guard case .success(let switchedSnap)? = switched, let switchedText = switchedSnap.textState else {
+                throw DeviceUX05Failure(message: "switch text history failed")
+            }
+            try must(switchedText.text == "candidate-9" && pm.openCount == 1 && pm.historyCount == 8,
+                     "history switch without clipboard")
+            try closeWait(switchedSnap.pinId)
+            pm.clearHistory()
+            try must(pm.historyCount == 0 && capture_budget_used() == 0, "history switch close releases budget")
+            errors.removeAll()
+            // Image clipboard pin, resolver PNG save, double-click actions, and 8 MiB byte bound.
+            let png = deviceUX05PNG(width: 32, height: 24, seed: 7)
+            board.clearContents()
+            try must(board.setData(png, forType: .png), "private pasteboard png")
+            var imageResult: Result<PinSnapshot, Error>?
+            pm.pinFromClipboard(on: screen, board: board) { imageResult = $0 }
+            try must(spin({ imageResult != nil }), "image clipboard pin timeout")
+            guard case .success(let imageSnap)? = imageResult else {
+                throw DeviceUX05Failure(message: "image clipboard pin failed")
+            }
+            try must(pm.openCount == 1 && pm.historyCount == 1 && pm.historyInfos()[0].kind == .image
+                     && pm.historyBytes == 32 * 24 * 4, "image pin history metadata")
+            let autoURL = workRoot.appendingPathComponent("device-pin.png")
+            pm.resolvePNGURL = { autoURL }
+            var saved = false
+            pm.savePinPng(imageSnap.pinId, to: nil) { result in
+                if case .success = result { saved = true }
+            }
+            try must(spin({ saved && FileManager.default.fileExists(atPath: autoURL.path) }), "pin preferred PNG save")
+            let decoded = CGImageSourceCreateWithURL(autoURL as CFURL, nil).flatMap {
+                CGImageSourceCreateImageAtIndex($0, 0, nil)
+            }
+            try must(decoded?.width == 32 && decoded?.height == 24, "saved pin PNG pixels/size")
+            pm.resolvePNGURL = nil
+            var zoomDone = false
+            pm.applyView(imageSnap.pinId, command: Int(SP_PIN_SET_ZOOM), u0: 15000) { _ in zoomDone = true }
+            try must(spin({ zoomDone }), "image zoom apply")
+            pm.doubleClickAction = .resetZoom
+            pm.handleDoubleClick(imageSnap.pinId)
+            try must(spin({ pm.panel(imageSnap.pinId)?.snapshot.zoomBp == 10000 }), "image double-click reset zoom")
+            pm.doubleClickAction = .reEdit
+            pm.handleDoubleClick(imageSnap.pinId)
+            try must(reeditCalls == [imageSnap.pinId], "image double-click re-edit callback")
+            try closeWait(imageSnap.pinId)
+            try must(pm.openCount == 0 && pm.historyCount == 1 && capture_budget_used() == 32 * 24 * 4,
+                     "image close keeps candidate budget")
+            pm.clearHistory()
+            try must(capture_budget_used() == 0, "image history clear releases budget")
+            let bigA = deviceUX05PNG(width: 1024, height: 1024, seed: 1)
+            let bigB = deviceUX05PNG(width: 1024, height: 1024, seed: 9)
+            for data in [bigA, bigB] {
+                board.clearContents()
+                try must(board.setData(data, forType: .png), "big png board")
+                var r: Result<PinSnapshot, Error>?
+                pm.pinFromClipboard(on: screen, board: board) { r = $0 }
+                try must(spin({ r != nil }, timeout: 20), "big image pin timeout")
+                guard case .success(let snap)? = r else { throw DeviceUX05Failure(message: "big image pin failed") }
+                try closeWait(snap.pinId)
+                try must(pm.historyBytes <= pm.historyByteLimit, "history stays under byte limit")
+            }
+            try must(pm.historyCount == 2 && pm.historyBytes == 8 * 1024 * 1024
+                     && capture_budget_used() == UInt64(8 * 1024 * 1024), "two 4 MiB candidates budget")
+            guard case .success(let tiny)? = pinText("tiny") else {
+                throw DeviceUX05Failure(message: "tiny text after images failed")
+            }
+            try closeWait(tiny.pinId)
+            try must(pm.historyCount == 2 && pm.historyBytes == 4 * 1024 * 1024 + 4
+                     && capture_budget_used() == UInt64(pm.historyBytes), "byte-limit eviction releases oldest")
+            pm.clearHistory()
+            pm.wheelZoomEnabled = { false }
+            try must(!pm.wheelZoomAllowed, "wheel zoom preference off")
+            pm.wheelZoomEnabled = { true }
+            pm.autoFitClipboard = { false }
+            try must(pm.wheelZoomAllowed && !pm.autoFitClipboard(), "auto-fit preference callback")
+            pm.autoFitClipboard = { true }
+            try must(errors.isEmpty, "unexpected pin errors \(errors.map(\.localizedDescription))")
+            try must(pm.openCount == 0 && pm.historyCount == 0 && capture_budget_used() == 0,
+                     "pins final cleanup and zero budget")
+        }
+
+        // 9. Full editor: defaults for new objects, current-object style edit/undo, set default, preferred PNG path.
+        check("editor_ux05") {
+            let folder = workRoot.appendingPathComponent("editor-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let docURL = folder.appendingPathComponent("ux05.capart")
+            var docReady = false
+            var docError: String?
+            worker.enqueue({ bridge -> Void in
+                guard let (g, e) = nextTicket() else { throw CaptureFailure(4) }
+                let t = try bridge.begin(g, epoch: e)
+                defer { _ = try? bridge.end(t) }
+                let side = 128
+                var rgba = Data(count: side * side * 4)
+                rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                    for y in 0..<side {
+                        for x in 0..<side {
+                            let i = (y * side + x) * 4
+                            raw[i] = UInt8((x * 2) & 0xff)
+                            raw[i + 1] = UInt8((y * 2) & 0xff)
+                            raw[i + 2] = 90
+                            raw[i + 3] = 255
+                        }
+                    }
+                }
+                try bridge.ingest(t, rgba: rgba, width: side, height: side)
+                try bridge.startEditing(t, assumed: true)
+                _ = try bridge.previewSnapshot(t)
+                try bridge.writeDocument(t, to: docURL, version: 0, share: false)
+            }, { result in
+                if case .failure(let error) = result { docError = error.localizedDescription }
+                docReady = true
+            })
+            try must(spin({ docReady }), "editor document fixture timeout")
+            try must(docError == nil, "editor document fixture: \(docError ?? "-")")
+            var docClosed = false
+            worker.enqueue({ bridge in try bridge.closeDocument() }) { _ in docClosed = true }
+            try must(spin({ docClosed }) && capture_budget_used() == 0, "editor document fixture close")
+            let arrowStyle = ToolStyle(colorIndex: 2, widthIndex: 3)
+            let rectStyle = ToolStyle(colorIndex: 4, widthIndex: 0)
+            var defaults: [Int: ToolStyle] = [
+                Int(InlineTool.arrow.command): arrowStyle,
+                Int(InlineTool.rectangle.command): rectStyle
+            ]
+            var defaultCalls: [(Int, ToolStyle)] = []
+            var preferredPNG: URL?
+            var finished = false
+            let win = EditorWindow(worker: worker, next: nextTicket, finished: { _ in finished = true },
+                                   toolDefaults: { defaults[$0] ?? .defaultStyle }, rememberToolStyles: true,
+                                   onSetDefaultStyle: { cmd, style in
+                                       defaultCalls.append((cmd, style)); defaults[cmd] = style
+                                   }, resolvePNGDestination: { preferredPNG })
+            defer { win.orderOut(nil) }
+            win.layoutIfNeeded()
+            try must(win.currentStyleForTest == arrowStyle, "editor initial arrow default style")
+            win.open(docURL)
+            try must(spin({ win.snapshot != nil && win.canvas.enabled && win.canvas.imageBox.width > 0 }),
+                     "editor open timeout")
+            win.layoutIfNeeded()
+            let canvas = win.canvas
+            let box = canvas.imageBox
+            func ep(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: box.minX + x / 128.0 * box.width, y: box.maxY - y / 128.0 * box.height)
+            }
+            func cevent(_ type: NSEvent.EventType, _ pt: CGPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: canvas.convert(pt, to: nil), modifierFlags: [],
+                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                                   context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            }
+            func cdrag(_ a: CGPoint, _ b: CGPoint) {
+                canvas.mouseDown(with: cevent(.leftMouseDown, a))
+                canvas.mouseDragged(with: cevent(.leftMouseDragged, CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)))
+                canvas.mouseDragged(with: cevent(.leftMouseDragged, b))
+                canvas.mouseUp(with: cevent(.leftMouseUp, b))
+            }
+            win.selectTool(0)
+            try must(win.currentStyleForTest == rectStyle, "editor new object rectangle default")
+            cdrag(ep(20, 90), ep(70, 40))
+            try must(spin({ canvas.annotationsForTest.contains { $0.kind == .rectangle } }), "editor rectangle draw")
+            guard let original = canvas.annotationsForTest.first(where: { $0.kind == .rectangle }) else {
+                throw DeviceUX05Failure(message: "editor rectangle missing")
+            }
+            try must(original.rgba == 0xffffffff && original.width16 == StrokeWidthBar.defaultOptions[0].width16,
+                     "editor rectangle default pixels/style")
+            let depthAfterDraw = win.undoDepthForTest
+            win.layers.selectItem(at: original.index + 1)
+            win.pickLayer()
+            try must(win.currentStyleForTest == rectStyle, "editor selection syncs style")
+            win.applyUserStyleForTest(color: 1, width: 2)
+            try must(spin({ canvas.annotationsForTest.first { $0.index == original.index }?.rgba == 0x007affff }),
+                     "editor current object color edit")
+            try must(win.undoDepthForTest == depthAfterDraw + 1, "editor style edit single undo")
+            _ = win.performKeyEquivalent(with: deviceUX05Key(UInt16(kVK_ANSI_Z), "z", [.command], window: win.windowNumber))
+            try must(spin({ canvas.annotationsForTest.first { $0.index == original.index }?.rgba == 0xffffffff }),
+                     "editor style undo")
+            _ = win.performKeyEquivalent(with: deviceUX05Key(UInt16(kVK_ANSI_Z), "z", [.command, .shift], window: win.windowNumber))
+            try must(spin({ canvas.annotationsForTest.first { $0.index == original.index }?.rgba == 0x007affff }),
+                     "editor style redo")
+            let depthBeforeDefault = win.undoDepthForTest
+            try must(!win.defaultStyleButtonForTest.isHidden, "editor set default button visible")
+            win.setAsDefaultStyleForTest()
+            try must(defaultCalls.count == 1 && defaultCalls[0].0 == Int(InlineTool.rectangle.command)
+                     && defaultCalls[0].1 == ToolStyle(colorIndex: 1, widthIndex: 2)
+                     && win.undoDepthForTest == depthBeforeDefault,
+                     "editor set as default does not edit document")
+            let pngOut = folder.appendingPathComponent("SightParcel-001.png")
+            preferredPNG = pngOut
+            try must(win.performKeyEquivalent(with: deviceUX05Key(UInt16(kVK_ANSI_S), "s", [.command, .shift], window: win.windowNumber)),
+                     "editor PNG export shortcut handled")
+            try must(spin({ FileManager.default.fileExists(atPath: pngOut.path) && !win.working }),
+                     "editor preferred PNG destination")
+            let decoded = CGImageSourceCreateWithURL(pngOut as CFURL, nil).flatMap {
+                CGImageSourceCreateImageAtIndex($0, 0, nil)
+            }
+            try must(decoded?.width == 128 && decoded?.height == 128 && win.isDocumentEdited,
+                     "editor PNG output pixels and unsaved state")
+            let editableOut = folder.appendingPathComponent("saved.capart")
+            win.export(.editable, to: editableOut)
+            try must(spin({ FileManager.default.fileExists(atPath: editableOut.appendingPathComponent("COMMITTED").path)
+                            && !win.isDocumentEdited }), "editor editable save")
+            win.shutDown()
+            try must(spin({ finished && capture_budget_used() == 0 }), "editor close/budget")
+            win.orderOut(nil)
+            var secondFinished = false
+            let win2 = EditorWindow(worker: worker, next: nextTicket, finished: { _ in secondFinished = true },
+                                    toolDefaults: { defaults[$0] ?? .defaultStyle }, rememberToolStyles: true,
+                                    onSetDefaultStyle: { _, _ in }, resolvePNGDestination: { nil })
+            try must(win2.currentStyleForTest == arrowStyle, "fresh editor arrow default")
+            win2.selectTool(0)
+            try must(win2.currentStyleForTest == ToolStyle(colorIndex: 1, widthIndex: 2),
+                     "fresh editor uses updated default for new object")
+            win2.shutDown()
+            try must(spin({ secondFinished }), "fresh editor close")
+            win2.orderOut(nil)
+        }
+
+        let finalBudget = capture_budget_used()
+        let budgetZero = finalBudget == 0
+        checks.append(("budget_zero", budgetZero))
+        record("ux05_check budget_zero \(budgetZero) used \(finalBudget)")
+        var aggregationOk = true
+        for idx in checks.indices {
+            var flipped = checks
+            flipped[idx].1 = false
+            if flipped.allSatisfy({ $0.1 }) { aggregationOk = false }
+        }
+        record("ux05_verdict_single_failure \(aggregationOk)")
+        let allOk = !checks.isEmpty && checks.allSatisfy { $0.1 } && aggregationOk
+        sample()
+        record("ux05_fixture_ok \(allOk) checks \(checks.count) detail \(failures.joined(separator: ","))")
+        record("ux05_fixture \(allOk)")
         quit()
     }
 
