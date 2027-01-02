@@ -33,6 +33,9 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     var annotationsForTest: [InlineAnnotation] { annotations }
     var selectedIndexForTest: Int? { selectedIndex }
     var editorActiveForTest: Bool { editorField != nil }
+    var editorValueForTest: String? { editorField?.stringValue }
+    var editorAccessibilityLabelForTest: String? { editorField?.accessibilityLabel() }
+    var editorFieldForTest: NSTextField? { editorField }
 
     func commitEditorForTest(_ value: String) {
         editorField?.stringValue = value
@@ -140,7 +143,7 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         if let preview = dragPreview {
             drawAnnotationOverlay(preview, in: ctx)
         }
-        if let selectedIndex, dragging == nil,
+        if let selectedIndex, dragging == nil, path.isEmpty,
            let a = annotations.first(where: { $0.index == selectedIndex }) {
             drawSelectionOutline(a)
         }
@@ -491,6 +494,16 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
             return
         }
         if t == .step {
+            if let hit = hitAnnotation(at: viewP) {
+                // Existing markers win over placement: select now, drag to move,
+                // double-click to renumber. Only blank canvas places a new step.
+                selectAnnotation(index: hit.index)
+                dragging = (hit, nil)
+                dragStart = local
+                dragPreview = nil
+                needsDisplay = true
+                return
+            }
             stepPlace?(local)
             return
         }
@@ -510,7 +523,8 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
             needsDisplay = true
             return
         }
-        selectAnnotation(index: nil)
+        // Keep the current selection until this stroke commits or is abandoned:
+        // a redraw replaces the selected layer, a plain click clears it on mouseUp.
         path = [local]
         needsDisplay = true
     }
@@ -583,9 +597,18 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         let t = inlineTool ?? .arrow
         path.removeAll()
         needsDisplay = true
-        guard points.count > 1 else { return }
-        if t != .pen, let first = points.first, let last = points.last, first == last { return }
+        guard points.count > 1 else {
+            selectAnnotation(index: nil)
+            return
+        }
+        if t != .pen, let first = points.first, let last = points.last, first == last {
+            selectAnnotation(index: nil)
+            return
+        }
         commit?(points.map(\.capturePoint))
+        // The commit closure already captured the redraw target; clear the
+        // selection so the menu returns to New annotation for the next stroke.
+        selectAnnotation(index: nil)
     }
 
     // MARK: Text / step editing

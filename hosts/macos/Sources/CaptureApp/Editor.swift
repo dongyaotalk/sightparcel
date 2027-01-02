@@ -3,6 +3,10 @@ import UniformTypeIdentifiers
 
 final class EditorWindow: NSWindow, NSWindowDelegate {
     enum Output { case editable, png, share, copy }
+    private struct EditOutcome {
+        let committed: Bool
+        let refresh: Result<EditorSnapshot, Error>
+    }
     private let worker: CaptureWorker
     private let next: () -> (UInt64, UInt64)?
     private let finished: (Error?) -> Void
@@ -20,6 +24,9 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private(set) var reviewing = false
     private(set) var snapshot: EditorFrame?
     private var annotations: [InlineAnnotation] = []
+    // Single source of truth for canvas selection, layer menu and Delete.
+    private var selectedIndex: Int?
+    private var syncingSelection = false
     #if DEVICE_TRIALS
     private(set) var publishedChange: Int?
     #endif
@@ -55,6 +62,13 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
 
     var selectedColorIndex: Int { colorSwatchBar.selectedIndex }
     var selectedWidthIndex: Int { strokeWidthBar.selectedIndex }
+    var messageForTest: String { status.stringValue }
+    var undoDepthForTest: Int { undoCount }
+    var redoDepthForTest: Int { redoCount }
+    var retryVisibleForTest: Bool { !retryButton.isHidden }
+    // Test seam: replaces the preview read after an accepted edit so harnesses
+    // can inject a repaint failure without changing the committed journal.
+    var previewReader: ((Bridge, Ticket) throws -> EditorSnapshot)?
     var undoButtonFrame: CGRect { undoButton.frame }
     var redoButtonFrame: CGRect { redoButton.frame }
     var isUndoEnabled: Bool { undoButton.isEnabled }
@@ -201,6 +215,9 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         footer.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         canvas.commit = { [weak self] points in self?.draw(points) }
         canvas.overflow = { [weak self] in self?.message(L10n.editorStrokeOverflow) }
+        canvas.selectionChanged = { [weak self] annotation in
+            self?.canvasSelectionChanged(annotation)
+        }
         canvas.textCommit = { [weak self] text, origin, existing, fontSize in
             self?.commitText(text, origin: origin, existing: existing, fontSize: fontSize)
         }
@@ -227,12 +244,47 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     }
 
     private func updateToolVisuals() {
+        let next = SelectionView.nextStepNumber(in: annotations)
         for (i, btn) in toolButtons.enumerated() {
             let selected = (i == selectedToolIndex)
             let tool = InlineTool(rawValue: UInt32(i + 1)) ?? .rectangle
             btn.buttonRole = .toolToggle(selected: selected)
-            btn.applyContent(title: L10n.toolName(Int(tool.command)), shortcut: "\(i + 1)")
+            let title: String
+            if tool == .step {
+                title = next.map { L10n.stepToolNext(Int($0)) } ?? L10n.stepToolAtLimit
+            } else {
+                title = L10n.toolName(Int(tool.command))
+            }
+            btn.applyContent(title: title, shortcut: "\(i + 1)")
+            if tool == .step {
+                btn.setCustomImage(StepToolIcon.image(next: next, description: title))
+            }
         }
+    }
+
+    // Canvas clicks publish the selected object; keep the layer menu and the
+    // Delete command pointed at the same object.
+    private func canvasSelectionChanged(_ annotation: InlineAnnotation?) {
+        guard !syncingSelection else { return }
+        selectedIndex = annotation?.index
+        syncLayerPopup()
+        controls()
+    }
+
+    private func syncLayerPopup() {
+        guard let index = selectedIndex, let pos = layerPosition(forIndex: index) else {
+            layers.selectItem(at: 0)
+            return
+        }
+        layers.selectItem(at: pos)
+    }
+
+    private func layerPosition(forIndex index: Int) -> Int? {
+        guard index >= 0 else { return nil }
+        for pos in 1..<layers.numberOfItems where layers.item(at: pos)?.tag == index {
+            return pos
+        }
+        return nil
     }
 
     private func controls() {
@@ -255,7 +307,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         strokeWidthBar.isControlEnabled = editing
         layers.isEnabled = editing
 
-        let canRemove = editing && layers.indexOfSelectedItem > 0
+        let canRemove = editing && selectedIndex != nil
         removeButton.isEnabled = canRemove
         removeButton.applyContent(
             title: L10n.actionDelete,
@@ -292,7 +344,11 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
 
     @objc func pickTool() {
         canvas.abortDrag()
+        selectedIndex = nil
         layers.selectItem(at: 0)
+        syncingSelection = true
+        canvas.selectAnnotation(index: nil)
+        syncingSelection = false
         let tool = selectedInlineTool
         canvas.tool = tool.command
         if tool == .mosaic {
@@ -307,10 +363,20 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
 
     @objc func pickLayer() {
         canvas.abortDrag()
-        if let item = layers.selectedItem, layers.indexOfSelectedItem > 0, let snapshot {
-            selectedToolIndex = Self.toolIndex(forCommand: Int(snapshot.layers[item.tag])) ?? 0
+        if let item = layers.selectedItem, layers.indexOfSelectedItem > 0, let snapshot,
+           item.tag >= 0, item.tag < snapshot.layers.count {
+            let index = item.tag
+            selectedIndex = index
+            selectedToolIndex = Self.toolIndex(forCommand: Int(snapshot.layers[index])) ?? 0
+            syncingSelection = true
+            canvas.selectAnnotation(index: index)
+            syncingSelection = false
             message(L10n.editorHintReplaceLayer(item.title))
         } else {
+            selectedIndex = nil
+            syncingSelection = true
+            canvas.selectAnnotation(index: nil)
+            syncingSelection = false
             message(L10n.editorHintAddLayer)
         }
         canvas.tool = selectedInlineTool.command
@@ -332,6 +398,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
             layers.lastItem?.tag = i
         }
         layers.selectItem(at: 0)
+        selectedIndex = nil
         isDocumentEdited = frame.version != saved
         if selectedInlineTool == .mosaic {
             message(L10n.mosaicNotRedaction)
@@ -452,19 +519,34 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         }
     }
 
-    @objc private func retry() {
-        run(nil, { try $0.previewSnapshot($1) }) { result, _ in
+    @objc func retry() {
+        run(nil, { bridge, ticket in try self.readPreview(bridge, ticket) }) { [weak self] result, _ in
+            guard let self else { return }
             do {
                 let snap = try result.get()
+                try self.canvas.show(nil)
                 try self.display(snap.frame, annotations: snap.annotations)
             } catch { self.message(error.localizedDescription) }
         }
     }
 
+    // Test seam: allows harnesses to fail the repaint read without touching
+    // the committed Rust journal.
+    private func readPreview(_ bridge: Bridge, _ ticket: Ticket) throws -> EditorSnapshot {
+        if let previewReader { return try previewReader(bridge, ticket) }
+        return try bridge.previewSnapshot(ticket)
+    }
+
     private func draw(_ points: [CapturePoint]) {
-        let index = layers.indexOfSelectedItem == 0 ? UInt32.max : UInt32(layers.selectedTag())
         let tool = selectedInlineTool
         guard tool != .text && tool != .step else { return }
+        // Redraw replaces the selected layer only when its kind matches the
+        // active tool; any other stroke becomes a new layer.
+        let replaceIndex: UInt32? = selectedIndex.flatMap { idx in
+            guard let a = annotations.first(where: { $0.index == idx }), a.kind == tool else { return nil }
+            return UInt32(idx)
+        }
+        let index = replaceIndex ?? UInt32.max
         let rgba = paletteValues[colorSwatchBar.selectedIndex]
         var drawing = Drawing(command: tool.command, index: index, rgba: rgba,
                               width16: strokeWidthBar.selectedWidth16, points: points)
@@ -566,33 +648,74 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private func change(_ drawing: Drawing) {
         guard canvas.enabled, let snapshot else { return }
         let version = snapshot.version
-        run(nil, { bridge, t -> Result<EditorSnapshot, Error> in
-            try bridge.edit(t, at: version, drawing)
-            // Once the command succeeds a cancelled repaint cannot roll back
-            // the journal. Hide the obsolete image until a fresh read succeeds.
-            return Result { try bridge.previewSnapshot(t) }
-        }) { result, _ in
+        // Keep the commit result separate from the repaint result: a Rust
+        // command that was accepted must update history and the unsaved flag
+        // even when its repaint is cancelled.
+        run(nil, { bridge, t -> EditOutcome in
             do {
-                let refresh = try result.get()
-                let refreshed = try refresh.get()
-                switch Int(drawing.command) {
-                case SP_UNDO: self.undoCount -= 1; self.redoCount += 1
-                case SP_REDO: self.undoCount += 1; self.redoCount -= 1
-                default: self.undoCount = min(256, self.undoCount + 1); self.redoCount = 0
+                try bridge.edit(t, at: version, drawing)
+            } catch {
+                return EditOutcome(committed: false, refresh: .failure(error))
+            }
+            return EditOutcome(committed: true, refresh: Result { try self.readPreview(bridge, t) })
+        }) { [weak self] result, _ in
+            guard let self else { return }
+            let outcome: EditOutcome
+            switch result {
+            case .failure(let error):
+                self.message(error.localizedDescription)
+                return
+            case .success(let value):
+                outcome = value
+            }
+            guard outcome.committed else {
+                if case .failure(let error) = outcome.refresh {
+                    self.message(error.localizedDescription)
                 }
-                self.snapshot = nil
-                self.isDocumentEdited = true
-                try self.canvas.show(nil)
-                try self.display(refreshed.frame, annotations: refreshed.annotations)
-            } catch { self.message(error.localizedDescription) }
+                return
+            }
+            switch Int(drawing.command) {
+            case SP_UNDO: self.undoCount -= 1; self.redoCount += 1
+            case SP_REDO: self.undoCount += 1; self.redoCount -= 1
+            default: self.undoCount = min(256, self.undoCount + 1); self.redoCount = 0
+            }
+            self.isDocumentEdited = true
+            switch outcome.refresh {
+            case .success(let refreshed):
+                do {
+                    self.snapshot = nil
+                    try self.canvas.show(nil)
+                    try self.display(refreshed.frame, annotations: refreshed.annotations)
+                } catch {
+                    self.hideStalePreview()
+                    self.message(L10n.editorRefreshNeeded(error.localizedDescription))
+                }
+            case .failure(let error):
+                // The journal advanced but the new pixels are unavailable:
+                // hide the obsolete image, disable old-version output and offer Refresh.
+                self.hideStalePreview()
+                self.message(L10n.editorRefreshNeeded(error.localizedDescription))
+            }
         }
+    }
+
+    // Drop the obsolete preview without touching the committed document.
+    private func hideStalePreview() {
+        snapshot = nil
+        annotations = []
+        selectedIndex = nil
+        try? canvas.show(nil)
+        layers.removeAllItems()
+        layers.addItem(withTitle: L10n.editorNewAnnotation)
+        layers.selectItem(at: 0)
+        controls()
     }
 
     @objc private func undoEdit() { if undoCount > 0 { change(Drawing(command: UInt32(SP_UNDO))) } }
     @objc private func redoEdit() { if redoCount > 0 { change(Drawing(command: UInt32(SP_REDO))) } }
-    @objc private func removeLayer() {
-        guard layers.indexOfSelectedItem > 0 else { return }
-        change(Drawing(command: UInt32(SP_REMOVE), index: UInt32(layers.selectedTag())))
+    @objc func removeLayer() {
+        guard canvas.enabled, snapshot != nil, let index = selectedIndex else { return }
+        change(Drawing(command: UInt32(SP_REMOVE), index: UInt32(index)))
     }
 
     @objc func reviewShare() {
@@ -673,8 +796,8 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         let key = event.charactersIgnoringModifiers?.lowercased()
         if flags == .command, key == "w" { performClose(nil); return true }
         guard canvas.enabled else { return super.performKeyEquivalent(with: event) }
-        if flags.isEmpty, let key, let n = Int(key), (1...9).contains(n) {
-            selectTool(n - 1)
+        if flags.isEmpty, let tool = AnnotationShortcut.tool(forKeyCode: event.keyCode) {
+            selectTool(Int(tool.rawValue) - 1)
             return true
         }
         if flags == [.command, .shift], key == "z" { redoEdit(); return true }

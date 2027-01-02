@@ -1,5 +1,27 @@
 import Foundation
 import CoreGraphics
+import Carbon.HIToolbox
+
+// Shared ANSI virtual-key rule for the nine annotation tools. Both canvases
+// resolve digits through these explicit SDK key codes instead of arithmetic
+// offsets, so 5/6/7/8/9/equal always mean ellipse/mosaic/text/step/highlighter/none.
+enum AnnotationShortcut {
+    static let toolByKeyCode: [UInt16: InlineTool] = [
+        UInt16(kVK_ANSI_1): .rectangle,
+        UInt16(kVK_ANSI_2): .line,
+        UInt16(kVK_ANSI_3): .arrow,
+        UInt16(kVK_ANSI_4): .pen,
+        UInt16(kVK_ANSI_5): .ellipse,
+        UInt16(kVK_ANSI_6): .mosaic,
+        UInt16(kVK_ANSI_7): .text,
+        UInt16(kVK_ANSI_8): .step,
+        UInt16(kVK_ANSI_9): .highlight
+    ]
+
+    static func tool(forKeyCode keyCode: UInt16) -> InlineTool? {
+        toolByKeyCode[keyCode]
+    }
+}
 
 // Crop-local annotation geometry in top-left units of 1/16 source px,
 // mirrored from the Rust editor through ABI 1.6 for inline hit-testing.

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 private func expectStatus(_ code: Int, _ call: () throws -> Void) {
     do { try call(); preconditionFailure("Expected rejection") }
@@ -102,4 +103,298 @@ func editorTests() throws {
     worker.shutdown { error in precondition(error == nil); done.signal() }
     precondition(done.wait(timeout: .now()+5) == .success && capture_budget_used() == 0)
     print("Swift editor, 16 worker wakeups, cancellation, stale callback, reopen and release passed")
+    try editorWindowInteractionTests()
+}
+
+private func editorSpin(_ timeout: TimeInterval = 10, _ condition: @escaping () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() && Date() < deadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+    }
+    return condition()
+}
+
+// UX04.1 full-editor regressions: unified canvas/menu/delete selection,
+// shared ANSI tool shortcuts, step hit-before-place and preview, repaint
+// failure vs commit failure, and clean save/close after Refresh.
+private func editorWindowInteractionTests() throws {
+    _ = NSApplication.shared
+    let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("sightparcel-editor-ux041-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let docURL = folder.appendingPathComponent("editor.capart")
+    let worker = CaptureWorker()
+    var gen: UInt64 = 0
+    var allowTickets = true
+    let next: () -> (UInt64, UInt64)? = {
+        if !allowTickets { return nil }
+        gen += 1
+        return (gen, 1)
+    }
+    var docErr: String?
+    var docReady = false
+    worker.enqueue({ bridge -> Void in
+        guard let (g, e) = next() else { throw CaptureFailure(4) }
+        let t = try bridge.begin(g, epoch: e)
+        do {
+            let side = 128
+            var rgba = Data(count: side * side * 4)
+            rgba.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                for y in 0..<side {
+                    for x in 0..<side {
+                        let i = (y * side + x) * 4
+                        raw[i] = UInt8((x * 2) & 0xff)
+                        raw[i + 1] = UInt8((y * 2) & 0xff)
+                        raw[i + 2] = 120
+                        raw[i + 3] = 255
+                    }
+                }
+            }
+            try bridge.ingest(t, rgba: rgba, width: side, height: side)
+            try bridge.startEditing(t, assumed: true)
+            _ = try bridge.previewSnapshot(t)
+            try bridge.writeDocument(t, to: docURL, version: 0, share: false)
+            try bridge.end(t)
+        } catch {
+            _ = try? bridge.end(t)
+            throw error
+        }
+    }, { result in
+        if case .failure(let error) = result { docErr = error.localizedDescription }
+        docReady = true
+    })
+    precondition(editorSpin { docReady }, "document fixture timed out")
+    precondition(docErr == nil, "document fixture failed: \(docErr ?? "-")")
+    var docClosed = false
+    worker.enqueue({ bridge in try bridge.closeDocument() }) { _ in docClosed = true }
+    precondition(editorSpin { docClosed } && capture_budget_used() == 0, "document fixture close")
+
+    var finished = false
+    var editorError: String?
+    let win = EditorWindow(worker: worker, next: next, finished: { error in
+        if let error { editorError = error.localizedDescription }
+        finished = true
+    })
+    win.layoutIfNeeded()
+    win.open(docURL)
+    let opened = editorSpin { win.snapshot != nil && win.canvas.enabled && win.canvas.imageBox.width > 0 }
+    precondition(opened, "editor did not open: \(editorError ?? "-")")
+    win.layoutIfNeeded()
+    let canvas = win.canvas
+    let box = canvas.imageBox
+    func ep(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: box.minX + x / 128.0 * box.width, y: box.maxY - y / 128.0 * box.height)
+    }
+    func cevent(_ type: NSEvent.EventType, _ pt: CGPoint, clickCount: Int = 1) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: canvas.convert(pt, to: nil), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+            context: nil, eventNumber: 1, clickCount: clickCount, pressure: 1)!
+    }
+    func cdrag(_ a: CGPoint, _ b: CGPoint) {
+        canvas.mouseDown(with: cevent(.leftMouseDown, a))
+        canvas.mouseDragged(with: cevent(.leftMouseDragged, CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)))
+        canvas.mouseDragged(with: cevent(.leftMouseDragged, b))
+        canvas.mouseUp(with: cevent(.leftMouseUp, b))
+    }
+    func cclick(_ pt: CGPoint, clickCount: Int = 1) {
+        canvas.mouseDown(with: cevent(.leftMouseDown, pt, clickCount: clickCount))
+        canvas.mouseUp(with: cevent(.leftMouseUp, pt, clickCount: clickCount))
+    }
+    func keyEvent(_ code: Int, _ chars: String, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+            context: nil, characters: chars, charactersIgnoringModifiers: chars,
+            isARepeat: false, keyCode: UInt16(code))!
+    }
+    // Shared ANSI key-code mapping for the full editor (1-9, "=" ignored).
+    let digitCodes = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+                      kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+    for (idx, code) in digitCodes.enumerated() {
+        let handled = win.performKeyEquivalent(with: keyEvent(code, "\(idx + 1)"))
+        check(handled && win.selectedToolIndex == idx, "editor shortcut \(idx + 1) selects tool \(idx)")
+        check(canvas.tool == InlineTool(rawValue: UInt32(idx + 1))?.command,
+              "editor canvas tool command for \(idx + 1)")
+    }
+    let beforeEqual = win.selectedToolIndex
+    _ = win.performKeyEquivalent(with: keyEvent(kVK_ANSI_Equal, "="))
+    check(win.selectedToolIndex == beforeEqual, "= must not switch editor tools")
+
+    // Create ellipse and highlight layers.
+    win.selectTool(4)
+    cdrag(ep(20, 90), ep(60, 50))
+    check(editorSpin { canvas.annotationsForTest.contains { $0.kind == .ellipse } }, "editor ellipse drawn")
+    win.selectTool(8)
+    cdrag(ep(70, 90), ep(110, 60))
+    check(editorSpin { canvas.annotationsForTest.contains { $0.kind == .highlight } }, "editor highlight drawn")
+    guard let ellipse = canvas.annotationsForTest.first(where: { $0.kind == .ellipse }),
+          let highlight = canvas.annotationsForTest.first(where: { $0.kind == .highlight }) else {
+        check(false, "editor objects missing")
+        win.shutDown()
+        return
+    }
+    let ec = ep(CGFloat(ellipse.start.x16 + ellipse.end.x16) / 32.0,
+                CGFloat(ellipse.start.y16 + ellipse.end.y16) / 32.0)
+    // 1) Canvas selection drives the layer menu.
+    win.selectTool(2)
+    cclick(ec)
+    check(canvas.selectedIndexForTest == ellipse.index, "canvas click selects the ellipse")
+    check(win.layers.indexOfSelectedItem == ellipse.index + 1,
+          "layer menu follows canvas selection, got \(win.layers.indexOfSelectedItem)")
+    check(win.layers.titleOfSelectedItem == "\(L10n.toolEllipse) #\(ellipse.index + 1)",
+          "layer title matches selected ellipse, got \(win.layers.titleOfSelectedItem ?? "nil")")
+    // 2) Layer menu selection drives the canvas.
+    win.layers.selectItem(at: highlight.index + 1)
+    win.pickLayer()
+    check(canvas.selectedIndexForTest == highlight.index, "layer menu selects the highlight on canvas")
+    check(win.layers.indexOfSelectedItem == highlight.index + 1, "layer menu keeps the highlight item")
+    check(win.selectedToolIndex == 8, "layer menu selects the highlight tool, got \(win.selectedToolIndex)")
+    // 3) Cross switch: menu highlight -> canvas ellipse -> delete removes the ellipse.
+    cclick(ec)
+    check(canvas.selectedIndexForTest == ellipse.index, "canvas click switches selection to the ellipse")
+    check(win.layers.indexOfSelectedItem == ellipse.index + 1, "layer menu follows cross-switch to the ellipse")
+    win.removeLayer()
+    check(editorSpin { canvas.annotationsForTest.count == 1 }, "delete removes the canvas-selected ellipse")
+    check(canvas.annotationsForTest.map(\.kind) == [.highlight], "remaining layer is the highlight")
+    check(win.layers.numberOfItems == 2 && win.layers.itemTitle(at: 1) == "\(L10n.toolHighlighter) #1",
+          "layer menu lists only the remaining highlight")
+    _ = win.performKeyEquivalent(with: keyEvent(6, "z", .command))
+    check(editorSpin { canvas.annotationsForTest.count == 2 }, "undo restores the deleted layer")
+    check(canvas.annotationsForTest.map(\.kind) == [.ellipse, .highlight], "undo restores original order")
+    check(canvas.annotationsForTest.first { $0.kind == .ellipse }?.start == ellipse.start
+          && canvas.annotationsForTest.first { $0.kind == .highlight }?.start == highlight.start,
+          "undo restores layer identities")
+    // 4) Menu-selected delete removes the highlight.
+    win.layers.selectItem(at: highlight.index + 1)
+    win.pickLayer()
+    win.removeLayer()
+    check(editorSpin {
+        canvas.annotationsForTest.count == 1 && canvas.annotationsForTest.first?.kind == .ellipse
+    }, "menu-selected delete removes the highlight")
+    _ = win.performKeyEquivalent(with: keyEvent(6, "z", .command))
+    check(editorSpin { canvas.annotationsForTest.count == 2 }, "undo restores after menu delete")
+    check(canvas.annotationsForTest.map(\.kind) == [.ellipse, .highlight], "order restored after menu delete undo")
+    // 5) Menu highlight then canvas ellipse then delete removes the ellipse.
+    win.layers.selectItem(at: highlight.index + 1)
+    win.pickLayer()
+    cclick(ec)
+    check(win.layers.indexOfSelectedItem == ellipse.index + 1, "cross switch before delete")
+    win.removeLayer()
+    check(editorSpin { canvas.annotationsForTest.map(\.kind) == [.highlight] },
+          "cross-switch delete removes the ellipse")
+    _ = win.performKeyEquivalent(with: keyEvent(6, "z", .command))
+    check(editorSpin { canvas.annotationsForTest.count == 2 }, "undo after cross-switch delete")
+    check(canvas.annotationsForTest.map(\.kind) == [.ellipse, .highlight], "order after cross-switch undo")
+
+    // New annotation, redraw of the selected layer and the unsaved reminder.
+    win.layers.selectItem(at: 0)
+    win.pickLayer()
+    win.selectTool(0)
+    cdrag(ep(8, 18), ep(36, 6))
+    check(editorSpin { canvas.annotationsForTest.count == 3 }, "new annotation appended")
+    check(canvas.annotationsForTest.map(\.kind) == [.ellipse, .highlight, .rectangle], "new layer order")
+    win.layers.selectItem(at: 1)
+    win.pickLayer()
+    check(win.selectedToolIndex == 4, "redraw selects the ellipse tool")
+    cdrag(ep(78, 30), ep(108, 8))
+    let redrawn = editorSpin {
+        canvas.annotationsForTest.count == 3
+            && canvas.annotationsForTest.first { $0.kind == .ellipse }?.start != ellipse.start
+    }
+    check(redrawn, "redraw replaces the selected layer instead of appending")
+    check(canvas.annotationsForTest.map(\.kind) == [.ellipse, .highlight, .rectangle], "redraw keeps layer identity")
+    check(win.isDocumentEdited, "edits mark the document unsaved")
+
+    // Step tool in the editor: visible next number, hit-before-place and renumber.
+    win.selectTool(7)
+    cclick(ep(22, 22))
+    check(editorSpin { canvas.annotationsForTest.contains { $0.kind == .step && $0.aux == 1 } }, "editor step 1")
+    cclick(ep(100, 100))
+    check(editorSpin { canvas.annotationsForTest.filter { $0.kind == .step }.count == 2 }, "editor step 2")
+    let stepLabel = win.toolButtonsForTest[7].accessibilityLabel() ?? ""
+    check(stepLabel.contains("3"), "editor step tool shows next number 3, got \(stepLabel)")
+    if let st = canvas.annotationsForTest.first(where: { $0.kind == .step && $0.aux == 1 }) {
+        let c = ep(CGFloat(st.start.x16 + st.end.x16) / 32.0, CGFloat(st.start.y16 + st.end.y16) / 32.0)
+        cclick(c, clickCount: 1)
+        check(canvas.annotationsForTest.count == 5, "step tool single click selects without adding")
+        cclick(c, clickCount: 2)
+        check(canvas.editorActiveForTest, "double-click step opens the editor with the step tool active")
+        canvas.commitEditorForTest("7")
+        let stepNumbers = canvas.annotationsForTest.compactMap { $0.kind == .step ? Int($0.aux) : nil }
+        check(editorSpin { canvas.annotationsForTest.compactMap { $0.kind == .step ? Int($0.aux) : nil } == [7, 2] },
+              "editor step renumber yields [7,2] without a new layer, got \(stepNumbers)")
+    }
+
+    // Repaint failure after an accepted commit.
+    win.selectTool(1) // line
+    var failRepaint = true
+    win.previewReader = { bridge, ticket in
+        if failRepaint {
+            failRepaint = false
+            throw CaptureFailure(Int32(SP_CANCELLED))
+        }
+        return try bridge.previewSnapshot(ticket)
+    }
+    let versionBefore = win.snapshot?.version ?? 0
+    let countBefore = canvas.annotationsForTest.count
+    cdrag(ep(6, 122), ep(36, 118))
+    let repaintDone = editorSpin { !win.working && win.snapshot == nil }
+    check(repaintDone, "repaint failure hides the stale preview")
+    check(!canvas.enabled, "canvas disabled while the preview is stale")
+    check(!win.isUndoEnabled && !win.isRedoEnabled, "old-version history/output disabled while stale")
+    check(win.isDocumentEdited, "commit success marks the document unsaved even if repaint fails")
+    let stalePNG = folder.appendingPathComponent("stale.png")
+    win.export(.png, to: stalePNG)
+    check(!FileManager.default.fileExists(atPath: stalePNG.path), "old-version output disabled while stale")
+    win.retry()
+    let refreshed = editorSpin { win.snapshot != nil }
+    check(refreshed, "Refresh restores the preview")
+    check(win.snapshot?.version == versionBefore + 1,
+          "Refresh does not resubmit the edit, version \(win.snapshot?.version ?? 0) vs \(versionBefore + 1)")
+    check(canvas.annotationsForTest.count == countBefore + 1, "exactly one line committed")
+    check(win.isUndoEnabled && !win.isRedoEnabled, "undo/redo counts follow the accepted edit")
+    check(canvas.enabled, "canvas re-enabled after Refresh")
+    // Continue editing, undo, redo, save and clean close.
+    win.selectTool(0)
+    cdrag(ep(6, 60), ep(30, 44))
+    check(editorSpin { canvas.annotationsForTest.count == countBefore + 2 }, "continue editing after Refresh")
+    _ = win.performKeyEquivalent(with: keyEvent(6, "z", .command))
+    check(editorSpin { canvas.annotationsForTest.count == countBefore + 1 }, "undo after Refresh")
+    _ = win.performKeyEquivalent(with: keyEvent(6, "z", [.command, .shift]))
+    check(editorSpin { canvas.annotationsForTest.count == countBefore + 2 }, "redo after Refresh")
+    let savedURL = folder.appendingPathComponent("saved.capart")
+    win.export(.editable, to: savedURL)
+    check(editorSpin {
+        FileManager.default.fileExists(atPath: savedURL.appendingPathComponent("COMMITTED").path)
+            && !win.isDocumentEdited
+    }, "save editable clears the unsaved marker")
+    check(win.windowShouldClose(win), "clean close requires no reminder")
+
+    // Commit failure (ticket creation fails): nothing changes, editing stays usable.
+    allowTickets = false
+    let failedVersion = win.snapshot?.version ?? 0
+    let failedCount = canvas.annotationsForTest.count
+    win.selectTool(2)
+    cdrag(ep(80, 50), ep(110, 40))
+    let commitFailed = editorSpin { !win.working }
+    check(commitFailed, "failed commit completes")
+    check(win.snapshot?.version == failedVersion && canvas.annotationsForTest.count == failedCount,
+          "failed commit leaves document state unchanged")
+    check(canvas.enabled && win.isUndoEnabled, "failed commit keeps editing and history usable")
+    allowTickets = true
+    win.selectTool(2)
+    cdrag(ep(80, 50), ep(110, 40))
+    check(editorSpin { canvas.annotationsForTest.count == failedCount + 1 }, "edit works after a failed commit")
+
+    win.shutDown()
+    let closed = editorSpin { finished && capture_budget_used() == 0 }
+    check(closed, "editor closes and releases the ledger")
+    win.orderOut(nil)
+    var workerClosed = false
+    worker.shutdown { error in
+        precondition(error == nil)
+        workerClosed = true
+    }
+    precondition(editorSpin { workerClosed })
+    flushChecks("UX04.1 full editor")
 }
