@@ -348,7 +348,7 @@ Manual re-verification steps (still pending; none were marked as physical/manual
 <a id="ux05-macos-preferences-pins-and-window-candidates"></a>
 ## UX05 macOS preferences, clipboard pins and window candidates
 
-Verify [Decision 0017](../decisions/0017-macos-preferences-pins-window.md) (Issue #53, branch `feat/macos-preferences-pins`, baseline `808834af8e95eda8f4033d33d6dd23f84b6a58a1`) on native Intel macOS with the locked Rust toolchain. The tested host was macOS 15.8.5 on `x86_64` Macmini8,1 with 8 GiB, Xcode 26.3, SDK 26.2, Swift 6.2.4 and Rust 1.100.1. Only paths allowed by Issue #53 were changed; CaptureArtifact 0.1, internal ABI 1.6 (`65542`), Rust core/artifact/FFI/CLI/schema, Cargo manifests/dependencies, fonts, licenses, release version and build logic were unchanged. All Rust build commands used `CARGO_BUILD_JOBS=1` and checks used `RUST_TEST_THREADS=1`. This round stops at UX05 and does not start UX06 or a release.
+Verify [Decision 0017](../decisions/0017-macos-preferences-pins-window.md) (Issue #53, branch `feat/macos-preferences-and-pins`, baseline `808834af8e95eda8f4033d33d6dd23f84b6a58a1`) on native Intel macOS with the locked Rust toolchain. The tested host was macOS 15.8.5 on `x86_64` Macmini8,1 with 8 GiB, Xcode 26.3, SDK 26.2, Swift 6.2.4 and Rust 1.100.1. Only paths allowed by Issue #53 were changed; CaptureArtifact 0.1, internal ABI 1.6 (`65542`), Rust core/artifact/FFI/CLI/schema, Cargo manifests/dependencies, fonts, licenses, release version and build logic were unchanged. All Rust build commands used `CARGO_BUILD_JOBS=1` and checks used `RUST_TEST_THREADS=1`. This round stops at UX05 and does not start UX06 or a release.
 
 | Check | Observed result |
 | --- | --- |
