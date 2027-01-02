@@ -466,3 +466,87 @@ enum ScreenCapture {
         }
     }
 }
+
+// MARK: - UX05 credible window candidates
+
+struct WindowBoundaryDescriptor: Equatable {
+    let id: Int
+    let processID: Int
+    let layer: Int
+    let frame: CGRect
+    let onScreen: Bool
+}
+
+struct WindowCandidate: Equatable {
+    let id: Int
+    let boundaryPixels: CGRect
+}
+
+enum WindowCandidateFilter {
+    // Keep only ordinary layer-0, on-screen, reasonably sized windows whose
+    // boundary is overwhelmingly contained in the selected display. The result
+    // is stable (largest credible area first) and bounded. No Accessibility or
+    // Input Monitoring APIs are used.
+    static func credible(_ windows: [WindowBoundaryDescriptor], displayFrame: CGRect,
+                         displayPixels: PixelSize, ownPID: Int,
+                         excludedIDs: Set<Int> = [], includeOwnID: Int? = nil,
+                         maxCount: Int = 16) -> [WindowCandidate] {
+        guard displayFrame.width > 0, displayFrame.height > 0, maxCount > 0 else { return [] }
+        let full = CGRect(x: 0, y: 0, width: displayPixels.width, height: displayPixels.height)
+        let sx = CGFloat(displayPixels.width) / displayFrame.width
+        let sy = CGFloat(displayPixels.height) / displayFrame.height
+        var result: [(WindowCandidate, CGFloat)] = []
+        for window in windows {
+            guard window.onScreen, window.layer == 0, !excludedIDs.contains(window.id) else { continue }
+            guard window.processID != ownPID || window.id == includeOwnID else { continue }
+            let frame = window.frame
+            guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+                  frame.width.isFinite, frame.height.isFinite,
+                  frame.width >= 64, frame.height >= 64 else { continue }
+            let windowArea = frame.width * frame.height
+            let clipped = frame.intersection(displayFrame)
+            guard !clipped.isNull, !clipped.isEmpty else { continue }
+            let clippedArea = clipped.width * clipped.height
+            guard clippedArea >= windowArea * 0.9 else { continue }
+            guard clipped.width >= 64, clipped.height >= 64 else { continue }
+            let x = ((clipped.minX - displayFrame.minX) * sx).rounded()
+            let y = ((displayFrame.maxY - clipped.maxY) * sy).rounded()
+            let w = max(1, (clipped.width * sx).rounded())
+            let h = max(1, (clipped.height * sy).rounded())
+            var pixels = CGRect(x: x, y: y, width: w, height: h).intersection(full)
+            guard !pixels.isNull, pixels.width >= 64, pixels.height >= 64 else { continue }
+            pixels = CGRect(x: pixels.minX.rounded(), y: pixels.minY.rounded(),
+                            width: pixels.width.rounded(), height: pixels.height.rounded())
+            guard pixels.minX >= 0, pixels.minY >= 0, pixels.maxX <= full.maxX, pixels.maxY <= full.maxY else { continue }
+            result.append((WindowCandidate(id: window.id, boundaryPixels: pixels), pixels.width * pixels.height))
+        }
+        result.sort { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+            return lhs.0.id < rhs.0.id
+        }
+        return Array(result.prefix(maxCount).map(\.0))
+    }
+}
+
+extension ScreenCapture {
+    static func credibleWindowCandidates(for display: Display, excludingWindowIDs: Set<Int> = [],
+                                         maxCount: Int = 16,
+                                         completion: @escaping ([WindowCandidate]) -> Void) {
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in
+            let windows: [WindowBoundaryDescriptor] = (content?.windows ?? []).map { w in
+                WindowBoundaryDescriptor(id: Int(w.windowID), processID: Int(w.owningApplication?.processID ?? 0),
+                                         layer: w.windowLayer, frame: w.frame, onScreen: w.isOnScreen)
+            }
+            #if DEVICE_TRIALS
+            let includeOwn = DeviceProbe.sourceWindow.map { Int($0) }
+            #else
+            let includeOwn: Int? = nil
+            #endif
+            let found = WindowCandidateFilter.credible(
+                windows, displayFrame: display.frame, displayPixels: display.size,
+                ownPID: Int(getpid()), excludedIDs: excludingWindowIDs,
+                includeOwnID: includeOwn, maxCount: maxCount)
+            DispatchQueue.main.async { completion(found) }
+        }
+    }
+}

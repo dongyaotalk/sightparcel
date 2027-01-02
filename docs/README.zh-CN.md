@@ -22,6 +22,8 @@ UX03 在选区内直接提供矩形、直线、箭头和画笔标注，支持对
 
 UX04 在原位标注和完整编辑器中新增文字、椭圆、序号、马赛克和荧光笔。文字支持中文输入、双击重编辑和系统字体回退，缺字会明确拒绝；覆盖度蒙版（`annotations-2` 的 `mask` 资源、内部 ABI 1.6）纳入资源预算和完整性校验，使重开、CLI 与分享像素一致。序号范围为 `1..=999`，超限拒绝且不回绕。马赛克仅作视觉遮挡，不能视为可靠脱敏。详见[决策 0016](decisions/0016-macos-annotation-tools.md)。[UX04.1 交互修复](development/acceptance.md#ux041-macos-annotation-interaction-fixes)在编辑失败或取消时撤销待执行输出，按对象类型初始化文字与序号输入框，两个画布共用同一 ANSI `1`–`9` 键码表，序号工具命中已有标记优先于新建并显示下一编号预告，统一完整编辑器选择，并区分提交成功与重绘失败。[UX04.2 渲染与蒙版修复](development/acceptance.md#ux042-macos-annotation-render-mask-consistency)统一马赛克预乘源块平均、图层 alpha 合成与裁剪一致性，在创建、重开、CLI 与独立读取中校验规范文字蒙版像素，允许尺寸匹配的文字共享蒙版，按当前层与撤销重做可达历史回收不可达蒙版，并验证五工具交叠像素一致与扁平分发隐私。
 
+UX05 新增单一原生偏好设置窗口（简中/英文/跟随系统、外观、用户主动开启的登录启动、完成提示音与触控板反馈、可录制/清除/恢复默认的截图与贴图快捷键、放大镜/恢复选区/工具记忆与各工具默认样式、首选保存目录与文件名规则、显式剪贴板文字/图像贴图及有界候选列表、窗口候选框选与手框回落）。保持 CaptureArtifact 0.1、ABI 1.6、依赖、字体与权限边界不变；测试使用内存隔离偏好与模拟登录项控制器，不修改个人偏好、真实登录项或系统权限。详见[决策 0017](decisions/0017-macos-preferences-pins-window.md) 与 [UX05 验证记录](development/acceptance.md#ux05-macos-preferences-pins-and-window-candidates)。
+
 ## 原版合成 macOS 预览画面
 
 以下两张截图严格由视笺真实 macOS AppKit 视图与 Rust PNG 编码器在原创合成几何题卡上渲染生成（零真实桌面像素、零元数据块，详见[截图来源说明](screenshots/README.md)）：
@@ -43,7 +45,7 @@ UX04 在原位标注和完整编辑器中新增文字、椭圆、序号、马赛
 ## 构建、权限与隐私边界
 
 - **源码构建与检查**：准备 Git、Python 3.11 及以上版本、rustup 与[指定工具链](../rust-toolchain.toml)。在仓库根目录运行 `bash scripts/check.sh`（Windows 运行 `pwsh -File scripts/check.ps1`），在 Intel macOS 上运行 `bash scripts/build_macos.sh --target x86_64-apple-darwin --run-tests`（详见[macOS 宿主说明](../hosts/macos/README.md)与[本地检查说明](../scripts/README.md)）。
-- **系统权限**：macOS 仅在用户主动触发（`⌃⌥S` 或状态栏菜单）时检查屏幕录制权限，不申请辅助功能、输入监控、开机自启或联网权限；闲置时零屏幕轮询。
+- **系统权限**：macOS 仅在用户主动触发（`⌃⌥S` 或状态栏菜单）时检查屏幕录制权限，不申请辅助功能、输入监控或联网权限；登录启动仅在用户于偏好设置中主动开启后通过系统 `SMAppService` 注册，默认关闭；闲置时零屏幕轮询与剪贴板轮询。
 - **已知限制**：实机 macOS 实时截图当前收敛至指针所在的单块未旋转显示器；macOS 15 未标记的 `assumed_srgb` 帧会明确提示并拒绝 **C** / **⇧C** 精确取色（`SP_COLOR`）。详见[实测基准](development/benchmark.md)与[用户流程记录](development/user-flow.md)。
 
 ## 普通 PNG 与 CaptureArtifact 0.1

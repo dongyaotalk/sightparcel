@@ -12,6 +12,11 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private let finished: (Error?) -> Void
     var onPinned: ((PinSnapshot, SharedPinImage, Bool) -> Void)?
     var onEditedChanged: ((Bool) -> Void)?
+    private let toolDefaultsProvider: ((Int) -> ToolStyle)?
+    private let rememberToolStyles: Bool
+    private let onSetDefaultStyle: ((Int, ToolStyle) -> Void)?
+    private let resolvePNGDestination: (() -> URL?)?
+    private var sessionToolStyles: [Int: ToolStyle] = [:]
     private(set) var replacePinId: UInt64?
     private var active: Ticket?
     private var cancelled = false
@@ -48,6 +53,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private let saveEditableButton: ToolbarActionButton
     private let reviewShareButton: ToolbarActionButton
     private let exportPngButton: ToolbarActionButton
+    private let defaultStyleButton: ToolbarActionButton
     private let copyImageButton: ToolbarActionButton
     private let backButton: ToolbarActionButton
     private let saveShareButton: ToolbarActionButton
@@ -74,21 +80,33 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     var isUndoEnabled: Bool { undoButton.isEnabled }
     var isRedoEnabled: Bool { redoButton.isEnabled }
     var toolButtonsForTest: [ToolbarActionButton] { toolButtons }
+    var defaultStyleButtonForTest: ToolbarActionButton { defaultStyleButton }
+    var currentStyleForTest: ToolStyle { ToolStyle(colorIndex: colorSwatchBar.selectedIndex,
+                                                    widthIndex: strokeWidthBar.selectedIndex) }
 
     override var isDocumentEdited: Bool {
         didSet { onEditedChanged?(isDocumentEdited) }
     }
 
     init(worker: CaptureWorker, next: @escaping () -> (UInt64, UInt64)?,
-         finished: @escaping (Error?) -> Void) {
+         finished: @escaping (Error?) -> Void,
+         toolDefaults: ((Int) -> ToolStyle)? = nil,
+         rememberToolStyles: Bool = true,
+         onSetDefaultStyle: ((Int, ToolStyle) -> Void)? = nil,
+         resolvePNGDestination: (() -> URL?)? = nil) {
         self.worker = worker
         self.next = next
         self.finished = finished
+        self.toolDefaultsProvider = toolDefaults
+        self.rememberToolStyles = rememberToolStyles
+        self.onSetDefaultStyle = onSetDefaultStyle
+        self.resolvePNGDestination = resolvePNGDestination
 
         let names = L10n.colorNames
         let entries = zip(names, paletteValues).map { ColorSwatchBar.Entry(name: $0.0, rgba: $0.1) }
-        colorSwatchBar = ColorSwatchBar(entries: entries, selected: 0)
-        strokeWidthBar = StrokeWidthBar(selected: 1)
+        let initialStyle = toolDefaults?(Int(InlineTool.arrow.command)) ?? .defaultStyle
+        colorSwatchBar = ColorSwatchBar(entries: entries, selected: initialStyle.colorIndex)
+        strokeWidthBar = StrokeWidthBar(selected: initialStyle.widthIndex)
 
         removeButton = ToolbarActionButton(id: "editor.delete", icon: .delete, title: L10n.actionDelete, target: nil, action: nil)
         undoButton = ToolbarActionButton(id: "editor.undo", icon: .undo, title: L10n.actionUndo, shortcut: "⌘Z", target: nil, action: nil)
@@ -97,6 +115,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         saveEditableButton = ToolbarActionButton(id: "editor.saveEditable", icon: .editableCopy, title: L10n.editorSaveEditable, showTitle: true, shortcut: "⌘S", target: nil, action: nil)
         reviewShareButton = ToolbarActionButton(id: "editor.reviewShare", icon: .reviewShare, title: L10n.editorReviewShare, showTitle: true, target: nil, action: nil)
         exportPngButton = ToolbarActionButton(id: "editor.exportPng", icon: .savePng, title: L10n.editorExportPng, showTitle: true, shortcut: "⇧⌘S", target: nil, action: nil)
+        defaultStyleButton = ToolbarActionButton(id: "editor.setDefault", icon: .toolPen, title: L10n.editorSetDefaultStyle, showTitle: true, target: nil, action: nil)
         copyImageButton = ToolbarActionButton(id: "editor.copy", icon: .copy, title: L10n.editorCopyImage, showTitle: true, shortcut: "⌘C", role: .primaryCopy, target: nil, action: nil)
         backButton = ToolbarActionButton(id: "editor.back", icon: .undo, title: L10n.editorBack, showTitle: true, shortcut: "Esc", target: nil, action: nil)
         saveShareButton = ToolbarActionButton(id: "editor.saveShare", icon: .savePng, title: L10n.editorSaveShare, showTitle: true, role: .primaryCopy, target: nil, action: nil)
@@ -183,10 +202,13 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         row(options, topItems)
 
         // Grouped output bar: [Pin + Save Editable + Review Share] | [Export PNG + Primary Copy]
+        colorSwatchBar.onSelect = { [weak self] _ in self?.userChangedStyle() }
+        strokeWidthBar.onSelect = { [weak self] _ in self?.userChangedStyle() }
         row(actions, [
             wire(pinButton, #selector(pinImage)),
             wire(saveEditableButton, #selector(saveEditable)),
             wire(reviewShareButton, #selector(reviewShare)),
+            wire(defaultStyleButton, #selector(setAsDefaultStyle)),
             ToolbarDividerView(),
             wire(exportPngButton, #selector(saveImage)),
             wire(copyImageButton, #selector(copyImage)),
@@ -267,6 +289,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
     private func canvasSelectionChanged(_ annotation: InlineAnnotation?) {
         guard !syncingSelection else { return }
         selectedIndex = annotation?.index
+        if let annotation { syncStyleControls(to: annotation) }
         syncLayerPopup()
         controls()
     }
@@ -351,6 +374,7 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         syncingSelection = false
         let tool = selectedInlineTool
         canvas.tool = tool.command
+        applyStyleForTool(tool)
         if tool == .mosaic {
             message(L10n.mosaicNotRedaction)
         } else if tool == .text {
@@ -368,6 +392,8 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
             let index = item.tag
             selectedIndex = index
             selectedToolIndex = Self.toolIndex(forCommand: Int(snapshot.layers[index])) ?? 0
+            canvas.tool = selectedInlineTool.command
+            if let a = annotations.first(where: { $0.index == index }) { syncStyleControls(to: a) }
             syncingSelection = true
             canvas.selectAnnotation(index: index)
             syncingSelection = false
@@ -382,6 +408,82 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
         canvas.tool = selectedInlineTool.command
         controls()
     }
+
+    private func paletteIndex(for rgba: UInt32) -> Int {
+        let rgb = rgba & 0xffffff00
+        if let exact = paletteValues.firstIndex(where: { ($0 & 0xffffff00) == rgb }) { return exact }
+        return 0
+    }
+
+    private func widthIndex(for width16: UInt32) -> Int {
+        if let exact = StrokeWidthBar.defaultOptions.firstIndex(where: { $0.width16 == width16 }) { return exact }
+        return 1
+    }
+
+    private func syncStyleControls(to annotation: InlineAnnotation) {
+        colorSwatchBar.select(paletteIndex(for: annotation.rgba))
+        strokeWidthBar.select(widthIndex(for: annotation.width16))
+    }
+
+    private func applyStyleForTool(_ tool: InlineTool) {
+        let command = Int(tool.command)
+        let style: ToolStyle
+        if rememberToolStyles, let remembered = sessionToolStyles[command] {
+            style = remembered
+        } else if let provided = toolDefaultsProvider?(command) {
+            style = provided
+        } else {
+            style = .defaultStyle
+        }
+        colorSwatchBar.select(style.colorIndex)
+        strokeWidthBar.select(style.widthIndex)
+    }
+
+    private func currentStyle() -> ToolStyle {
+        ToolStyle(colorIndex: colorSwatchBar.selectedIndex, widthIndex: strokeWidthBar.selectedIndex)
+    }
+
+    private func userChangedStyle() {
+        let style = currentStyle()
+        let tool = selectedInlineTool
+        if rememberToolStyles { sessionToolStyles[Int(tool.command)] = style }
+        guard let index = selectedIndex,
+              let existing = annotations.first(where: { $0.index == index }),
+              existing.kind == tool else { return }
+        var drawing = Drawing(command: existing.kind.command, index: UInt32(existing.index),
+                              rgba: paletteValues[style.colorIndex],
+                              width16: StrokeWidthBar.defaultOptions[style.widthIndex].width16)
+        drawing.points = existing.kind == .pen
+            ? existing.points.map(\.capturePoint)
+            : [existing.start.capturePoint, existing.end.capturePoint]
+        let alpha = existing.rgba & 0xff
+        drawing.rgba = (drawing.rgba & 0xffffff00) | alpha
+        if let fill = existing.fillRGBA {
+            let fillRGB = drawing.rgba & 0xffffff00
+            drawing.fillRGBA = fillRGB | (fill & 0xff)
+        }
+        drawing.aux = existing.aux
+        if existing.kind == .text { drawing.text = existing.text }
+        message(L10n.editorStyleCurrent)
+        change(drawing)
+    }
+
+    @objc private func setAsDefaultStyle() {
+        let command = selectedIndex.flatMap { idx in
+            annotations.first(where: { $0.index == idx }).map { Int($0.kind.command) }
+        } ?? Int(selectedInlineTool.command)
+        let style = currentStyle()
+        onSetDefaultStyle?(command, style)
+        message(L10n.editorStyleDefaultSet)
+    }
+
+    func applyUserStyleForTest(color: Int, width: Int) {
+        colorSwatchBar.select(color)
+        strokeWidthBar.select(width)
+        userChangedStyle()
+    }
+
+    func setAsDefaultStyleForTest() { setAsDefaultStyle() }
 
     private func display(_ frame: EditorFrame, annotations list: [InlineAnnotation]) throws {
         try canvas.show(frame)
@@ -739,6 +841,10 @@ final class EditorWindow: NSWindow, NSWindowDelegate {
 
     private func choose(_ kind: Output) {
         guard !working, !closing, picker == nil, snapshot != nil, reviewing == (kind == .share) else { return }
+        if kind == .png, let url = resolvePNGDestination?(), !FileManager.default.fileExists(atPath: url.path) {
+            export(.png, to: url)
+            return
+        }
         let panel = NSSavePanel()
         picker = panel
         panel.canCreateDirectories = false

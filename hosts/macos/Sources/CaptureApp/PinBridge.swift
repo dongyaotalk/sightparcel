@@ -1,6 +1,6 @@
 import Foundation
 
-enum PinDoubleClickAction: String {
+enum PinDoubleClickAction: String, CaseIterable {
     case close
     case reEdit
     case resetZoom
@@ -21,6 +21,7 @@ struct PinSnapshot: Equatable {
     let visible: Bool
     let assumedSRGB: Bool
     let rgbaLen: Int
+    let textState: TextPinState?
 
     init(_ raw: CapturePinInfo) throws {
         let size = try PixelSize(Int(raw.width), Int(raw.height))
@@ -41,6 +42,32 @@ struct PinSnapshot: Equatable {
         self.visible = raw.visible != 0
         self.assumedSRGB = raw.assumed_srgb != 0
         self.rgbaLen = Int(raw.rgba_len)
+        self.textState = nil
+    }
+}
+
+extension PinSnapshot {
+    init(textState: TextPinState) {
+        let size = try! PixelSize(1, 1)
+        self.init(pinId: textState.pinId, sourceId: 0, size: size,
+                  originX: textState.originX, originY: textState.originY,
+                  panX: 0, panY: 0, viewportW: 1, viewportH: 1,
+                  zoomBp: textState.zoomBp, opacity: textState.opacity,
+                  visible: textState.visible, assumedSRGB: false, rgbaLen: 0,
+                  textState: textState)
+    }
+}
+
+extension PinSnapshot {
+    init(pinId: UInt64, sourceId: UInt64, size: PixelSize,
+         originX: Int64, originY: Int64, panX: Int64, panY: Int64,
+         viewportW: Int, viewportH: Int, zoomBp: UInt32, opacity: UInt8,
+         visible: Bool, assumedSRGB: Bool, rgbaLen: Int, textState: TextPinState? = nil) {
+        self.pinId = pinId; self.sourceId = sourceId; self.size = size
+        self.originX = originX; self.originY = originY; self.panX = panX; self.panY = panY
+        self.viewportW = viewportW; self.viewportH = viewportH; self.zoomBp = zoomBp
+        self.opacity = opacity; self.visible = visible; self.assumedSRGB = assumedSRGB
+        self.rgbaLen = rgbaLen; self.textState = textState
     }
 }
 

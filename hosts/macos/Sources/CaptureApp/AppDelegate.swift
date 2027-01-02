@@ -12,7 +12,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusMenu = StatusMenuController()
     private var pinManager: PinManager!
-    private var hotkey: Hotkey?
+    private let preferences: PreferencesStore
+    private let loginItemController: LoginItemControlling
+    private var hotkeyManager: HotkeyManager!
+    private var preferencesWindow: PreferencesWindowController!
+    private var feedback: CompletionFeedback!
     private var monitor: Any?
     private var ticket: Ticket?
     private var topology: DisplayTopology?
@@ -35,7 +39,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var probe: DeviceProbe?
     #endif
 
+    #if DEVICE_TRIALS
+    private final class DeviceLoginItemController: LoginItemControlling {
+        var isEnabled = false
+        func setEnabled(_ enabled: Bool) throws { isEnabled = enabled }
+    }
+    #endif
+
+    override init() {
+        #if DEVICE_TRIALS
+        preferences = PreferencesStore(defaults: InMemoryPreferencesDefaults())
+        loginItemController = DeviceLoginItemController()
+        #else
+        preferences = PreferencesStore()
+        loginItemController = SystemLoginItemController()
+        #endif
+        super.init()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        preferences.applyLanguage()
+        preferences.applyAppearance()
+        feedback = CompletionFeedback(store: preferences)
         pinManager = PinManager(
             worker: worker,
             nextTicket: { [weak self] in self?.nextGeneration() },
@@ -59,8 +84,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onReedit: { [weak self] pinId, closePin in
                 self?.reeditPin(pinId, closePin: closePin)
             },
-            onCountChanged: { [weak self] in self?.refreshPinMenu() }
+            onCountChanged: { [weak self] in self?.refreshPinMenu() },
+            wheelZoomEnabled: { [weak self] in self?.preferences.pinWheelZoom ?? true },
+            autoFitClipboard: { [weak self] in self?.preferences.pinAutoFitClipboard ?? true },
+            resolvePNGURL: { [weak self] in self?.resolvePreferredPNGURL() }
         )
+        pinManager.doubleClickAction = preferences.pinDoubleClickAction
+        pinManager.onHistoryChanged = { [weak self] in self?.preferencesWindow?.refresh() }
 
         if let url = Bundle.main.url(forResource: "SightParcelTemplate", withExtension: "svg"),
            let icon = NSImage(contentsOf: url), icon.isValid {
@@ -80,10 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusMenu.onShowAllPins = { [weak self] in self?.showHiddenPins() }
         statusMenu.onHideAllPins = { [weak self] in self?.hideAllPins() }
         statusMenu.onCloseAllPins = { [weak self] in self?.closeAllPins() }
-        statusMenu.onSelectDoubleClick = { [weak self] action in
-            self?.pinManager.doubleClickAction = action
-            self?.refreshPinMenu()
-        }
+        statusMenu.onToggleAllPins = { [weak self] in self?.toggleAllPins() }
+        statusMenu.onOpenPreferences = { [weak self] in self?.openPreferences() }
         statusMenu.onAbout = { [weak self] in self?.showAbout() }
         statusMenu.onQuit = { NSApp.terminate(nil) }
         statusMenu.onWillOpenRefresh = { [weak self] in
@@ -99,10 +127,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshPinMenu()
         item.menu = statusMenu.menu
 
-        hotkey = Hotkey { [weak self] in self?.trigger(hotkey: true) }
-        statusMenu.setHotkeyActive(hotkey != nil)
-        if hotkey == nil {
-            updateTooltip(L10n.issueHotkeyUnavailable)
+        hotkeyManager = HotkeyManager(registrar: CarbonHotkeyRegistrar(), handlers: [
+            .capture: { [weak self] in self?.trigger(hotkey: true) },
+            .pinClipboard: { [weak self] in self?.pinClipboard() },
+            .toggleAllPins: { [weak self] in self?.toggleAllPins() }
+        ])
+        for action in HotkeyAction.allCases {
+            if let spec = preferences.resolvedHotkey(for: action) {
+                _ = hotkeyManager.configure(action, spec: spec)
+            }
+        }
+        hotkeyManager.onEffectiveChanged = { [weak self] _, _ in
+            self?.syncHotkeysToMenu()
+        }
+        preferencesWindow = PreferencesWindowController(
+            store: preferences, loginItem: loginItemController, hotkeyManager: hotkeyManager)
+        preferencesWindow.permissionStatus = { Permissions.allowed }
+        preferencesWindow.onOpenPrivacySettings = { Permissions.openPrivacySettings() }
+        preferencesWindow.onLanguageChanged = { [weak self] in self?.refreshLocalizedUI() }
+        preferencesWindow.onAppearanceChanged = { [weak self] in self?.preferences.applyAppearance() }
+        preferencesWindow.onHotkeysChanged = { [weak self] in self?.syncHotkeysToMenu() }
+        preferencesWindow.onPreferencesChanged = { [weak self] in self?.applyPreferences() }
+        preferencesWindow.pinHistoryProvider = { [weak self] in
+            self?.pinManager.historyInfos().map(\.summary) ?? []
+        }
+        preferencesWindow.onPinHistorySwitch = { [weak self] index in
+            guard let self, let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+            self.pinManager.switchToHistory(at: index, on: screen)
+        }
+        preferencesWindow.onPinHistoryClear = { [weak self] in self?.pinManager.clearHistory() }
+        syncHotkeysToMenu()
+        if hotkeyManager.activeSpec(for: .capture) == nil {
+            updateTooltip(L10n.issueHotkeyUnavailable(shortcut: HotkeySpec.defaultCapture.display))
         }
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -115,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
         #if DEVICE_TRIALS
-        probe = DeviceProbe(hotkey: hotkey != nil)
+        probe = DeviceProbe(hotkey: hotkeyManager.activeSpec(for: .capture) != nil)
         probe?.openEditor = { [weak self] url in
             guard let self, !self.busy, !self.quitting else { return }
             self.busy = true
@@ -149,6 +205,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshPinMenu() {
         statusMenu.setPinCounts(PinMenuCounts(open: pinManager.openCount, hidden: pinManager.hiddenCount))
         statusMenu.setDoubleClickAction(pinManager.doubleClickAction)
+        preferencesWindow?.refresh()
+    }
+
+    private func syncHotkeysToMenu() {
+        statusMenu.setHotkeySpecs(
+            capture: hotkeyManager.activeSpec(for: .capture),
+            pinClipboard: hotkeyManager.activeSpec(for: .pinClipboard),
+            toggleAllPins: hotkeyManager.activeSpec(for: .toggleAllPins),
+            conflict: hotkeyManager.hasFailure(for: .capture))
+        if hotkeyManager.activeSpec(for: .capture) != nil {
+            statusMenu.setTransientIssue(nil)
+        }
+    }
+
+    private func refreshLocalizedUI() {
+        statusMenu.refresh()
+        item.button?.toolTip = L10n.appName
+        preferencesWindow?.refresh()
+    }
+
+    private func applyPreferences() {
+        preferences.applyLanguage()
+        preferences.applyAppearance()
+        pinManager.doubleClickAction = preferences.pinDoubleClickAction
+        syncHotkeysToMenu()
+        refreshPinMenu()
+    }
+
+    private func openPreferences() {
+        // Opening settings reads local preferences only: no capture and no permission request.
+        preferencesWindow.refresh()
+        preferencesWindow.show()
+    }
+
+    private func toggleAllPins() {
+        statusMenu.setTransientIssue(nil)
+        pinManager.toggleAllVisibility()
+    }
+
+    private func resolvePreferredPNGURL() -> URL? {
+        guard let directory = SavePathResolver.usableDirectory(preferences.saveDirectoryPath) else {
+            return nil
+        }
+        return SavePathResolver.uniqueURL(in: directory, rule: preferences.fileNameRule)
     }
 
     private func bringEditorToFront() {
@@ -291,7 +391,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusMenu.setPhase(.capturing(L10n.statusSelecting))
             updateTooltip(L10n.statusSelecting)
             let restorable: CGRect?
-            if let saved = lastSelection, saved.topology == topology, saved.displaySpec == source.spec {
+            if preferences.restoreLastSelection,
+               let saved = lastSelection, saved.topology == topology, saved.displaySpec == source.spec {
                 restorable = saved.pixels
             } else {
                 restorable = nil
@@ -300,6 +401,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 display: source,
                 frozen: frozen,
                 restorablePixels: restorable,
+                showsMagnifier: preferences.showMagnifier,
+                toolDefaults: { [weak self] command in
+                    self?.preferences.toolStyle(for: command) ?? .defaultStyle
+                },
+                rememberToolStyles: preferences.toolMemory,
+                onSetDefaultStyle: { [weak self] command, style in
+                    self?.preferences.setToolStyle(style, for: command)
+                    self?.preferencesWindow?.refresh()
+                },
                 scrollPrecheck: { [weak self] px in
                     guard let self, let currentDisplay = self.display else {
                         return ScreenError.display.localizedDescription
@@ -326,6 +436,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 cancel: { [weak self] in self?.cancel() }
             )
+            let createdOverlay = overlay
+            ScreenCapture.credibleWindowCandidates(for: source) { [weak self, weak createdOverlay] candidates in
+                guard let self, let createdOverlay, self.overlay === createdOverlay,
+                      self.ticket === token, !candidates.isEmpty else { return }
+                createdOverlay.setWindowCandidates(candidates)
+            }
             #if DEVICE_TRIALS
             if let overlay { probe?.presented(overlay) }
             #endif
@@ -706,6 +822,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func saveInlinePanel() {
         guard inlineActive, picker == nil else { return }
+        if let url = resolvePreferredPNGURL(), !FileManager.default.fileExists(atPath: url.path) {
+            saveInlineOutput(to: url)
+            return
+        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "Selection.png"
@@ -802,6 +922,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             #if DEVICE_TRIALS
             self.probe?.editorClosed(error)
             #endif
+        }, toolDefaults: { [weak self] command in
+            self?.preferences.toolStyle(for: command) ?? .defaultStyle
+        }, rememberToolStyles: preferences.toolMemory, onSetDefaultStyle: { [weak self] command, style in
+            self?.preferences.setToolStyle(style, for: command)
+            self?.preferencesWindow?.refresh()
+        }, resolvePNGDestination: { [weak self] in
+            self?.resolvePreferredPNGURL()
         })
         window.onEditedChanged = { [weak self] unsaved in
             self?.statusMenu.setPhase(.editing(unsaved: unsaved))
@@ -819,6 +946,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func choosePath(_ token: Ticket) {
+        if let url = resolvePreferredPNGURL(), !FileManager.default.fileExists(atPath: url.path) {
+            prepare(token, path: url)
+            return
+        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "Selection.png"
@@ -904,6 +1035,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEVICE_TRIALS
         probe?.completed(error: error, message: message, token: ticket)
         #endif
+        if error == nil, !message.isEmpty, message != L10n.statusCancelled {
+            feedback?.outputCompleted(success: true)
+        }
         let hadInlineDocument = inlineDocumentMayExist
         inlineDocumentMayExist = false
         inlineActive = false
@@ -956,7 +1090,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitting = true
         cancel()
         pinManager.detachAllUI()
-        hotkey = nil
+        hotkeyManager?.unregisterAll()
+        preferencesWindow?.window.orderOut(nil)
         if let monitor { NSEvent.removeMonitor(monitor) }
         // terminate(_:) can spin a modal loop while already on the main queue.
         // A second main-queue block cannot run until that first block returns.

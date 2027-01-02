@@ -21,12 +21,14 @@ func flushChecks(_ context: String) {
 
 private final class SpyPasteboardMetadata: PasteboardMetadataChecking {
     var hasImage = false
+    var hasText = false
     var metadataChecks = 0
 
     func hasPinImageType() -> Bool {
         metadataChecks += 1
         return hasImage
     }
+    func hasPinTextType() -> Bool { hasText }
 }
 
 private func containsCJK(_ s: String) -> Bool {
@@ -184,10 +186,10 @@ private func testStatusMenuStateMatrix() {
             precondition(ctrl.item(id: StatusMenuController.ItemID.issueHint)!.isHidden)
             assertSingleLanguage(startItem.title, language: lang, context: "startItem.title")
 
-            // Unimplemented candidate commands (Open Image, Open from Clipboard, Preferences) must NOT appear.
+            // Preferences is now a real UX05 command; unimplemented open-image candidates still must NOT appear.
+            precondition(idleItems.contains { $0.identifier?.rawValue == StatusMenuController.ItemID.preferences })
             precondition(idleItems.allSatisfy {
-                !$0.title.contains("Preferences") && !$0.title.contains("偏好设置")
-                && !$0.title.contains("Open Image") && !$0.title.contains("打开图片")
+                !$0.title.contains("Open Image") && !$0.title.contains("打开图片")
                 && !$0.title.contains("Open from Clipboard") && !$0.title.contains("从剪贴板打开")
             })
 
@@ -235,13 +237,14 @@ private func testStatusMenuStateMatrix() {
             ctrl.setPermissionIssue(false)
             precondition(issueItem.isHidden)
 
-            // 7. Four Pin submenu states (no pins, all visible, partially hidden, all hidden) + separator before Close All.
+            // 7. Pin submenu states (no pins, all visible, partially hidden, all hidden) + toggle + separator before Close All.
             let manage = ctrl.item(id: StatusMenuController.ItemID.managePins)!
             let showAll = ctrl.item(id: StatusMenuController.ItemID.showAllPins)!
             let hideAll = ctrl.item(id: StatusMenuController.ItemID.hideAllPins)!
             let closeAll = ctrl.item(id: StatusMenuController.ItemID.closeAllPins)!
+            let toggleAll = ctrl.item(id: StatusMenuController.ItemID.toggleAllPins)!
             let subItems = manage.submenu!.items
-            precondition(subItems.count == 4 && subItems[2].isSeparatorItem && subItems[3] === closeAll)
+            precondition(subItems.count == 5 && subItems[2] === toggleAll && subItems[3].isSeparatorItem && subItems[4] === closeAll)
 
             // 7a. No pins
             ctrl.setPinCounts(PinMenuCounts(open: 0, hidden: 0))
@@ -1873,10 +1876,668 @@ private func testInlineOutputRevokedOnFailure() throws {
     }
 }
 
+
+// MARK: - UX05 preferences, hotkeys, save paths and window candidates
+
+private final class UX05FakeRegistrar: HotkeyRegistering {
+    final class Token {
+        let spec: HotkeySpec
+        let id: UInt32
+        var onRelease: (() -> Void)?
+        init(spec: HotkeySpec, id: UInt32) { self.spec = spec; self.id = id }
+        deinit { onRelease?() }
+    }
+    var failNext = false
+    private(set) var registerCalls = 0
+    private(set) var liveTokens = 0
+    private(set) var callbacks: [UInt32: () -> Void] = [:]
+    private(set) var specs: [UInt32: HotkeySpec] = [:]
+
+    func register(_ spec: HotkeySpec, id: UInt32, action: @escaping () -> Void) -> AnyObject? {
+        registerCalls += 1
+        if failNext {
+            failNext = false
+            return nil
+        }
+        let token = Token(spec: spec, id: id)
+        liveTokens += 1
+        token.onRelease = { [weak self] in self?.liveTokens -= 1 }
+        callbacks[id] = action
+        specs[id] = spec
+        return token
+    }
+    func fire(_ action: HotkeyAction) { callbacks[action.carbonID]?() }
+}
+
+private final class UX05FakeLogin: LoginItemControlling {
+    private var stored = false
+    var failNext = false
+    var setCalls: [Bool] = []
+    var readCount = 0
+    var isEnabled: Bool {
+        get { readCount += 1; return stored }
+        set { stored = newValue }
+    }
+    func setEnabled(_ enabled: Bool) throws {
+        setCalls.append(enabled)
+        if failNext {
+            failNext = false
+            throw NSError(domain: "sp.ux05.login", code: 1, userInfo: [NSLocalizedDescriptionKey: "isolated failure"])
+        }
+        stored = enabled
+    }
+}
+
+private func ux05Trigger(_ control: NSControl) {
+    if let button = control as? NSButton {
+        _ = button.sendAction(button.action, to: button.target)
+    } else {
+        _ = control.sendAction(control.action, to: control.target)
+    }
+}
+
+private func testUX05PreferencesStoreAndHotkeys() throws {
+    let defaults = InMemoryPreferencesDefaults()
+    let otherDefaults = InMemoryPreferencesDefaults()
+    let store = PreferencesStore(defaults: defaults)
+    let otherStore = PreferencesStore(defaults: otherDefaults)
+    var changed: [String] = []
+    store.onChange = { changed.append($0) }
+
+    precondition(store.language == .system && store.appearance == .system)
+    precondition(!store.completionSound && !store.completionHaptic)
+    precondition(store.showMagnifier && store.restoreLastSelection && store.toolMemory)
+    precondition(store.saveDirectoryPath == nil && store.fileNameRule == .timestamp)
+    precondition(store.pinDoubleClickAction == .close && store.pinWheelZoom && store.pinAutoFitClipboard)
+    precondition(store.resolvedHotkey(for: .capture) == .defaultCapture)
+    precondition(HotkeySpec.defaultCapture.display == "⌃⌥S")
+    precondition(store.resolvedHotkey(for: .pinClipboard) == .defaultPinClipboard)
+    precondition(store.resolvedHotkey(for: .toggleAllPins) == .defaultToggleAllPins)
+    precondition(store.toolStyle(for: Int(InlineTool.arrow.command)) == .defaultStyle)
+    precondition(!store.hasToolStyle(for: Int(InlineTool.arrow.command)))
+
+    store.language = .en
+    store.applyLanguage()
+    precondition(L10n.language == .en && L10n.preferencesTabGeneral == "General")
+    store.language = .zhHans
+    store.applyLanguage()
+    precondition(L10n.language == .zhHans && L10n.preferencesTabGeneral == "通用")
+    store.language = .system
+    store.applyLanguage()
+    store.appearance = .dark
+    store.applyAppearance()
+    precondition(NSApp.appearance?.name == .darkAqua)
+    store.appearance = .light
+    store.applyAppearance()
+    precondition(NSApp.appearance?.name == .aqua)
+    store.appearance = .system
+    store.applyAppearance()
+    precondition(NSApp.appearance == nil)
+
+    store.completionSound = true
+    store.completionHaptic = true
+    store.showMagnifier = false
+    store.restoreLastSelection = false
+    store.toolMemory = false
+    store.saveDirectoryPath = "/tmp/ux05-isolated"
+    store.fileNameRule = .sequence
+    store.pinDoubleClickAction = .reEdit
+    store.pinWheelZoom = false
+    store.pinAutoFitClipboard = false
+    store.setToolStyle(ToolStyle(colorIndex: 4, widthIndex: 2), for: Int(InlineTool.arrow.command))
+    store.setToolStyle(ToolStyle(colorIndex: 1, widthIndex: 0), for: Int(InlineTool.rectangle.command))
+    let custom = HotkeySpec(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(cmdKey | shiftKey))
+    store.setHotkey(custom, for: .capture)
+    store.setHotkey(nil, for: .pinClipboard)
+    store.resetHotkey(for: .toggleAllPins)
+    precondition(!changed.isEmpty)
+
+    // Isolated second domain does not observe these values; a fresh store on the same domain reads them back.
+    precondition(otherStore.language == .system && otherStore.resolvedHotkey(for: .capture) == .defaultCapture)
+    let reopened = PreferencesStore(defaults: defaults)
+    precondition(reopened.completionSound && reopened.completionHaptic)
+    precondition(!reopened.showMagnifier && !reopened.restoreLastSelection && !reopened.toolMemory)
+    precondition(reopened.saveDirectoryPath == "/tmp/ux05-isolated" && reopened.fileNameRule == .sequence)
+    precondition(reopened.pinDoubleClickAction == .reEdit && !reopened.pinWheelZoom && !reopened.pinAutoFitClipboard)
+    precondition(reopened.toolStyle(for: Int(InlineTool.arrow.command)) == ToolStyle(colorIndex: 4, widthIndex: 2))
+    precondition(reopened.hotkeySetting(for: .capture) == .custom(custom))
+    precondition(reopened.resolvedHotkey(for: .pinClipboard) == nil)
+    precondition(reopened.resolvedHotkey(for: .toggleAllPins) == .defaultToggleAllPins)
+
+    // Per-item resets leave the other tool and unrelated preferences intact.
+    reopened.resetToolStyle(for: Int(InlineTool.arrow.command))
+    precondition(!reopened.hasToolStyle(for: Int(InlineTool.arrow.command)))
+    precondition(reopened.toolStyle(for: Int(InlineTool.rectangle.command)) == ToolStyle(colorIndex: 1, widthIndex: 0))
+    reopened.resetToolStyle(for: Int(InlineTool.rectangle.command))
+    reopened.setToolStyle(ToolStyle(colorIndex: 2, widthIndex: 1), for: Int(InlineTool.pen.command))
+    reopened.resetAllToolStyles()
+    precondition(!reopened.hasToolStyle(for: Int(InlineTool.pen.command)))
+    reopened.resetFeedback()
+    precondition(!reopened.completionSound && !reopened.completionHaptic)
+    reopened.resetSave()
+    precondition(reopened.saveDirectoryPath == nil && reopened.fileNameRule == .timestamp)
+    reopened.resetPins()
+    precondition(reopened.pinDoubleClickAction == .close && reopened.pinWheelZoom && reopened.pinAutoFitClipboard)
+    reopened.resetCapture()
+    precondition(reopened.showMagnifier && reopened.restoreLastSelection && reopened.toolMemory)
+    reopened.resetHotkey(for: .capture)
+    precondition(reopened.resolvedHotkey(for: .capture) == .defaultCapture)
+    reopened.resetAll()
+    precondition(reopened.language == .system && reopened.appearance == .system
+                 && reopened.resolvedHotkey(for: .capture) == .defaultCapture
+                 && reopened.saveDirectoryPath == nil && !reopened.hasToolStyle(for: Int(InlineTool.arrow.command)))
+
+    // Hotkey spec usability: bare/shift-only typing keys are rejected; Cmd/Option/Ctrl or function keys pass.
+    let bare = HotkeySpec(keyCode: UInt32(kVK_ANSI_A), modifiers: 0)
+    let shifted = HotkeySpec(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(shiftKey))
+    let controlA = HotkeySpec(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(controlKey))
+    let f13 = HotkeySpec(keyCode: UInt32(kVK_F13), modifiers: 0)
+    precondition(!bare.isUsable && !shifted.isUsable && controlA.isUsable && f13.isUsable)
+    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.control, .option],
+                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                                 context: nil, characters: "s", charactersIgnoringModifiers: "s",
+                                 isARepeat: false, keyCode: UInt16(kVK_ANSI_S))!
+    precondition(HotkeySpec.from(event: event) == .defaultCapture)
+    let menuSpec = HotkeySpec.defaultCapture.menuKeyEquivalent
+    precondition(menuSpec?.key == "s" && menuSpec?.modifiers == [.control, .option])
+
+    // Hotkey manager: success, conflict retains old key, replace releases old token, clear/unregister releases all.
+    let registrar = UX05FakeRegistrar()
+    var fired: [HotkeyAction] = []
+    let manager = HotkeyManager(registrar: registrar, handlers: [
+        .capture: { fired.append(.capture) },
+        .pinClipboard: { fired.append(.pinClipboard) },
+        .toggleAllPins: { fired.append(.toggleAllPins) }
+    ])
+    precondition(manager.configure(.capture, spec: .defaultCapture))
+    precondition(manager.configure(.pinClipboard, spec: .defaultPinClipboard))
+    precondition(registrar.liveTokens == 2)
+    registrar.fire(.capture)
+    registrar.fire(.pinClipboard)
+    precondition(fired == [.capture, .pinClipboard])
+    registrar.failNext = true
+    precondition(!manager.configure(.capture, spec: custom))
+    precondition(manager.activeSpec(for: .capture) == .defaultCapture
+                 && manager.hasFailure(for: .capture) && registrar.liveTokens == 2)
+    registrar.fire(.capture)
+    precondition(fired.last == .capture && fired.count == 3, "conflict must keep the old callback")
+    precondition(manager.configure(.capture, spec: custom))
+    precondition(manager.activeSpec(for: .capture) == custom && !manager.hasFailure(for: .capture)
+                 && registrar.liveTokens == 2)
+    registrar.fire(.capture)
+    precondition(fired.last == .capture && fired.count == 4)
+    registrar.failNext = true
+    precondition(!manager.restoreDefault(.capture))
+    precondition(manager.activeSpec(for: .capture) == custom && manager.hasFailure(for: .capture))
+    precondition(manager.configure(.capture, spec: nil))
+    precondition(manager.activeSpec(for: .capture) == nil && registrar.liveTokens == 1 && !manager.hasFailure(for: .capture))
+    precondition(manager.restoreDefault(.capture) && manager.activeSpec(for: .capture) == .defaultCapture)
+    precondition(registrar.liveTokens == 2)
+    manager.unregisterAll()
+    precondition(registrar.liveTokens == 0 && manager.activeSpec(for: .capture) == nil
+                 && manager.activeSpec(for: .pinClipboard) == nil)
+
+    // Status menu reflects effective keys, cleared shortcuts (no conflict hint), and conflicts.
+    let spy = SpyPasteboardMetadata()
+    spy.hasImage = true
+    let menu = StatusMenuController(pasteboardChecker: spy)
+    menu.menuWillOpen(menu.menu)
+    menu.setHotkeySpecs(capture: .defaultCapture, pinClipboard: .defaultPinClipboard, toggleAllPins: .defaultToggleAllPins)
+    let start = menu.item(id: StatusMenuController.ItemID.startCapture)!
+    let pinItem = menu.item(id: StatusMenuController.ItemID.pinClipboard)!
+    let toggleItem = menu.item(id: StatusMenuController.ItemID.toggleAllPins)!
+    let issue = menu.item(id: StatusMenuController.ItemID.issueHint)!
+    precondition(start.keyEquivalent == "s" && start.keyEquivalentModifierMask == [.control, .option])
+    precondition(pinItem.keyEquivalent == "p" && pinItem.keyEquivalentModifierMask == [.control, .option])
+    precondition(toggleItem.keyEquivalent == "h" && toggleItem.keyEquivalentModifierMask == [.control, .option])
+    precondition(issue.isHidden && start.isEnabled && pinItem.isEnabled)
+    menu.setHotkeySpecs(capture: custom, pinClipboard: nil, toggleAllPins: nil, conflict: false)
+    precondition(start.keyEquivalent == "g" && start.keyEquivalentModifierMask == [.command, .shift])
+    precondition(pinItem.keyEquivalent == "" && toggleItem.keyEquivalent == "")
+    precondition(issue.isHidden, "clearing a shortcut must not show a conflict issue")
+    menu.setHotkeySpecs(capture: nil, pinClipboard: nil, toggleAllPins: nil, conflict: true)
+    precondition(start.keyEquivalent == "" && start.isEnabled)
+    precondition(!issue.isHidden && issue.title == L10n.issueHotkeyUnavailable(shortcut: HotkeySpec.defaultCapture.display))
+    menu.setHotkeyActive(true)
+    precondition(start.keyEquivalent == "s" && issue.isHidden)
+}
+
+private func testUX05PreferencesWindow() throws {
+    let defaults = InMemoryPreferencesDefaults()
+    defer {
+        NSApp.appearance = nil
+        L10n.overrideLanguage = nil
+        NSApp.keyWindow?.orderOut(nil)
+        NSApp.windows.filter { $0.title == L10n.preferencesWindowTitle }.forEach { $0.orderOut(nil) }
+    }
+    let store = PreferencesStore(defaults: defaults)
+    let login = UX05FakeLogin()
+    let registrar = UX05FakeRegistrar()
+    let manager = HotkeyManager(registrar: registrar)
+    precondition(manager.configure(.capture, spec: .defaultCapture))
+    precondition(manager.configure(.pinClipboard, spec: .defaultPinClipboard))
+    precondition(manager.configure(.toggleAllPins, spec: .defaultToggleAllPins))
+    let controller = PreferencesWindowController(store: store, loginItem: login, hotkeyManager: manager)
+    var permissionReads = 0
+    var privacyOpened = 0
+    var prefsChanged = 0
+    var languageChanged = 0
+    var appearanceChanged = 0
+    var hotkeysChanged = 0
+    controller.permissionStatus = { permissionReads += 1; return false }
+    controller.onOpenPrivacySettings = { privacyOpened += 1 }
+    controller.onPreferencesChanged = { prefsChanged += 1 }
+    controller.onLanguageChanged = { languageChanged += 1 }
+    controller.onAppearanceChanged = { appearanceChanged += 1 }
+    controller.onHotkeysChanged = { hotkeysChanged += 1 }
+    controller.refresh()
+    precondition(permissionReads > 0 && privacyOpened == 0)
+    precondition(controller.tabView.numberOfTabViewItems == 6)
+    precondition(controller.window.isReleasedWhenClosed == false)
+    precondition(controller.toolColorPopUps.count == AnnotationToolCatalog.all.count
+                 && controller.toolWidthPopUps.count == AnnotationToolCatalog.all.count)
+    let windowBefore = controller.window
+    controller.show()
+    controller.show()
+    precondition(controller.window === windowBefore && controller.openCountForTest == 2)
+    precondition(privacyOpened == 0, "opening preferences must never trigger permission/settings action")
+
+    // Launch-at-login uses only the injected controller; reads on refresh never write; failure reverts the checkbox.
+    let setBefore = login.setCalls.count
+    controller.refresh()
+    precondition(login.setCalls.count == setBefore && login.readCount > 0)
+    controller.launchCheck.state = .on
+    ux05Trigger(controller.launchCheck)
+    precondition(login.setCalls == [true] && login.isEnabled && controller.launchCheck.state == .on)
+    let setAfterEnable = login.setCalls.count
+    controller.refresh()
+    precondition(login.setCalls.count == setAfterEnable, "refresh must not toggle login item")
+    login.failNext = true
+    controller.launchCheck.state = .off
+    ux05Trigger(controller.launchCheck)
+    precondition(login.setCalls.count == setAfterEnable + 1 && login.isEnabled
+                 && controller.launchCheck.state == .on
+                 && controller.conflictLabel.stringValue.contains("isolated failure"))
+
+    // Completion feedback settings + injected feedback counters.
+    controller.soundCheck.state = .on
+    ux05Trigger(controller.soundCheck)
+    controller.hapticCheck.state = .on
+    ux05Trigger(controller.hapticCheck)
+    precondition(store.completionSound && store.completionHaptic)
+    var soundPlays = 0
+    var haptics = 0
+    let feedback = CompletionFeedback(store: store, playSound: { soundPlays += 1 }, performHaptic: { haptics += 1 })
+    feedback.outputCompleted(success: false)
+    precondition(soundPlays == 0 && haptics == 0)
+    feedback.outputCompleted(success: true)
+    precondition(soundPlays == 1 && haptics == 1)
+    store.completionSound = false
+    feedback.outputCompleted(success: true)
+    precondition(soundPlays == 1 && haptics == 2)
+    controller.resetFeedbackButton?.sendAction(controller.resetFeedbackButton?.action,
+                                                to: controller.resetFeedbackButton?.target)
+    precondition(!store.completionSound && !store.completionHaptic)
+
+    // Language/appearance popups apply immediately, survive rebuild, and reset to follow-system.
+    controller.languagePopUp.selectItem(at: PreferenceLanguage.allCases.firstIndex(of: .en)!)
+    ux05Trigger(controller.languagePopUp)
+    precondition(store.language == .en && L10n.language == .en && languageChanged > 0 && prefsChanged > 0)
+    precondition(controller.window.title == L10n.preferencesWindowTitle)
+    controller.languagePopUp.selectItem(at: PreferenceLanguage.allCases.firstIndex(of: .zhHans)!)
+    ux05Trigger(controller.languagePopUp)
+    precondition(store.language == .zhHans && L10n.language == .zhHans)
+    controller.languagePopUp.selectItem(at: PreferenceLanguage.allCases.firstIndex(of: .system)!)
+    ux05Trigger(controller.languagePopUp)
+    precondition(store.language == .system && L10n.overrideLanguage == nil)
+    controller.appearancePopUp.selectItem(at: PreferenceAppearance.allCases.firstIndex(of: .dark)!)
+    ux05Trigger(controller.appearancePopUp)
+    precondition(store.appearance == .dark && NSApp.appearance?.name == .darkAqua && appearanceChanged > 0)
+    controller.appearancePopUp.selectItem(at: PreferenceAppearance.allCases.firstIndex(of: .light)!)
+    ux05Trigger(controller.appearancePopUp)
+    precondition(store.appearance == .light && NSApp.appearance?.name == .aqua)
+    controller.appearancePopUp.selectItem(at: PreferenceAppearance.allCases.firstIndex(of: .system)!)
+    ux05Trigger(controller.appearancePopUp)
+    precondition(store.appearance == .system && NSApp.appearance == nil)
+
+    // Per-tool default controls write defaults and single-tool reset keeps other tools intact.
+    let rect = InlineTool.rectangle.command
+    let line = InlineTool.line.command
+    controller.toolColorPopUps[rect]!.selectItem(at: 4)
+    ux05Trigger(controller.toolColorPopUps[rect]!)
+    controller.toolWidthPopUps[rect]!.selectItem(at: 2)
+    ux05Trigger(controller.toolWidthPopUps[rect]!)
+    precondition(store.toolStyle(for: Int(rect)) == ToolStyle(colorIndex: 4, widthIndex: 2))
+    controller.toolColorPopUps[line]!.selectItem(at: 1)
+    ux05Trigger(controller.toolColorPopUps[line]!)
+    controller.toolWidthPopUps[line]!.selectItem(at: 3)
+    ux05Trigger(controller.toolWidthPopUps[line]!)
+    controller.toolResetButtons[rect]!.sendAction(controller.toolResetButtons[rect]!.action,
+                                                   to: controller.toolResetButtons[rect]!.target)
+    precondition(!store.hasToolStyle(for: Int(rect))
+                 && store.toolStyle(for: Int(rect)) == .defaultStyle
+                 && store.toolStyle(for: Int(line)) == ToolStyle(colorIndex: 1, widthIndex: 3))
+
+    // Save directory and filename example; clearing does not delete existing files.
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ux05-prefs-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let existing = tempDir.appendingPathComponent("SightParcel-001.png")
+    try Data("sentinel".utf8).write(to: existing)
+    store.saveDirectoryPath = tempDir.path
+    store.fileNameRule = .sequence
+    controller.refresh()
+    precondition(controller.saveDirectoryLabel.stringValue == tempDir.path)
+    precondition(controller.fileNameExampleLabel.stringValue.contains("SightParcel-001.png"))
+    controller.fileNameRulePopUp.selectItem(at: PreferenceFileNameRule.allCases.firstIndex(of: .timestamp)!)
+    ux05Trigger(controller.fileNameRulePopUp)
+    precondition(store.fileNameRule == .timestamp
+                 && controller.fileNameExampleLabel.stringValue.contains("SightParcel-"))
+    controller.resetSaveButton?.sendAction(controller.resetSaveButton?.action, to: controller.resetSaveButton?.target)
+    let existingAfterClear = try Data(contentsOf: existing)
+    precondition(store.saveDirectoryPath == nil && store.fileNameRule == .timestamp
+                 && FileManager.default.fileExists(atPath: existing.path)
+                 && existingAfterClear == Data("sentinel".utf8))
+
+    // Window candidate / pin history list in preferences is provider-driven and actions call back.
+    var historyItems = ["Text: candidate", "Image: 32 × 24"]
+    var switchedIndex = -1
+    var clearedHistory = 0
+    controller.pinHistoryProvider = { historyItems }
+    controller.onPinHistorySwitch = { switchedIndex = $0 }
+    controller.onPinHistoryClear = { clearedHistory += 1; historyItems = [] }
+    controller.refresh()
+    precondition(controller.pinHistoryPopUp.isEnabled && controller.pinHistoryPopUp.numberOfItems == 2)
+    controller.pinHistoryPopUp.selectItem(at: 1)
+    controller.pinHistorySwitchButton?.sendAction(controller.pinHistorySwitchButton?.action,
+                                                   to: controller.pinHistorySwitchButton?.target)
+    precondition(switchedIndex == 1)
+    controller.pinHistoryClearButton?.sendAction(controller.pinHistoryClearButton?.action,
+                                                  to: controller.pinHistoryClearButton?.target)
+    precondition(clearedHistory == 1 && !controller.pinHistoryPopUp.isEnabled)
+
+    // Shortcut recorder UI: record, conflict retains old key, clear keeps menu entry without shortcut, reset restores.
+    let captureRecorder = controller.shortcutButtons[.capture]!
+    let oldSpec = HotkeySpec.defaultCapture
+    let newSpec = HotkeySpec(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(cmdKey | shiftKey))
+    captureRecorder.onRecorded?(newSpec)
+    precondition(manager.activeSpec(for: .capture) == newSpec
+                 && store.hotkeySetting(for: .capture) == .custom(newSpec)
+                 && captureRecorder.spec == newSpec && controller.conflictLabel.stringValue.isEmpty)
+    let hotkeyChangesBeforeConflict = hotkeysChanged
+    registrar.failNext = true
+    let conflictSpec = HotkeySpec(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey))
+    captureRecorder.onRecorded?(conflictSpec)
+    precondition(manager.activeSpec(for: .capture) == newSpec
+                 && store.hotkeySetting(for: .capture) == .custom(newSpec)
+                 && captureRecorder.spec == newSpec
+                 && controller.conflictLabel.stringValue.contains(conflictSpec.display)
+                 && hotkeysChanged == hotkeyChangesBeforeConflict)
+    controller.clearShortcutButtons[.capture]!.sendAction(controller.clearShortcutButtons[.capture]!.action,
+                                                           to: controller.clearShortcutButtons[.capture]!.target)
+    precondition(manager.activeSpec(for: .capture) == nil
+                 && store.resolvedHotkey(for: .capture) == nil
+                 && captureRecorder.spec == nil && controller.conflictLabel.stringValue.isEmpty)
+    controller.resetShortcutButtons[.capture]!.sendAction(controller.resetShortcutButtons[.capture]!.action,
+                                                           to: controller.resetShortcutButtons[.capture]!.target)
+    precondition(manager.activeSpec(for: .capture) == oldSpec
+                 && store.resolvedHotkey(for: .capture) == oldSpec
+                 && captureRecorder.spec == oldSpec)
+
+    // Recorder key handling: inactive recorder does not capture keys; recording accepts valid chords, rejects bare keys, Esc cancels.
+    let recorder = ShortcutRecorderButton(spec: .defaultCapture)
+    var recorded: HotkeySpec?
+    var cancelled = 0
+    recorder.onRecorded = { recorded = $0 }
+    recorder.onCancelled = { cancelled += 1 }
+    recorder.keyDown(with: ux02Key(UInt16(kVK_ANSI_A), chars: "a"))
+    precondition(recorded == nil && recorder.spec == .defaultCapture && !recorder.isRecording)
+    precondition(!recorder.performKeyEquivalent(with: ux02Key(UInt16(kVK_ANSI_A), chars: "a", flags: [.command])))
+    recorder.beginRecording()
+    precondition(recorder.isRecording && recorder.title == L10n.preferencesRecordingShortcut)
+    recorder.keyDown(with: ux02Key(UInt16(kVK_ANSI_A), chars: "a"))
+    precondition(recorder.isRecording && recorded == nil)
+    recorder.keyDown(with: ux02Key(53, chars: "\u{1b}"))
+    precondition(!recorder.isRecording && cancelled == 1 && recorded == nil)
+    recorder.beginRecording()
+    recorder.keyDown(with: ux02Key(UInt16(kVK_ANSI_S), chars: "s", flags: [.control, .option]))
+    precondition(!recorder.isRecording && recorded == .defaultCapture)
+
+    // All controls reset back to defaults and close the synthetic preferences window.
+    controller.resetAllForTest()
+    precondition(store.language == .system && store.appearance == .system
+                 && store.saveDirectoryPath == nil && store.resolvedHotkey(for: .capture) == .defaultCapture)
+    controller.window.orderOut(nil)
+}
+
+private func testUX05SavePathAndWindowCandidates() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ux05-save-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+    let timestamp = SavePathResolver.timestamp(for: baseDate, calendar: Calendar(identifier: .gregorian))
+    let expectedTimestamp = SavePathResolver.timestamp(for: baseDate)
+    precondition(timestamp == expectedTimestamp && timestamp.hasPrefix("SightParcel-"))
+    precondition(SavePathResolver.sequenceBase(1) == "SightParcel-001")
+    precondition(SavePathResolver.example(rule: .sequence) == "SightParcel-001.png")
+    precondition(SavePathResolver.usableDirectory(nil) == nil)
+    precondition(SavePathResolver.usableDirectory("/definitely/not/here/\(UUID().uuidString)") == nil)
+    precondition(SavePathResolver.usableDirectory(dir.path)?.path == dir.path)
+    let filePath = dir.appendingPathComponent("not-a-dir")
+    try Data("x".utf8).write(to: filePath)
+    precondition(SavePathResolver.usableDirectory(filePath.path) == nil)
+
+    let baseName = SavePathResolver.timestamp(for: baseDate) + ".png"
+    let first = dir.appendingPathComponent(baseName)
+    try Data("existing".utf8).write(to: first)
+    let second = SavePathResolver.uniqueURL(in: dir, rule: .timestamp, date: baseDate)!
+    precondition(second.lastPathComponent == baseName.replacingOccurrences(of: ".png", with: "-2.png"))
+    try Data("existing2".utf8).write(to: second)
+    let third = SavePathResolver.uniqueURL(in: dir, rule: .timestamp, date: baseDate)!
+    precondition(third.lastPathComponent == baseName.replacingOccurrences(of: ".png", with: "-3.png"))
+    let firstContents = try Data(contentsOf: first)
+    precondition(firstContents == Data("existing".utf8), "resolver must never overwrite existing files")
+
+    let seq1 = dir.appendingPathComponent("SightParcel-001.png")
+    let seq5 = dir.appendingPathComponent("SightParcel-005.png")
+    try Data("one".utf8).write(to: seq1)
+    try Data("five".utf8).write(to: seq5)
+    let nextSeq = SavePathResolver.uniqueURL(in: dir, rule: .sequence)!
+    precondition(nextSeq.lastPathComponent == "SightParcel-006.png")
+    try Data("six".utf8).write(to: nextSeq)
+    let afterSeq = SavePathResolver.uniqueURL(in: dir, rule: .sequence)!
+    precondition(afterSeq.lastPathComponent == "SightParcel-007.png")
+    let seq1Contents = try Data(contentsOf: seq1)
+    let seq5Contents = try Data(contentsOf: seq5)
+    precondition(seq1Contents == Data("one".utf8) && seq5Contents == Data("five".utf8))
+
+    // Credible window filter: layer 0, on-screen, size >= 64, >= 90% inside the display; stable area sort; bounded.
+    let displayFrame = CGRect(x: 0, y: 0, width: 1280, height: 720)
+    let pixels = try PixelSize(2560, 1440)
+    let descriptors: [WindowBoundaryDescriptor] = [
+        WindowBoundaryDescriptor(id: 10, processID: 900, layer: 0, frame: CGRect(x: 100, y: 100, width: 100, height: 100), onScreen: true),
+        WindowBoundaryDescriptor(id: 5, processID: 900, layer: 0, frame: CGRect(x: 200, y: 200, width: 200, height: 200), onScreen: true),
+        WindowBoundaryDescriptor(id: 3, processID: 900, layer: 0, frame: CGRect(x: 400, y: 200, width: 200, height: 200), onScreen: true),
+        WindowBoundaryDescriptor(id: 20, processID: 900, layer: 1, frame: CGRect(x: 50, y: 50, width: 500, height: 500), onScreen: true),
+        WindowBoundaryDescriptor(id: 21, processID: 900, layer: 0, frame: CGRect(x: 50, y: 50, width: 63, height: 500), onScreen: true),
+        WindowBoundaryDescriptor(id: 22, processID: 900, layer: 0, frame: CGRect(x: -200, y: 50, width: 500, height: 300), onScreen: true),
+        WindowBoundaryDescriptor(id: 23, processID: 900, layer: 0, frame: CGRect(x: 50, y: 50, width: 300, height: 300), onScreen: false),
+        WindowBoundaryDescriptor(id: 24, processID: 42, layer: 0, frame: CGRect(x: 50, y: 50, width: 400, height: 400), onScreen: true),
+        WindowBoundaryDescriptor(id: 25, processID: 900, layer: 0, frame: CGRect(x: CGFloat.nan, y: 0, width: 300, height: 300), onScreen: true),
+        WindowBoundaryDescriptor(id: 26, processID: 900, layer: 0, frame: CGRect(x: -50, y: 250, width: 1000, height: 300), onScreen: true)
+    ]
+    let candidates = WindowCandidateFilter.credible(descriptors, displayFrame: displayFrame,
+                                                    displayPixels: pixels, ownPID: 42,
+                                                    excludedIDs: [10])
+    precondition(candidates.map(\.id) == [26, 3, 5],
+                 "credible candidate order/filter got \(candidates.map(\.id))")
+    // Pixel mapping flips AppKit y to top-left pixels: id 5 frame (200,200,200,200) -> px (400,640,400,400).
+    precondition(candidates.first { $0.id == 5 }?.boundaryPixels == CGRect(x: 400, y: 640, width: 400, height: 400))
+    // Partially clipped credible window id 26 maps only its >=90% visible region inside the display.
+    precondition(candidates.first { $0.id == 26 }?.boundaryPixels == CGRect(x: 0, y: 340, width: 1900, height: 600))
+    let includedOwn = WindowCandidateFilter.credible(descriptors, displayFrame: displayFrame,
+                                                    displayPixels: pixels, ownPID: 42,
+                                                    excludedIDs: [], includeOwnID: 24)
+    precondition(includedOwn.contains { $0.id == 24 } && !candidates.contains { $0.id == 24 })
+    let limited = WindowCandidateFilter.credible(descriptors, displayFrame: displayFrame,
+                                                 displayPixels: pixels, ownPID: 42,
+                                                 maxCount: 1)
+    precondition(limited.map(\.id) == [26])
+    precondition(WindowCandidateFilter.credible([], displayFrame: displayFrame, displayPixels: pixels, ownPID: 42).isEmpty)
+    let refused = WindowCandidateFilter.credible([
+        WindowBoundaryDescriptor(id: 1, processID: 900, layer: 1, frame: CGRect(x: 0, y: 0, width: 400, height: 400), onScreen: true),
+        WindowBoundaryDescriptor(id: 2, processID: 900, layer: 0, frame: CGRect(x: -500, y: 0, width: 400, height: 400), onScreen: true)
+    ], displayFrame: displayFrame, displayPixels: pixels, ownPID: 42)
+    precondition(refused.isEmpty, "no credible candidate falls back to manual selection")
+}
+
+private func testUX05OverlayMagnifierMemoryAndCandidates() throws {
+    try autoreleasepool {
+        let viewSize = CGSize(width: 1280, height: 720)
+        let frozen1 = try makeSyntheticUX02Frame(width: 2560, height: 1440, assumedSRGB: false)
+        let offView = SelectionView(frame: CGRect(origin: .zero, size: viewSize))
+        offView.install(frozen1, scale: 2, showsMagnifier: false)
+        offView.mouseMoved(with: inlineMouse(.mouseMoved, at: CGPoint(x: 24, y: 24)))
+        precondition(offView.loupeFrame == nil, "magnifier off hides loupe")
+        offView.reset()
+
+        let frozen2 = try makeSyntheticUX02Frame(width: 2560, height: 1440, assumedSRGB: false)
+        var defaults: [Int: ToolStyle] = [
+            Int(InlineTool.arrow.command): ToolStyle(colorIndex: 4, widthIndex: 0),
+            Int(InlineTool.rectangle.command): ToolStyle(colorIndex: 2, widthIndex: 3)
+        ]
+        var setDefaultCalls: [(Int, ToolStyle)] = []
+        let view = SelectionView(frame: CGRect(origin: .zero, size: viewSize))
+        let host = FakeInlineHost()
+        view.install(frozen2, scale: 2, showsMagnifier: true,
+                     toolDefaults: { defaults[$0] ?? .defaultStyle }, rememberToolStyles: true,
+                     onSetDefaultStyle: { command, style in
+                         setDefaultCalls.append((command, style))
+                         defaults[command] = style
+                     })
+        view.inlineOpen = { rect, completion in host.open(rect: rect, completion: completion) }
+        view.inlineEdit = { version, drawing, completion in
+            host.edit(version: version, drawing: drawing, completion: completion)
+        }
+        view.mouseMoved(with: inlineMouse(.mouseMoved, at: CGPoint(x: 24, y: 24)))
+        precondition(view.loupeFrame != nil)
+        ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_3)))
+        precondition(view.activeToolForTest == .arrow)
+        // Arrow starts with the injected default style (white, thinnest).
+        let colorBar = view.toolbarColorBar!
+        let widthBar = view.toolbarWidthBar!
+        colorBar.swatchButtons[4].performClick(nil)
+        precondition(colorBar.selectedIndex == 4 && widthBar.selectedIndex == 0)
+        inlineDrag(view, from: CGPoint(x: 470, y: 370), to: CGPoint(x: 600, y: 320))
+        precondition(view.inlineAnnotationsForTest.count == 1)
+        let arrow0 = view.inlineAnnotationsForTest[0]
+        precondition(arrow0.kind == .arrow && arrow0.rgba == 0xffffffff
+                     && arrow0.width16 == StrokeWidthBar.defaultOptions[0].width16)
+
+        // Change the current arrow style; it is remembered for this arrow tool only.
+        colorBar.swatchButtons[1].performClick(nil)
+        widthBar.widthButtons[2].performClick(nil)
+        precondition(colorBar.selectedIndex == 1 && widthBar.selectedIndex == 2)
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_1)))
+        precondition(view.activeToolForTest == .rectangle)
+        let rectColor = view.toolbarColorBar!.selectedIndex
+        let rectWidth = view.toolbarWidthBar!.selectedIndex
+        precondition(rectColor == 2 && rectWidth == 3, "rectangle uses its own default, not arrow's session style")
+        inlineDrag(view, from: CGPoint(x: 460, y: 350), to: CGPoint(x: 560, y: 300))
+        let rect = view.inlineAnnotationsForTest.last!
+        precondition(rect.kind == .rectangle && rect.rgba == 0x20b86bff
+                     && rect.width16 == StrokeWidthBar.defaultOptions[3].width16)
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_3)))
+        precondition(view.toolbarColorBar!.selectedIndex == 1 && view.toolbarWidthBar!.selectedIndex == 2,
+                     "returning to arrow restores its session-remembered style")
+        inlineDrag(view, from: CGPoint(x: 480, y: 380), to: CGPoint(x: 610, y: 330))
+        let arrow1 = view.inlineAnnotationsForTest.last!
+        precondition(arrow1.kind == .arrow && arrow1.rgba == 0x007affff
+                     && arrow1.width16 == StrokeWidthBar.defaultOptions[2].width16)
+
+        // "Set as default" invokes the injected preference callback using the current tool style.
+        let defaultItem = view.overflowMenu().items.first { $0.title == L10n.editorSetDefaultStyle }!
+        _ = defaultItem.target?.perform(defaultItem.action, with: defaultItem)
+        precondition(setDefaultCalls.count == 1 && setDefaultCalls[0].0 == Int(InlineTool.arrow.command)
+                     && setDefaultCalls[0].1 == ToolStyle(colorIndex: 1, widthIndex: 2))
+        view.reset()
+    }
+
+    // rememberToolStyles=false: changing current style never leaks to another tool or to a later selection.
+    try autoreleasepool {
+        let viewSize = CGSize(width: 1280, height: 720)
+        let frozen = try makeSyntheticUX02Frame(width: 2560, height: 1440, assumedSRGB: false)
+        let defaultArrow = ToolStyle(colorIndex: 4, widthIndex: 0)
+        let view = SelectionView(frame: CGRect(origin: .zero, size: viewSize))
+        let host = FakeInlineHost()
+        view.install(frozen, scale: 2, toolDefaults: { command in
+            command == Int(InlineTool.arrow.command) ? defaultArrow : .defaultStyle
+        }, rememberToolStyles: false)
+        view.inlineOpen = { rect, completion in host.open(rect: rect, completion: completion) }
+        view.inlineEdit = { version, drawing, completion in
+            host.edit(version: version, drawing: drawing, completion: completion)
+        }
+        ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_3)))
+        view.toolbarColorBar!.swatchButtons[1].performClick(nil)
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_1)))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_3)))
+        precondition(view.toolbarColorBar!.selectedIndex == 4 && view.toolbarWidthBar!.selectedIndex == 0,
+                     "tool memory disabled restores defaults per tool")
+        view.reset()
+    }
+
+    // Window candidates: install auto-selects the first credible candidate; W cycles; manual drag falls back.
+    try autoreleasepool {
+        let viewSize = CGSize(width: 1280, height: 720)
+        let frozen = try makeSyntheticUX02Frame(width: 2560, height: 1440, assumedSRGB: false)
+        let candidates = [
+            WindowCandidate(id: 101, boundaryPixels: CGRect(x: 100, y: 120, width: 600, height: 400)),
+            WindowCandidate(id: 202, boundaryPixels: CGRect(x: 800, y: 200, width: 500, height: 300))
+        ]
+        let view = SelectionView(frame: CGRect(origin: .zero, size: viewSize))
+        view.install(frozen, scale: 2, windowCandidates: candidates)
+        precondition(view.windowCandidatesForTest == candidates)
+        precondition(view.windowCandidateIndexForTest == 0 && view.selectedPixels == candidates[0].boundaryPixels)
+        precondition(view.noticeTextDisplayed?.contains("1") == true)
+        view.keyDown(with: ux02Key(13, chars: "w"))
+        precondition(view.windowCandidateIndexForTest == 1 && view.selectedPixels == candidates[1].boundaryPixels)
+        view.keyDown(with: ux02Key(13, chars: "w"))
+        precondition(view.windowCandidateIndexForTest == 0 && view.selectedPixels == candidates[0].boundaryPixels)
+        // Manual drag outside the window boundary replaces the candidate selection and clears candidate state.
+        ux02Drag(view, from: CGPoint(x: 30, y: 30), to: CGPoint(x: 300, y: 200))
+        precondition(view.windowCandidateIndexForTest == nil)
+        let manual = view.selectedPixels!
+        precondition(manual != candidates[0].boundaryPixels && manual != candidates[1].boundaryPixels)
+        // W resumes cycling from the first credible candidate after manual fallback.
+        view.keyDown(with: ux02Key(13, chars: "w"))
+        precondition(view.windowCandidateIndexForTest == 0 && view.selectedPixels == candidates[0].boundaryPixels)
+        // Arrow nudge also abandons candidate state.
+        view.keyDown(with: ux02Key(123))
+        precondition(view.windowCandidateIndexForTest == nil && view.selectedPixels != candidates[0].boundaryPixels)
+        // Late-async candidate metadata must not overwrite an existing manual selection.
+        let manualLate = view.selectedPixels
+        view.setWindowCandidates(candidates)
+        precondition(view.selectedPixels == manualLate && view.windowCandidateIndexForTest == nil)
+        // Empty candidate list leaves manual selection intact and W is a no-op.
+        let manualBefore = view.selectedPixels
+        view.setWindowCandidates([])
+        view.keyDown(with: ux02Key(13, chars: "w"))
+        precondition(view.windowCandidatesForTest.isEmpty && view.windowCandidateIndexForTest == nil
+                     && view.selectedPixels == manualBefore)
+        view.reset()
+    }
+}
+
 func menuToolbarTests() throws {
     _ = NSApplication.shared
     testLanguageResolutionAndCatalog()
     testStatusMenuStateMatrix()
+    try testUX05PreferencesStoreAndHotkeys()
+    try testUX05PreferencesWindow()
+    try testUX05SavePathAndWindowCandidates()
+    try testUX05OverlayMagnifierMemoryAndCandidates()
     try testSelectionToolbarLayoutGroupsAppearanceAndAccessibility()
     try testEditorStyleStripAndUndoStability()
     try testInlineToolbarAndFirstStroke()
