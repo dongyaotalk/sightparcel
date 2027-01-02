@@ -26,6 +26,30 @@ When authorized and all evidence applies, use `gh pr merge NUMBER --squash --mat
 
 [macOS verification](.github/workflows/macos-compat.yml) runs on `schedule` at 03:17 UTC for the latest main SHA or by an explicit `workflow_dispatch` from `main`, with no overlapping runs. To trigger it manually, obtain the full current main SHA and run `gh workflow run macos-compat.yml --ref main -f candidate=<SHA>`; the plan rejects any missing, malformed or mismatched candidate and any non-main ref. Both modes queue only missing `fs_macos`, native `mac_x64` and native `mac_arm64` checks with applicable feature builds, reuse real successful same-SHA jobs and retry unfinished or failed checks while keeping failures visible. [Candidate verification](.github/workflows/release-check.yml) requires exact Mac evidence from these two events for `CANDIDATE_SHA`, reports the source run IDs and never accepts unrelated, stale or skipped required jobs. Ordinary PR and main push CI remain independent. Historical R01/R03 reports describe the rules in force at those snapshots.
 
+## Rust acceptance
+
+For each Rust change, write the expected behavior and a failure case in the issue before implementation. In the PR, cite the relevant symbol or test for each criterion, or explain why it does not apply. Reviewers check the evidence against the diff before accepting the change. CI verifies the task and runs tests. These design judgments require review.
+
+| Criterion | Acceptance evidence |
+| --- | --- |
+| Data flow | Identify who owns the data and how long consumers need it. Prefer `&T` for reads, `&mut T` for exclusive changes and a move when ownership transfers. For each added or changed `.clone()`, explain why borrowing or moving falls short, what gets copied or shared and the cost. Report the peak live bytes and lifetimes for pixel buffers, masks and shared handles. |
+| Type boundaries | Put state-specific data in enum variants so contradictory states cannot be constructed. Use `Option` for expected absence and `Result` for failure. Never use `.unwrap()` in business logic or at external input boundaries. Handle errors explicitly or propagate them with `?`. Test the returned error and the state left behind after invalid input. |
+| Capability contracts | Define or reuse a small trait for a replaceable dependency before implementing the module. Keep implementation data private. Have the real adapter and a test double implement the same trait. Inject the double into the unchanged caller, exercise success and deterministic failure offline, and assert the specified recovery, stop or continuation behavior. |
+
+**Examples.** The [PNG commit test](crates/capture-artifact/src/commit.rs) uses the existing `FnOnce` write contract to inject an I/O error after ten bytes. It checks `Error::Io`, the `PreparationFailed` outcome, no publication and cleanup of only the owned stage. At the [macOS boundary](hosts/macos/Tests/MenuToolbarTests.swift), `UX05FakeLogin` implements the Swift `LoginItemControlling` protocol. A failed disable request leaves the setting enabled and displays the error without changing real login items.
+
+### Rust 变更验收
+
+设计时先在 Issue 中写明预期行为和失败场景。提交 PR 时逐项列出代码位置或测试名，不适用的项目写明原因。审阅者在验收前对照改动核实证据。CI 检查任务关联并运行测试，以下设计判断由审阅者把关。
+
+| 验收项 | 通过条件 |
+| --- | --- |
+| 数据流向 | 说明数据归谁所有、使用方需要持有多久。只读优先用 `&T`，独占修改用 `&mut T`，移交所有权时优先移动。对每处新增或改动的 `.clone()`，解释为何不能借用或移动、复制了哪些数据或共享了什么句柄，以及成本。核对像素缓冲区、遮罩和共享句柄的生命周期与同时存活的内存峰值。 |
+| 类型边界 | 用带数据的枚举让每种状态只携带合法数据，避免构造矛盾状态。用 `Option` 表达允许的缺失，用 `Result` 表达失败。业务逻辑和外部输入边界禁用 `.unwrap()`，显式处理错误或用 `?` 传递。用非法输入测试返回的错误和失败后的状态。 |
+| 能力契约 | 搭模块前先为可替换的依赖定义或复用小型 Trait，隐藏实现内部数据。真实实现和测试替身显式实现同一 Trait。向同一调用方注入替身，无需改动业务逻辑即可离线复现成功与失败，并断言随后按约定恢复、停止或继续。 |
+
+**验收示例**　[PNG 提交测试](crates/capture-artifact/src/commit.rs)沿用 `FnOnce` 写入契约，在写入十个字节后注入故障。断言返回 `Error::Io`、终态为 `PreparationFailed`，不发布半成品，且只清理本次创建的临时文件。[macOS 测试](hosts/macos/Tests/MenuToolbarTests.swift)中的 `UX05FakeLogin` 实现 Swift 的 `LoginItemControlling` 协议。模拟关闭失败后，选项仍为开启，界面显示错误，不触碰真实登录项。
+
 ## Policy changes
 
 The [protected paths](scripts/check_scope.py) include all of `.github/`, this workflow, agent instructions, license, dependency policy, toolchain, verification wrappers, policy scripts and their tests. Governance changes need a separate governance-prefixed task ID, explicit approval, a `governance-approved` label applied by the repository owner and manual review. Restrict the Issue to protected paths. Verify using base tools and independently review new tests. A change to its own checks cannot authorize itself.

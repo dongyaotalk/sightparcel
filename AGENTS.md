@@ -9,6 +9,8 @@ Read [README](README.md), [WORKFLOW](WORKFLOW.md), [architecture](docs/architect
 - Keep reference checkouts read-only and outside the repository. Record source paths, revisions, attribution and license obligations in [THIRD_PARTY](THIRD_PARTY.md). Use synthetic inputs. Keep credentials, real captures, private documents, personal paths and temporary results out of Git.
 - Keep unsafe code out of the core. Check peak buffer use, lifetime, cancellation and output ownership. Keep host permissions and OS handles in their platform layer. Never silently overwrite a file or claim support without evidence.
 
+- Apply the [Rust acceptance criteria](WORKFLOW.md#rust-acceptance) from issue design through PR review. Explain ownership and each changed `.clone()`. Use data-carrying enums, `Option` and `Result`. Never use `.unwrap()` in business logic or at external input boundaries. Define or reuse a trait before integrating a replaceable dependency and test failures through a double implementing that same trait. Cite evidence or explain inapplicability for each criterion.
+
 ## Verify and stop
 
 Run focused tests, the [local checks](scripts/README.md), the exact scope check and staged diff review. On Intel Macs with 8 GB of memory set `CARGO_BUILD_JOBS=1`. Use explicit native packages and targets. Report actual test results and limitations separately from CI and physical-device evidence. Keep both READMEs and the support table accurate.
