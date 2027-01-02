@@ -429,14 +429,6 @@ enum HotkeyAction: String, CaseIterable, Codable {
     case pinClipboard
     case toggleAllPins
 
-    var carbonID: UInt32 {
-        switch self {
-        case .capture: return 1
-        case .pinClipboard: return 2
-        case .toggleAllPins: return 3
-        }
-    }
-
     var defaultSpec: HotkeySpec {
         switch self {
         case .capture: return .defaultCapture
@@ -461,6 +453,8 @@ struct HotkeySpec: Equatable, Codable {
     static let defaultPinClipboard = HotkeySpec(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey))
     static let defaultToggleAllPins = HotkeySpec(keyCode: UInt32(kVK_ANSI_H), modifiers: UInt32(controlKey | optionKey))
 
+    // One Carbon registration per physical chord, independent of the action it currently invokes.
+    var registrationID: UInt32 { (keyCode << 16) | modifiers }
     var isUsable: Bool {
         // A bare or Shift-only typing key would steal text/IME input globally.
         let hasCommandModifier = modifiers & UInt32(cmdKey | optionKey | controlKey) != 0
@@ -579,14 +573,23 @@ final class HotkeyManager {
         self.handlers = handlers
     }
 
+    private func acquire(_ spec: HotkeySpec) -> AnyObject? {
+        guard UInt16(exactly: spec.keyCode) != nil, spec.modifiers & ~HotkeySpec.allowedModifiers == 0,
+              spec.isUsable else { return nil }
+        return registrar.register(spec, id: spec.registrationID) { [weak self] in
+            guard let self, let action = self.active.first(where: { $0.value.spec == spec })?.key else { return }
+            self.handlers[action]?()
+        }
+    }
+
     func configure(_ action: HotkeyAction, spec: HotkeySpec?) -> Bool {
         if let spec {
             if active[action]?.spec == spec {
+                failedActions.remove(action)
                 effective[action] = spec
                 return true
             }
-            let callback: () -> Void = { [weak self] in _ = self?.handlers[action]?() }
-            guard let token = registrar.register(spec, id: action.carbonID, action: callback) else {
+            guard !active.values.contains(where: { $0.spec == spec }), let token = acquire(spec) else {
                 failedActions.insert(action)
                 return false
             }
@@ -606,6 +609,26 @@ final class HotkeyManager {
     @discardableResult
     func restoreDefault(_ action: HotkeyAction) -> Bool {
         configure(action, spec: action.defaultSpec)
+    }
+
+    // Stage any missing chords without dropping the previous registrations. Already-owned
+    // chords may simply change actions (even cyclic swaps). A failed reservation releases
+    // only staged tokens; callbacks keep using the old complete map until commit.
+    func restoreAllDefaults() -> HotkeyAction? {
+        var next: [HotkeyAction: (spec: HotkeySpec, token: AnyObject)] = [:]
+        for action in HotkeyAction.allCases {
+            let spec = action.defaultSpec
+            guard let token = active.values.first(where: { $0.spec == spec })?.token ?? acquire(spec) else {
+                failedActions.insert(action)
+                return action
+            }
+            next[action] = (spec, token)
+        }
+        active = next
+        effective = next.mapValues { $0.spec }
+        failedActions.removeAll()
+        for action in HotkeyAction.allCases { onEffectiveChanged?(action, effective[action]) }
+        return nil
     }
 
     func activeSpec(for action: HotkeyAction) -> HotkeySpec? {
@@ -876,8 +899,11 @@ final class PreferencesStore {
         defaults.removeObject(forKey: key("pinAutoFitClipboard"))
         onChange?("pins")
     }
-    func resetAll() {
-        let keys = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(prefix) }
+    func resetAll(preservingHotkeys: Bool = false) {
+        let shortcutPrefix = key("hotkey.")
+        let keys = defaults.dictionaryRepresentation().keys.filter {
+            $0.hasPrefix(prefix) && !(preservingHotkeys && $0.hasPrefix(shortcutPrefix))
+        }
         for key in keys { defaults.removeObject(forKey: key) }
         onChange?("all")
     }
@@ -902,7 +928,8 @@ struct SavePathResolver {
                       c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
     }
     static func sequenceBase(_ number: Int) -> String {
-        String(format: "SightParcel-%03d", max(1, number))
+        let digits = String(max(1, number))
+        return "SightParcel-" + String(repeating: "0", count: max(0, 3 - digits.count)) + digits
     }
     static func example(rule: PreferenceFileNameRule, date: Date = Date(), calendar: Calendar = .current) -> String {
         switch rule {
@@ -934,21 +961,27 @@ struct SavePathResolver {
             }
             return candidate
         case .sequence:
-            let names = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
-            var maxSeq = 0
+            guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return nil }
+            let prefix = "SightParcel-"
+            var largest = 0
             for name in names {
-                let stem = (name as NSString).deletingPathExtension
-                guard name.lowercased().hasSuffix(".png"), stem.hasPrefix("SightParcel-"),
-                      let value = Int(stem.dropFirst("SightParcel-".count)) else { continue }
-                maxSeq = max(maxSeq, value)
+                guard name.hasPrefix(prefix), name.lowercased().hasSuffix(".png") else { continue }
+                let digits = name.dropFirst(prefix.count).dropLast(4)
+                guard !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }) else { continue }
+                // A numeric sequence already beyond Int.max is exhausted, not an ignorable filename.
+                guard let value = Int(digits) else { return nil }
+                largest = max(largest, value)
             }
-            var next = maxSeq + 1
-            var candidate = directory.appendingPathComponent(sequenceBase(next) + ".png")
-            while fileManager.fileExists(atPath: candidate.path) {
-                next += 1
-                candidate = directory.appendingPathComponent(sequenceBase(next) + ".png")
+            // Another writer may claim a name after enumeration. Bound probes and use
+            // the normal save-panel fallback on exhaustion; the writer still uses no-overwrite.
+            for _ in 0..<128 {
+                let (next, overflow) = largest.addingReportingOverflow(1)
+                guard !overflow else { return nil }
+                let candidate = directory.appendingPathComponent(sequenceBase(next) + ".png")
+                if !fileManager.fileExists(atPath: candidate.path) { return candidate }
+                largest = next
             }
-            return candidate
+            return nil
         }
     }
 }
@@ -1070,6 +1103,7 @@ final class PreferencesWindowController: NSObject {
     private(set) var pinHistoryPopUp = NSPopUpButton()
     private(set) var permissionLabel = NSTextField(labelWithString: "")
     private(set) var conflictLabel = NSTextField(labelWithString: "")
+    private(set) var resetConflictLabel = NSTextField(wrappingLabelWithString: "")
     private(set) var shortcutButtons: [HotkeyAction: ShortcutRecorderButton] = [:]
     private(set) var resetShortcutButtons: [HotkeyAction: NSButton] = [:]
     private(set) var toolColorPopUps: [UInt32: NSPopUpButton] = [:]
@@ -1384,6 +1418,7 @@ final class PreferencesWindowController: NSObject {
             button(L10n.preferencesOpenPrivacySettings, #selector(openPrivacySettings)),
             label(L10n.preferencesPrivacyRetention),
             button(L10n.preferencesResetAll, #selector(resetAll)),
+            resetConflictLabel,
             label(L10n.preferencesAboutHeader, bold: true),
             label(versionLine()),
             label(L10n.preferencesLicenseLine),
@@ -1568,12 +1603,17 @@ final class PreferencesWindowController: NSObject {
     func resetAllForTest() { resetAll() }
 
     @objc private func resetAll() {
-        store.resetAll()
+        let failed = hotkeyManager.restoreAllDefaults()
+        store.resetAll(preservingHotkeys: failed != nil)
         store.applyLanguage()
         store.applyAppearance()
         lastLanguage = store.language
         rebuildPages()
         refreshDynamicLabels()
+        let message = failed.map { L10n.preferencesHotkeyConflict($0.defaultSpec.display) } ?? ""
+        resetConflictLabel.stringValue = message
+        conflictLabel.stringValue = message
+        onHotkeysChanged?()
         onLanguageChanged?()
         onAppearanceChanged?()
         onPreferencesChanged?()

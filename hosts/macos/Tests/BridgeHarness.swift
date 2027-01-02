@@ -104,23 +104,25 @@ private struct DeviceUX05Failure: Error, CustomStringConvertible {
     var description: String { message }
 }
 
-private final class DeviceUX05Registrar: HotkeyRegistering {
+final class DeviceUX05Registrar: HotkeyRegistering {
     final class Token {
         var onRelease: (() -> Void)?
         deinit { onRelease?() }
     }
     var failNext = false
+    var blocked: HotkeySpec?
     private(set) var liveTokens = 0
     private(set) var callbacks: [UInt32: () -> Void] = [:]
     func register(_ spec: HotkeySpec, id: UInt32, action: @escaping () -> Void) -> AnyObject? {
         if failNext { failNext = false; return nil }
+        guard blocked != spec, callbacks[id] == nil else { return nil }
         let token = Token()
         liveTokens += 1
-        token.onRelease = { [weak self] in self?.liveTokens -= 1 }
+        token.onRelease = { [weak self] in self?.liveTokens -= 1; self?.callbacks[id] = nil }
         callbacks[id] = action
         return token
     }
-    func fire(_ action: HotkeyAction) { callbacks[action.carbonID]?() }
+    func fire(_ spec: HotkeySpec) { callbacks[spec.registrationID]?() }
 }
 
 private final class DeviceUX05Login: LoginItemControlling {
@@ -3081,7 +3083,7 @@ final class DeviceProbe: NSObject {
             try must(manager.configure(.capture, spec: .defaultCapture)
                      && manager.configure(.pinClipboard, spec: .defaultPinClipboard), "initial hotkey register")
             try must(registrar.liveTokens == 2, "two live registrations")
-            registrar.fire(.capture); registrar.fire(.pinClipboard)
+            registrar.fire(.defaultCapture); registrar.fire(.defaultPinClipboard)
             try must(fired == [.capture, .pinClipboard], "hotkey callbacks fire")
             let custom = HotkeySpec(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(cmdKey | shiftKey))
             registrar.failNext = true
@@ -3089,12 +3091,12 @@ final class DeviceProbe: NSObject {
             try must(manager.activeSpec(for: .capture) == .defaultCapture
                      && manager.hasFailure(for: .capture) && registrar.liveTokens == 2,
                      "conflict retains old key and token")
-            registrar.fire(.capture)
+            registrar.fire(.defaultCapture)
             try must(fired.count == 3 && fired.last == .capture, "old callback remains active after conflict")
             try must(manager.configure(.capture, spec: custom) && manager.activeSpec(for: .capture) == custom
                      && !manager.hasFailure(for: .capture) && registrar.liveTokens == 2,
                      "replace key releases old token")
-            registrar.fire(.capture)
+            registrar.fire(custom)
             try must(fired.count == 4, "new callback active after replacement")
             registrar.failNext = true
             try must(!manager.restoreDefault(.capture) && manager.activeSpec(for: .capture) == custom,
@@ -3162,7 +3164,11 @@ final class DeviceProbe: NSObject {
             let store = PreferencesStore(defaults: defaults)
             let login = DeviceUX05Login()
             let registrar = DeviceUX05Registrar()
-            let manager = HotkeyManager(registrar: registrar)
+            var resetFired: [HotkeyAction] = []
+            let manager = HotkeyManager(registrar: registrar, handlers: [
+                .capture: { resetFired.append(.capture) }, .pinClipboard: { resetFired.append(.pinClipboard) },
+                .toggleAllPins: { resetFired.append(.toggleAllPins) }
+            ])
             try must(manager.configure(.capture, spec: .defaultCapture)
                      && manager.configure(.pinClipboard, spec: .defaultPinClipboard)
                      && manager.configure(.toggleAllPins, spec: .defaultToggleAllPins), "prefs hotkeys")
@@ -3299,7 +3305,57 @@ final class DeviceProbe: NSObject {
                                                                    to: controller.resetShortcutButtons[.capture]!.target)
             try must(manager.activeSpec(for: .capture) == .defaultCapture && capture.spec == .defaultCapture,
                      "restore default shortcut")
+            let menu = StatusMenuController(pasteboardChecker: DeviceUX05Metadata())
+            controller.onHotkeysChanged = {
+                menu.setHotkeySpecs(capture: manager.activeSpec(for: .capture),
+                                    pinClipboard: manager.activeSpec(for: .pinClipboard),
+                                    toggleAllPins: manager.activeSpec(for: .toggleAllPins),
+                                    conflict: manager.hasFailure(for: .capture))
+            }
+            let loginCallsBeforeReset = login.setCalls
+            controller.shortcutButtons[.capture]!.onRecorded?(newSpec)
+            let clearPin = controller.clearShortcutButtons[.pinClipboard]!
+            _ = clearPin.sendAction(clearPin.action, to: clearPin.target)
+            controller.shortcutButtons[.capture]!.onRecorded?(.defaultToggleAllPins)
+            try must(manager.hasFailure(for: .capture), "duplicate application chord is refused")
+            controller.shortcutButtons[.capture]!.onRecorded?(newSpec)
+            try must(!manager.hasFailure(for: .capture), "re-selecting the retained chord clears stale failure")
+
+            // Fail the second acquisition: first staged S must release, G and H must stay live.
+            registrar.blocked = .defaultPinClipboard
             controller.resetAllForTest()
+            let reopened = PreferencesStore(defaults: defaults)
+            try must(manager.activeSpec(for: .capture) == newSpec && reopened.resolvedHotkey(for: .capture) == newSpec
+                     && manager.activeSpec(for: .pinClipboard) == nil && reopened.resolvedHotkey(for: .pinClipboard) == nil
+                     && manager.activeSpec(for: .toggleAllPins) == .defaultToggleAllPins
+                     && registrar.liveTokens == 2 && registrar.callbacks[HotkeySpec.defaultCapture.registrationID] == nil
+                     && controller.resetConflictLabel.stringValue.contains(HotkeySpec.defaultPinClipboard.display)
+                     && menu.item(id: StatusMenuController.ItemID.startCapture)?.keyEquivalent == "g"
+                     && menu.item(id: StatusMenuController.ItemID.pinClipboard)?.keyEquivalent == "",
+                     "failed global reset retains all active, displayed and persisted shortcuts")
+            registrar.blocked = nil
+            controller.resetAllForTest()
+            try must(HotkeyAction.allCases.allSatisfy { action in
+                        manager.activeSpec(for: action) == action.defaultSpec
+                        && controller.shortcutButtons[action]?.spec == action.defaultSpec
+                        && reopened.hotkeySetting(for: action) == .notSet
+                     } && manager.failedActions.isEmpty && registrar.liveTokens == 3
+                     && controller.resetConflictLabel.stringValue.isEmpty && login.setCalls == loginCallsBeforeReset
+                     && menu.item(id: StatusMenuController.ItemID.startCapture)?.keyEquivalent == "s"
+                     && menu.item(id: StatusMenuController.ItemID.pinClipboard)?.keyEquivalent == "p"
+                     && menu.item(id: StatusMenuController.ItemID.toggleAllPins)?.keyEquivalent == "h",
+                     "reset custom and disabled chords updates live menu and isolated restart readback")
+
+            // Swap two in-app chords, then restore without releasing either or dispatching to its old action.
+            let clearCapture = controller.clearShortcutButtons[.capture]!
+            _ = clearCapture.sendAction(clearCapture.action, to: clearCapture.target)
+            controller.shortcutButtons[.pinClipboard]!.onRecorded?(.defaultCapture)
+            controller.shortcutButtons[.capture]!.onRecorded?(.defaultPinClipboard)
+            registrar.fire(.defaultCapture); registrar.fire(.defaultPinClipboard)
+            controller.resetAllForTest()
+            registrar.fire(.defaultCapture); registrar.fire(.defaultPinClipboard); registrar.fire(.defaultToggleAllPins)
+            try must(resetFired == [.pinClipboard, .capture, .capture, .pinClipboard, .toggleAllPins]
+                     && registrar.liveTokens == 3 && registrar.callbacks.count == 3, "swapped callback ownership")
             try must(store.language == .system && store.appearance == .system
                      && store.saveDirectoryPath == nil && store.resolvedHotkey(for: .capture) == .defaultCapture,
                      "preferences reset all")
@@ -3332,6 +3388,28 @@ final class DeviceProbe: NSObject {
             try Data("one".utf8).write(to: seq1); try Data("four".utf8).write(to: seq4)
             let nextSeq = SavePathResolver.uniqueURL(in: dir, rule: .sequence)!
             try must(nextSeq.lastPathComponent == "SightParcel-005.png", "sequence next name")
+            for n in [999, 1_000, Int(Int32.max), Int(Int32.max) + 1, Int.max] {
+                try must(SavePathResolver.sequenceBase(n) == "SightParcel-\(n)", "wide sequence \(n)")
+            }
+            for name in ["SightParcel-+999999.png", "SightParcel--5.png", "SightParcel-999x.png",
+                         "SightParcel-2147483647.txt"] {
+                try Data().write(to: dir.appendingPathComponent(name), options: .withoutOverwriting)
+            }
+            try must(SavePathResolver.uniqueURL(in: dir, rule: .sequence) == nextSeq, "malformed names ignored")
+            for (existing, expected) in [(999, 1000), (Int(Int32.max), Int(Int32.max) + 1),
+                                         (Int(Int32.max) + 1, Int(Int32.max) + 2), (Int.max - 1, Int.max)] {
+                try Data().write(to: dir.appendingPathComponent("SightParcel-\(existing).png"), options: .withoutOverwriting)
+                try must(SavePathResolver.uniqueURL(in: dir, rule: .sequence)?.lastPathComponent ==
+                         "SightParcel-\(expected).png", "safe successor \(existing)")
+            }
+            let last = dir.appendingPathComponent("SightParcel-\(Int.max).png")
+            try Data("last".utf8).write(to: last, options: .withoutOverwriting)
+            try must(SavePathResolver.uniqueURL(in: dir, rule: .sequence) == nil, "exhausted: save-panel fallback")
+            let lastData = try Data(contentsOf: last)
+            try must(lastData == Data("last".utf8), "exhausted last file untouched")
+            try FileManager.default.removeItem(at: last)
+            try Data().write(to: dir.appendingPathComponent("SightParcel-\(Int.max)0.png"), options: .withoutOverwriting)
+            try must(SavePathResolver.uniqueURL(in: dir, rule: .sequence) == nil, "out-of-range numeric name: fallback")
             let firstData = try Data(contentsOf: first)
             let seqData = try Data(contentsOf: seq1)
             try must(firstData == Data("first".utf8) && seqData == Data("one".utf8),

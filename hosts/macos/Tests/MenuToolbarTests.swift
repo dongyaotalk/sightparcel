@@ -1906,7 +1906,7 @@ private final class UX05FakeRegistrar: HotkeyRegistering {
         specs[id] = spec
         return token
     }
-    func fire(_ action: HotkeyAction) { callbacks[action.carbonID]?() }
+    func fire(_ spec: HotkeySpec) { callbacks[spec.registrationID]?() }
 }
 
 private final class UX05FakeLogin: LoginItemControlling {
@@ -2052,19 +2052,19 @@ private func testUX05PreferencesStoreAndHotkeys() throws {
     precondition(manager.configure(.capture, spec: .defaultCapture))
     precondition(manager.configure(.pinClipboard, spec: .defaultPinClipboard))
     precondition(registrar.liveTokens == 2)
-    registrar.fire(.capture)
-    registrar.fire(.pinClipboard)
+    registrar.fire(.defaultCapture)
+    registrar.fire(.defaultPinClipboard)
     precondition(fired == [.capture, .pinClipboard])
     registrar.failNext = true
     precondition(!manager.configure(.capture, spec: custom))
     precondition(manager.activeSpec(for: .capture) == .defaultCapture
                  && manager.hasFailure(for: .capture) && registrar.liveTokens == 2)
-    registrar.fire(.capture)
+    registrar.fire(.defaultCapture)
     precondition(fired.last == .capture && fired.count == 3, "conflict must keep the old callback")
     precondition(manager.configure(.capture, spec: custom))
     precondition(manager.activeSpec(for: .capture) == custom && !manager.hasFailure(for: .capture)
                  && registrar.liveTokens == 2)
-    registrar.fire(.capture)
+    registrar.fire(custom)
     precondition(fired.last == .capture && fired.count == 4)
     registrar.failNext = true
     precondition(!manager.restoreDefault(.capture))

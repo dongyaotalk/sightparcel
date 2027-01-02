@@ -127,7 +127,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshPinMenu()
         item.menu = statusMenu.menu
 
-        hotkeyManager = HotkeyManager(registrar: CarbonHotkeyRegistrar(), handlers: [
+        let registrar: HotkeyRegistering
+        #if DEVICE_TRIALS
+        // The synthetic UX05 preferences fixture must not claim the user's real global shortcuts.
+        registrar = Array(CommandLine.arguments.dropFirst().prefix(2)) == ["--device-test", "ux05-fixture"]
+            ? DeviceUX05Registrar() : CarbonHotkeyRegistrar()
+        #else
+        registrar = CarbonHotkeyRegistrar()
+        #endif
+        hotkeyManager = HotkeyManager(registrar: registrar, handlers: [
             .capture: { [weak self] in self?.trigger(hotkey: true) },
             .pinClipboard: { [weak self] in self?.pinClipboard() },
             .toggleAllPins: { [weak self] in self?.toggleAllPins() }
