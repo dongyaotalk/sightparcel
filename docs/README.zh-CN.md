@@ -12,7 +12,7 @@
 
 在 Phase A 之后的开发分支中，macOS 选区遮罩新增了[八手柄拖拽调框、框内零漂移平移、右上角与双击快捷贴图、`15 × 15` 局部像素放大镜、只读 `px`/`pt` 尺寸标签、`1 px`/`Shift` `10 px` 方向键微调、`R` 恢复上次选区、外置优先/可拖动工具栏与长截图前置校验](decisions/0013-macos-selection-controls.md)。
 
-选好区域后按 **S** 或点击 **Scroll**；若四周空间不足以放置控制条，选区遮罩会原地保留并提示缩小选区，调小后可直接再按 **S** 无需重截。点击目标文档，缓慢向下滚动，观察缩略图和高度变化。完成后选 **Copy** 复制、**Save PNG…** 保存图片、**Save .capart…** 保存可编辑文件，或选 **Edit** 标注、**Pin** 贴图。点 **取消长截图** 会放弃未保存内容并退出。
+选好区域后按 **S** 或点击 **Scroll**；若四周空间不足以放置控制条，选区遮罩会原地保留并提示缩小选区，调小后可直接再按 **S** 无需重截。点击目标文档，缓慢向下滚动；选区外控制条显示纵向有界缩略预览条、当前视口位置、累计高度、分段数和相邻重叠提示，空间不足时切换紧凑布局。点 **完成…** 会停止采样、校验最后一帧并显示有界复核预览，待你明确选择 **Copy**、**Save PNG…**、**Save .capart…**、**Edit**、**Pin** 或 **取消长截图** 后才输出；复核期间不会写入文件或剪贴板。原有 **Copy**、**Save PNG…**、**Save .capart…**、**Edit**、**Pin** 快捷出口保留。点 **取消长截图** 会放弃未保存内容并退出。分段输出按段号分别保存，显示相邻段重叠提示与部分保存的已保存/未保存范围；各段从完整视口开始，相邻段可能重叠。
 
 [长截图](decisions/0012-bounded-stitch.md) 是 Phase A 之后新增的开发功能，适用于单屏静态文档。重复纹理、内容变化、反向滚动或跨度太大时可能停止。分段后请按编号保存，各段从完整视口开始，相邻段可能重叠。已保存的部分会保留。详见 [T10 Intel Mac 实测记录](development/acceptance.md#t10-macos-scrolling-capture)、[UX01 选区交互验证记录](development/acceptance.md#ux01-macos-selection-controls-quick-pin-and-scroll-precheck)、[UX02 菜单、工具栏和辅助功能验证记录](development/acceptance.md#ux02-macos-status-menu-adaptive-toolbar-localization-and-accessibility)与 [UX03 原位标注及连续截图验证记录](development/acceptance.md#ux03-macos-inline-annotation-and-continuous-capture)与 [UX04 标注工具验证记录](development/acceptance.md#ux04-macos-annotation-tools)。
 
@@ -21,6 +21,8 @@ UX02 使用原生 AppKit 整理已有状态栏菜单和选区动作，根据空�
 UX03 在选区内直接提供矩形、直线、箭头和画笔标注，支持对象选中、移动、端点与尺寸调整、删除、撤销重做及连续截图。首次落笔会固定裁剪并释放整屏引用，复制和保存复用 Rust 渲染器，失败时保留对象并可重试。详见[决策 0015](decisions/0015-macos-inline-annotation.md)。
 
 UX04 在原位标注和完整编辑器中新增文字、椭圆、序号、马赛克和荧光笔。文字支持中文输入、双击重编辑和系统字体回退，缺字会明确拒绝；覆盖度蒙版（`annotations-2` 的 `mask` 资源、内部 ABI 1.6）纳入资源预算和完整性校验，使重开、CLI 与分享像素一致。序号范围为 `1..=999`，超限拒绝且不回绕。马赛克仅作视觉遮挡，不能视为可靠脱敏。详见[决策 0016](decisions/0016-macos-annotation-tools.md)。[UX04.1 交互修复](development/acceptance.md#ux041-macos-annotation-interaction-fixes)在编辑失败或取消时撤销待执行输出，按对象类型初始化文字与序号输入框，两个画布共用同一 ANSI `1`–`9` 键码表，序号工具命中已有标记优先于新建并显示下一编号预告，统一完整编辑器选择，并区分提交成功与重绘失败。[UX04.2 渲染与蒙版修复](development/acceptance.md#ux042-macos-annotation-render-mask-consistency)统一马赛克预乘源块平均、图层 alpha 合成与裁剪一致性，在创建、重开、CLI 与独立读取中校验规范文字蒙版像素，允许尺寸匹配的文字共享蒙版，按当前层与撤销重做可达历史回收不可达蒙版，并验证五工具交叠像素一致与扁平分发隐私。
+
+UX06 增加长截图复核与完成流程：控制条显示纵向有界缩略条、当前视口、累计高度、分段数与相邻重叠提示，并在空间不足时使用紧凑布局；**完成…** 停止采样、按既有规则校验最后一帧、仅在有效时保留有界预览且不写入文件或剪贴板，等待用户明确选择输出或取消；保留原有快捷复制/保存出口，并显示分段编号、相邻重叠与部分保存范围。详见[决策 0018](decisions/0018-macos-scroll-review.md) 与 [UX06 验证记录](development/acceptance.md#ux06-macos-scroll-review-and-completion)。
 
 UX05 新增单一原生偏好设置窗口（简中/英文/跟随系统、外观、用户主动开启的登录启动、完成提示音与触控板反馈、可录制/清除/恢复默认的截图与贴图快捷键、放大镜/恢复选区/工具记忆与各工具默认样式、首选保存目录与文件名规则、显式剪贴板文字/图像贴图及有界候选列表、窗口候选框选与手框回落）。保持 CaptureArtifact 0.1、ABI 1.6、依赖、字体与权限边界不变；测试使用内存隔离偏好与模拟登录项控制器，不修改个人偏好、真实登录项或系统权限。详见[决策 0017](decisions/0017-macos-preferences-pins-window.md) 与 [UX05 验证记录](development/acceptance.md#ux05-macos-preferences-pins-and-window-candidates)。
 

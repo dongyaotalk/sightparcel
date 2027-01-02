@@ -338,6 +338,224 @@ func scrollCaptureTests() throws {
         precondition(pixels == doc.prefix(width * 140 * 4))
         try bridge.closePin(pin.pinId)
     }
+    // 7. UX06: regular vs compact control layout, strip viewport geometry, cumulative/segment text.
+    let compactScreen = CGRect(x: 0, y: 0, width: 800, height: 600)
+    let compactSelection = CGRect(x: 320, y: 180, width: 160, height: 240)
+    let compactLayout = ScrollControlPanel.layout(for: compactSelection, within: compactScreen)
+    precondition(compactLayout != nil && compactLayout!.compact)
+    let regularLayout = ScrollControlPanel.layout(for: selection, within: screen)
+    precondition(regularLayout != nil && !regularLayout!.compact)
+    precondition(ScrollControlPanel.placement(for: compactSelection, within: compactScreen, size: ScrollControlPanel.panelSize) == nil)
+    let compactSpec = try DesktopLayout.normalize([
+        DesktopLayout.RawScreen(
+            id: 11,
+            appKitFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            uprightWidth: 1600, uprightHeight: 1200, rotationDegrees: 0
+        )
+    ])[0]
+    let compactDisplay = Display(id: 11, size: compactSpec.nativePixels,
+                                 frame: compactSpec.appKitFrame, spec: compactSpec, totalDisplays: 1)
+    if case .ok(let compactTarget) = ScrollCapturePrecheck.validate(
+        selectionPixels: CGRect(x: 640, y: 360, width: 320, height: 480),
+        display: compactDisplay, usableFrame: compactDisplay.frame
+    ) {
+        precondition(compactTarget.appKitScreenRect == compactSelection)
+    } else {
+        preconditionFailure("Expected compact scroll precheck pass")
+    }
+
+    for lang in AppLanguage.allCases {
+        L10n.withLanguage(lang) {
+            var acted: ScrollOutputAction?
+            var cancelledCount = 0
+            guard let panel = ScrollControlPanel(
+                selectionScreenRect: compactSelection, screenFrame: compactScreen,
+                onAction: { acted = $0 }, onCancel: { cancelledCount += 1 }
+            ) else { preconditionFailure("compact control panel must fit") }
+            precondition(panel.isCompactLayout)
+            precondition(compactScreen.insetBy(dx: 8, dy: 8).contains(panel.frame))
+            precondition(!panel.frame.intersects(compactSelection))
+            precondition(!panel.reviewButton.isEnabled)
+            let sampleThumb = Data(repeating: 200, count: 64 * 48 * 4)
+            panel.update(frames: 6, width: 1280, height: 1960, segments: 0, assumed: false,
+                         totalHeight: 1960, viewportHeight: 960, minOverlapRows: 240)
+            panel.updatePreview(sampleThumb)
+            precondition(panel.totalSegmentsDisplayed == 1 && panel.cumulativeHeightDisplayed == 1960)
+            precondition(panel.viewportHeightDisplayed == 960 && panel.minOverlapDisplayed == 240)
+            precondition(panel.stripView.thumbnailData == sampleThumb)
+            let bounds = CGRect(x: 0, y: 0, width: 18, height: 38)
+            let band = panel.stripView.viewportBand(for: bounds)
+            precondition(band.minY == 1 && band.height > 3 && band.height < bounds.height * 0.75)
+            if lang == .zhHans {
+                precondition(panel.statusText.contains("1280×1960"))
+                precondition(panel.statusText.contains("视口 1280×960"))
+                precondition(panel.statusText.contains("放弃未保存"))
+                precondition(panel.cancelButtonTitle == "取消长截图")
+                precondition(panel.reviewButton.baseLabel == "完成…")
+            } else {
+                precondition(panel.statusText.contains("1280×1960"))
+                precondition(panel.statusText.contains("Viewport 1280×960"))
+                precondition(panel.statusText.lowercased().contains("unsaved"))
+                precondition(panel.cancelButtonTitle == "Cancel Scroll")
+                precondition(panel.reviewButton.baseLabel == "Complete…")
+            }
+            panel.update(frames: 9, width: 1280, height: 980, segments: 1, assumed: false,
+                         totalHeight: 2920, viewportHeight: 960, minOverlapRows: 240)
+            precondition(panel.totalSegmentsDisplayed == 2 && panel.cumulativeHeightDisplayed == 2920)
+            precondition(panel.stripView.completedSegments == 1)
+            if lang == .zhHans {
+                precondition(panel.statusText.contains("2 段"))
+                precondition(panel.statusText.contains("相邻重叠 ≥ 240 px"))
+            } else {
+                precondition(panel.statusText.contains("2 part(s)"))
+                precondition(panel.statusText.contains("Overlap ≥ 240 px"))
+            }
+            panel.setControlsEnabled(true, single: false)
+            precondition(panel.reviewButton.isEnabled)
+            panel.reviewButton.performClick(nil)
+            precondition(acted == .review)
+            panel.detach()
+            precondition(panel.stripView.thumbnailData == nil)
+        }
+    }
+
+    // 8. UX06: bounded review panel metadata, multi-part availability and preview release.
+    for lang in AppLanguage.allCases {
+        L10n.withLanguage(lang) {
+            let previewPixels = Data(repeating: 255, count: 40 * 60 * 4)
+            let singleInfo = ScrollReviewInfo(
+                totalSegments: 1, segmentIndex: 1, width: 1280, height: 1960,
+                totalHeight: 1960, viewportHeight: 960, minOverlapRows: 240,
+                assumedSRGB: false, confidenceBp: 9900
+            )
+            let singlePreview = ScrollReviewPreview(
+                sourceWidth: 1280, sourceHeight: 1960, width: 40, height: 60, rgba: previewPixels
+            )
+            var reviewAction: ScrollOutputAction?
+            var cancels = 0
+            guard let singlePanel = ScrollReviewPanel(
+                info: singleInfo, preview: singlePreview, selectionRect: selection,
+                anchor: CGRect(x: 100, y: 100, width: 120, height: 56), screenFrame: screen,
+                onAction: { reviewAction = $0 }, onCancel: { cancels += 1 }
+            ) else { preconditionFailure("review panel must fit") }
+            precondition(screen.insetBy(dx: 8, dy: 8).contains(singlePanel.frame))
+            precondition(singlePanel.frame.width <= ScrollReviewPanel.preferredWidth)
+            precondition(singlePanel.frame.height <= 500)
+            precondition(singlePanel.previewPixelSize == (try! PixelSize(40, 60)))
+            precondition(singlePanel.hasPreview && singlePanel.previewByteCount == previewPixels.count)
+            precondition(singlePanel.copyButton.isEnabled && singlePanel.editButton.isEnabled && singlePanel.pinButton.isEnabled)
+            precondition(singlePanel.overlapLabel.isHidden)
+            precondition(singlePanel.dimensionsLabel.stringValue.contains("1280 × 1960"))
+            precondition(singlePanel.viewportLabel.stringValue.contains("1280 × 960"))
+            precondition(singlePanel.segmentsLabel.stringValue.contains("1"))
+            singlePanel.savePngButton.performClick(nil)
+            precondition(reviewAction == .savePng)
+            singlePanel.detach()
+            precondition(!singlePanel.hasPreview && singlePanel.previewByteCount == 0)
+        }
+    }
+    L10n.withLanguage(.zhHans) {
+        let multiInfo = ScrollReviewInfo(
+            totalSegments: 2, segmentIndex: 1, width: 1280, height: 980,
+            totalHeight: 2920, viewportHeight: 960, minOverlapRows: 240,
+            assumedSRGB: true, confidenceBp: 9800
+        )
+        let preview = ScrollReviewPreview(
+            sourceWidth: 1280, sourceHeight: 980, width: 40, height: 40,
+            rgba: Data(repeating: 120, count: 40 * 40 * 4)
+        )
+        var action: ScrollOutputAction?
+        guard let panel = ScrollReviewPanel(
+            info: multiInfo, preview: preview, selectionRect: selection,
+            anchor: nil, screenFrame: screen, onAction: { action = $0 }, onCancel: {}
+        ) else { preconditionFailure("multi review panel must fit") }
+        precondition(!panel.copyButton.isEnabled && !panel.editButton.isEnabled && !panel.pinButton.isEnabled)
+        precondition(panel.savePngButton.isEnabled && panel.saveCapartButton.isEnabled)
+        precondition(!panel.overlapLabel.isHidden && panel.overlapLabel.stringValue.contains("240"))
+        precondition(panel.segmentsLabel.stringValue.contains("1 / 2"))
+        precondition(panel.noteLabel.stringValue.contains("多段"))
+        panel.saveCapartButton.performClick(nil)
+        precondition(action == .saveCapart)
+        panel.detach()
+    }
+
+    // 9. UX06: bounded Rust preview keeps the held segment ticket usable and releases ledger bytes.
+    do {
+        let t10 = try bridge.begin(20, epoch: 1)
+        try bridge.scrollStart(t10, width: width, height: viewH, color: .verifiedSrgb, minOverlapRows: 20)
+        for offset in [0, 40] {
+            _ = try bridge.scrollFeed(t10, rgba: sliceScrollFrame(doc, width: width, offsetY: offset, viewHeight: viewH),
+                                      width: width, height: viewH)
+        }
+        _ = try bridge.scrollFinish(t10)
+        try bridge.end(t10)
+        let t11 = try bridge.begin(21, epoch: 1)
+        let seg = try bridge.scrollPopSegment(t11)
+        let beforePreview = capture_budget_used()
+        var preview: ScrollReviewPreview? = try bridge.scrollPreview(
+            t11, width: seg.activeWidth, height: seg.activeHeight, maxWidth: 64, maxHeight: 64
+        )
+        precondition(preview!.width <= 64 && preview!.height <= 64)
+        precondition(preview!.sourceWidth == width && preview!.sourceHeight == seg.activeHeight)
+        precondition(preview!.rgba.count == preview!.width * preview!.height * 4)
+        precondition(capture_budget_used() > beforePreview)
+        let previewURL = tmpDir.appendingPathComponent("preview-then-save.png")
+        try bridge.prepare(t11)
+        try bridge.save(t11, to: previewURL)
+        try bridge.end(t11)
+        preview = nil
+        precondition(capture_budget_used() == 0)
+        precondition(FileManager.default.fileExists(atPath: previewURL.path))
+    }
+
+    // 10. UX06: failure reasons and status strings stay distinct and single-language.
+    for lang in AppLanguage.allCases {
+        L10n.withLanguage(lang) {
+            let reasons = [
+                L10n.ffiError(Int32(SP_STITCH_NO_OVERLAP)),
+                L10n.ffiError(Int32(SP_STITCH_REVERSE)),
+                L10n.ffiError(Int32(SP_STITCH_AMBIGUOUS)),
+                L10n.ffiError(Int32(SP_STITCH_LOW_CONFIDENCE)),
+                L10n.scrollLimitReached,
+            ]
+            precondition(Set(reasons).count == reasons.count)
+            let status = L10n.scrollProgressStatus(
+                frames: 6, width: 1280, height: 1960, segments: 1, assumed: false,
+                totalHeight: 2920, viewportHeight: 960, minOverlapRows: 240
+            )
+            if lang == .en {
+                precondition(reasons.allSatisfy { !$0.isEmpty })
+                precondition(status.contains("2920") && status.contains("2 part(s)")
+                             && status.contains("Overlap ≥ 240 px"))
+                precondition(L10n.scrollSaveMessage(isCapart: false, totalSegments: 2, minOverlapRows: 240)
+                    .contains("-part-1"))
+                precondition(L10n.scrollPartialSaveSummary(committed: 1, total: 2, reason: "x", minOverlapRows: 240)
+                    .contains("Saved parts 1–1") && L10n.scrollPartialSaveSummary(committed: 1, total: 2, reason: "x", minOverlapRows: 240).contains("Parts 2–2 not saved"))
+            } else {
+                precondition(status.contains("2920") && status.contains("2 段")
+                             && status.contains("相邻重叠 ≥ 240 px"))
+                precondition(L10n.scrollSaveMessage(isCapart: false, totalSegments: 2, minOverlapRows: 240)
+                    .contains("-part-1"))
+                precondition(L10n.scrollPartialSaveSummary(committed: 1, total: 2, reason: "x", minOverlapRows: 240)
+                    .contains("已保存第 1–1 段") && L10n.scrollPartialSaveSummary(committed: 1, total: 2, reason: "x", minOverlapRows: 240).contains("第 2–2 段未保存"))
+            }
+        }
+    }
+
+    do {
+        var thumb: Data? = try allocatedBytes(64 * 48 * 4)
+        let panel = ScrollControlPanel(
+            selectionScreenRect: selection, screenFrame: screen,
+            onAction: { _ in }, onCancel: {}
+        )!
+        panel.update(frames: 1, width: 64, height: 48, segments: 0, assumed: false)
+        panel.updatePreview(thumb!)
+        precondition(capture_budget_used() == 64 * 48 * 4)
+        panel.detach()
+        thumb = nil
+        precondition(capture_budget_used() == 0)
+    }
+
     precondition(capture_budget_used() == 0)
     print("Swift scroll border, control placement, stitch, segmentation, .capart and refusal checks passed")
 }

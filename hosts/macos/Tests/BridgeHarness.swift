@@ -481,6 +481,20 @@ final class DeviceProbe: NSObject {
             probe.startFixture()
             return
         }
+        if mode == "ux06-fixture" {
+            guard let worker, let nextTicket else {
+                record("ux06_setup_failed"); quit(); return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            let probe = ScrollProbe(
+                directory: directory, worker: worker, nextTicket: nextTicket,
+                sampleMemory: { [weak self] in self?.sample() },
+                sendReceiver: { _ in },
+                finish: { [weak self] _ in self?.quit() })
+            scrollProbe = probe
+            probe.startUX06Fixture()
+            return
+        }
         if mode == "scroll" || mode == "scroll-manual" {
             guard Permissions.allowed else { record("denied"); quit(); return }
             guard let worker, let nextTicket else {

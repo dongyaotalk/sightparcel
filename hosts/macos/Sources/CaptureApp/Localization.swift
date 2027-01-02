@@ -233,6 +233,10 @@ enum L10n {
         }
         return "Leave at least \(verticalPt) pt above/below (or \(horizontalPt) pt left/right) outside the selection for scroll controls, then retry S"
     }
+    static var scrollReviewButton: String { pick("完成…", "Complete…") }
+    static var scrollReviewTooltip: String {
+        pick("停止采样，用有界预览复核结果；此时不写入文件或剪贴板", "Stop sampling and review a bounded preview; nothing is written or copied yet")
+    }
     static var scrollActionSaveCapart: String { pick("保存 .capart…", "Save .capart…") }
     static var scrollCancelButton: String { pick("取消长截图", "Cancel Scroll") }
     static var scrollCancelTooltip: String {
@@ -244,15 +248,27 @@ enum L10n {
     static var scrollStartingStatus: String {
         pick("● 长截图 · 启动中…\n取消长截图会放弃未保存内容", "● Scroll · Starting…\nCancel discards unsaved content")
     }
-    static func scrollProgressStatus(frames: Int, width: Int, height: Int, segments: Int, assumed: Bool) -> String {
+    static func scrollProgressStatus(
+        frames: Int, width: Int, height: Int, segments: Int, assumed: Bool,
+        totalHeight: Int = 0, viewportHeight: Int = 0, minOverlapRows: Int = 0
+    ) -> String {
+        let cumulative = totalHeight > 0 ? totalHeight : height
+        let parts = max(1, segments + 1)
+        let viewport = viewportHeight > 0 ? viewportHeight : height
         if language == .zhHans {
-            let seg = segments > 0 ? " · +\(segments) 段" : ""
-            let tail = assumed ? "按 sRGB 假定" : "\(frames) 帧"
-            return "● 向下滚动 · \(width)×\(height)\n\(tail)\(seg) · 取消放弃未保存内容"
+            let line1 = "● 向下滚动 · \(width)×\(cumulative) px · \(parts) 段"
+            var line2 = segments > 0
+                ? "视口 \(width)×\(viewport) px · 相邻重叠 ≥ \(minOverlapRows) px"
+                : "视口 \(width)×\(viewport) px · \(frames) 帧"
+            if assumed { line2 += " · 按 sRGB 假定" }
+            return "\(line1)\n\(line2) · 取消放弃未保存内容"
         }
-        let seg = segments > 0 ? " · +\(segments) seg" : ""
-        let tail = assumed ? "Assuming sRGB" : "\(frames)f"
-        return "● Scroll down · \(width)×\(height)\n\(tail)\(seg) · Cancel discards unsaved content"
+        let line1 = "● Scroll down · \(width)×\(cumulative) px · \(parts) part(s)"
+        var line2 = segments > 0
+            ? "Viewport \(width)×\(viewport) px · Overlap ≥ \(minOverlapRows) px"
+            : "Viewport \(width)×\(viewport) px · \(frames) frame(s)"
+        if assumed { line2 += " · Assuming sRGB" }
+        return "\(line1)\n\(line2) · Cancel discards unsaved content"
     }
     static func scrollRunningSummary(frames: Int, width: Int, height: Int) -> String {
         language == .zhHans
@@ -260,43 +276,95 @@ enum L10n {
             : "Scrolling · \(frames) frames · \(width)×\(height) px"
     }
     static var scrollPreviewAccessibility: String { pick("长截图拼接预览", "Stitched scroll preview") }
+    static var scrollStripAccessibility: String { pick("长截图纵向预览条", "Vertical scroll capture preview strip") }
+    static func scrollStripAccessibilityValue(height: Int, segments: Int, viewport: Int, overlap: Int) -> String {
+        if language == .zhHans {
+            let overlapText = segments > 1 ? "，相邻重叠至少 \(overlap) px" : ""
+            return "累计高度 \(height) px，\(segments) 段，当前视口 \(viewport) px\(overlapText)"
+        }
+        let overlapText = segments > 1 ? ", adjacent overlap at least \(overlap) px" : ""
+        return "Cumulative height \(height) px, \(segments) part(s), current viewport \(viewport) px\(overlapText)"
+    }
+    static var scrollReviewTitle: String { pick("长截图完成，等待确认", "Scrolling capture ready to review") }
+    static func scrollReviewDimensions(_ width: Int, _ height: Int) -> String {
+        "\(width) × \(height) px"
+    }
+    static func scrollReviewTotalHeight(_ height: Int) -> String {
+        pick("累计高度 \(height) px（含分段重叠）", "Cumulative height \(height) px (includes part overlap)")
+    }
+    static func scrollReviewViewport(width: Int, height: Int) -> String {
+        pick("当前视口 \(width) × \(height) px（底部）", "Current viewport \(width) × \(height) px (bottom)")
+    }
+    static func scrollReviewSegments(current: Int, total: Int) -> String {
+        pick("第 \(current) / \(total) 段预览", "Previewing part \(current) of \(total)")
+    }
+    static func scrollReviewOverlap(_ rows: Int) -> String {
+        pick("相邻段重叠至少 \(rows) px", "Adjacent parts overlap by at least \(rows) px")
+    }
+    static var scrollReviewNoOutput: String {
+        pick("尚未写入文件或剪贴板。请明确选择输出方式或取消。", "Nothing has been written or copied yet. Choose an output or cancel.")
+    }
+    static var scrollReviewMultiOnlySave: String {
+        pick("多段结果需分别保存：已禁用复制、编辑和贴图。", "Multi-part results must be saved separately; Copy, Edit and Pin are disabled.")
+    }
+    static var scrollReviewSinglePartTitle: String {
+        pick("结果有效：可复制、保存、编辑或贴图。", "Valid result: copy, save, edit or pin when ready.")
+    }
+    static func scrollReviewStatus(width: Int, height: Int, segments: Int) -> String {
+        if language == .zhHans {
+            return "长截图复核 · \(width)×\(height) px · \(segments) 段 · 等待确认"
+        }
+        return "Scroll review · \(width)×\(height) px · \(segments) part(s) · awaiting choice"
+    }
+    static func scrollSavingPart(current: Int, total: Int) -> String {
+        pick("正在保存第 \(current) / \(total) 段…", "Saving part \(current) of \(total)…")
+    }
     static var scrollUnavailable: String { pick("长截图不可用", "Scrolling capture unavailable") }
     static var scrollStoppedNoOutput: String { pick("已停止，未生成输出", "Stopped without output") }
-    static var scrollLimitReached: String { pick("已达到长截图采样上限", "Scroll limit reached") }
+    static var scrollLimitReached: String { pick("已达到长截图采样上限，未保留不完整结果", "Scroll capture limit reached; no incomplete result was kept") }
     static var scrollDisplayChanged: String { pick("显示器配置已变化", "Display changed") }
     static var scrollFinalizing: String { pick("正在完成长截图拼接…", "Finalizing scrolling capture…") }
     static var scrollNoSegment: String { pick("没有可保存的拼接分段", "No stitched segment") }
     static var scrollSplitUseSave: String { pick("多段结果请使用保存 PNG 或保存 .capart", "Use Save PNG or Save .capart for multi-segment captures") }
     static var scrollCopiedPng: String { pick("已复制长截图 PNG", "Copied stitched PNG") }
     static func scrollSavedSegments(_ count: Int) -> String {
-        language == .zhHans ? "已保存 \(count) 个拼接分段" : "Saved \(count) stitched segment(s)"
+        if language == .zhHans {
+            return count == 1 ? "已保存长截图分段" : "已保存 \(count) 个分段（第 1–\(count) 段）"
+        }
+        return count == 1 ? "Saved stitched part" : "Saved \(count) parts (parts 1–\(count))"
     }
-    static func scrollPartialSaveSummary(committed: Int, total: Int, reason: String) -> String {
+    static func scrollPartialSaveSummary(committed: Int, total: Int, reason: String, minOverlapRows: Int = 0) -> String {
+        let overlap = total > 1 && minOverlapRows > 0
+            ? (language == .zhHans ? " 相邻段重叠至少 \(minOverlapRows) px。" : " Adjacent parts overlap by at least \(minOverlapRows) px.")
+            : ""
         if language == .zhHans {
             let saved = committed == 0 ? "未保存任何分段" : "已保存第 1–\(committed) 段"
-            return "\(saved)。第 \(committed + 1)–\(total) 段未保存。\(reason)"
+            return "\(saved)。第 \(committed + 1)–\(total) 段未保存。\(overlap)\(reason)"
         }
-        let saved = committed == 0 ? "None saved" : "Saved parts 1–\(committed)"
-        return "\(saved). Parts \(committed + 1)–\(total) not saved. \(reason)"
+        let saved = committed == 0 ? "No parts saved" : "Saved parts 1–\(committed)"
+        return "\(saved). Parts \(committed + 1)–\(total) not saved.\(overlap) \(reason)"
     }
-    static func scrollSaveMessage(isCapart: Bool, totalSegments: Int) -> String {
+    static func scrollSaveMessage(isCapart: Bool, totalSegments: Int, minOverlapRows: Int = 0) -> String {
+        let overlap = totalSegments > 1 && minOverlapRows > 0
+            ? (language == .zhHans ? "，相邻段重叠至少 \(minOverlapRows) px" : ", with adjacent parts overlapping by at least \(minOverlapRows) px")
+            : ""
         if language == .zhHans {
             if isCapart {
                 return totalSegments > 1
-                    ? "请选择新的基础名称，共 \(totalSegments) 个分段将分别写入独立 .capart 目录。"
+                    ? "请选择新的基础名称，共 \(totalSegments) 个分段将按 -part-1、-part-2… 写入独立 .capart 目录\(overlap)。"
                     : "请在本地文件夹中选择新的 .capart 目录名称。"
             }
             return totalSegments > 1
-                ? "请选择新的基础名称，共 \(totalSegments) 个分段将分别保存为独立 PNG 文件。"
+                ? "请选择新的基础名称，共 \(totalSegments) 个分段将按 -part-1、-part-2… 保存为独立 PNG 文件\(overlap)。"
                 : "请在本地文件夹中选择新的 PNG 文件名，不会覆盖已有文件。"
         }
         if isCapart {
             return totalSegments > 1
-                ? "Choose a new base name. \(totalSegments) segments will be written as separate .capart folders."
+                ? "Choose a new base name. \(totalSegments) parts will be written as separate -part-1, -part-2… .capart folders\(overlap)."
                 : "Choose a new .capart folder name in a local directory."
         }
         return totalSegments > 1
-            ? "Choose a new base name. \(totalSegments) segments will be written as separate PNG files."
+            ? "Choose a new base name. \(totalSegments) parts will be saved as separate -part-1, -part-2… PNG files\(overlap)."
             : "Choose a new PNG name in a local directory. Existing files will not be replaced."
     }
     static var scrollLeaveMarginError: String {
@@ -489,10 +557,10 @@ enum L10n {
         case SP_COLOR: return pick("精确 HEX/RGB 取色需要不透明且经验证或转换的 sRGB 像素。", "Exact HEX/RGB sampling requires an opaque, verified sRGB or converted SDR pixel.")
         case SP_RESAMPLE: return pick("混合缩放显示器需要显式启用最近邻重采样。", "Mixed-scale displays require explicit nearest-neighbor resampling.")
         case SP_TIMING: return pick("跨屏时间戳无法证明同步快照，请在单块显示器内框选。", "Cross-display timestamps could not prove a synchronized snapshot. Select within one display.")
-        case SP_STITCH_NO_OVERLAP: return pick("长截图已停止：未找到有效纵向重叠区域，请放慢滚动速度。", "Scrolling stopped: no valid vertical overlap found (scroll more slowly).")
-        case SP_STITCH_AMBIGUOUS: return pick("长截图已停止：重复纹理导致重叠偏移不唯一。", "Scrolling stopped: repeated pattern produced ambiguous overlap.")
-        case SP_STITCH_REVERSE: return pick("长截图已停止：暂不支持向上回滚，请仅向下滚动。", "Scrolling stopped: upward scrolling is unsupported; scroll downward only.")
-        case SP_STITCH_LOW_CONFIDENCE: return pick("长截图已停止：重叠区像素变化过大（检测到动画或撕裂）。", "Scrolling stopped: overlap pixels changed (animation or tearing detected).")
+        case SP_STITCH_NO_OVERLAP: return pick("长截图已停止：未找到有效纵向重叠（滚动过快或跨度过大），请放慢滚动速度。", "Scrolling stopped: no valid vertical overlap (scrolled too fast or too far). Scroll more slowly.")
+        case SP_STITCH_AMBIGUOUS: return pick("长截图已停止：重复纹理导致重叠偏移不唯一。", "Scrolling stopped: repeated texture produced ambiguous overlap.")
+        case SP_STITCH_REVERSE: return pick("长截图已停止：暂不支持向上回滚，请仅向下滚动。", "Scrolling stopped: reverse scrolling is unsupported; scroll downward only.")
+        case SP_STITCH_LOW_CONFIDENCE: return pick("长截图已停止：重叠区像素发生变化（内容变化、动画或撕裂）。", "Scrolling stopped: overlap content changed (content change, animation or tearing).")
         case SP_STITCH_FLAT: return pick("长截图已停止：选区缺少足够特征行，无法确认位移。", "Scrolling stopped: region lacks enough distinct rows to verify offset.")
         default:
             return language == .zhHans
