@@ -252,10 +252,11 @@ fn ux04_ellipse_highlight_mosaic_step_and_text_render_and_clip() {
     assert_ne!(out2.sample(3, 3).unwrap(), center);
 
     // Mosaic averages aligned 2px blocks and preserves pixels outside the box.
-    let mosaic = ink(AnnotationGeometry::Mosaic {
+    let mut mosaic = ink(AnnotationGeometry::Mosaic {
         rect: rect16(0, 0, 4, 4),
         block_size_px: 2,
     });
+    mosaic.color = [255, 255, 255, 255];
     let out = paint(&src, std::slice::from_ref(&mosaic), crop, 64);
     let a0 = out.sample(0, 0).unwrap();
     assert_eq!(out.sample(1, 1).unwrap(), a0, "2px block is uniform");
@@ -355,6 +356,222 @@ fn ux04_ellipse_highlight_mosaic_step_and_text_render_and_clip() {
             font_size_16: 320,
             mask_resource_id: "missing".into()
         })],
+        &masks,
+        &c,
+        RenderOptions::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn ux042_mosaic_premultiplied_layer_alpha_crop_and_overlap_contract() {
+    let c = Cancellation::default();
+    let b = Budget::default();
+    let bounds = Rect::new(0, 0, 4, 4).unwrap();
+    let mut rgba = vec![0u8; 4 * 4 * 4];
+    // 2x2 opaque red, blue, green, black block anchored at (0,0).
+    for (x, y, px) in [
+        (0, 0, [255u8, 0, 0, 255]),
+        (1, 0, [0, 0, 255, 255]),
+        (0, 1, [0, 255, 0, 255]),
+        (1, 1, [0, 0, 0, 255]),
+    ] {
+        let i = (y * 4 + x) * 4;
+        rgba[i..i + 4].copy_from_slice(&px);
+    }
+    // Top-right pixels give the partial block below a distinct weighted average.
+    for (x, y, px) in [(2, 0, [100u8, 50, 200, 255]), (2, 1, [50u8, 100, 200, 255])] {
+        let i = (y * 4 + x) * 4;
+        rgba[i..i + 4].copy_from_slice(&px);
+    }
+    // Keep the rest of the source distinct so outside/crop checks are meaningful.
+    for y in 2..4 {
+        for x in 0..4 {
+            let i = (y * 4 + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[
+                10 + x as u8 * 20,
+                30 + y as u8 * 30,
+                50 + (x + y) as u8 * 10,
+                255,
+            ]);
+        }
+    }
+    let src = Pixels::from_rgba(&b, bounds, 16, &rgba, &c).unwrap();
+    let rect = SubPixelRect {
+        x_16: 0,
+        y_16: 0,
+        width_16: 32,
+        height_16: 32,
+    };
+    let make = |alpha: u8, id: &str| {
+        let mut a = ink(AnnotationGeometry::Mosaic {
+            rect,
+            block_size_px: 2,
+        });
+        a.id = id.into();
+        a.color = if alpha == 0 {
+            [0, 0, 0, 0]
+        } else {
+            [12, 34, 56, alpha]
+        };
+        a
+    };
+    let blend_over = |src: [u8; 4], dst: [u8; 4]| -> [u8; 4] {
+        let a = u32::from(src[3]);
+        let b = u32::from(dst[3]);
+        let fg = a * 255;
+        let bg = b * (255 - a);
+        let den = fg + bg;
+        if den == 0 {
+            return [0, 0, 0, 0];
+        }
+        [
+            ((u32::from(src[0]) * fg + u32::from(dst[0]) * bg + den / 2) / den) as u8,
+            ((u32::from(src[1]) * fg + u32::from(dst[1]) * bg + den / 2) / den) as u8,
+            ((u32::from(src[2]) * fg + u32::from(dst[2]) * bg + den / 2) / den) as u8,
+            ((den + 127) / 255) as u8,
+        ]
+    };
+
+    // Layer alpha 0 preserves every original pixel exactly.
+    let out0 = paint(&src, &[make(0, "m0")], bounds, 64);
+    assert_eq!(out0.bytes(), &rgba[..]);
+    // Layer alpha 255 produces the rounded average [64,64,64,255] for the block and leaves outside untouched.
+    let out255 = paint(&src, &[make(255, "m255")], bounds, 64);
+    for y in 0..2 {
+        for x in 0..2 {
+            assert_eq!(out255.sample(x, y).unwrap(), [64, 64, 64, 255]);
+        }
+    }
+    assert_eq!(out255.sample(2, 0).unwrap(), src.sample(2, 0).unwrap());
+    assert_eq!(out255.sample(0, 2).unwrap(), src.sample(0, 2).unwrap());
+    // Layer alpha 128: average alpha 255 scaled to 128, then straight-alpha over each source pixel.
+    let out128 = paint(&src, &[make(128, "m128")], bounds, 64);
+    let avg128 = [64u8, 64, 64, 128];
+    for y in 0..2 {
+        for x in 0..2 {
+            let original = src.sample(x, y).unwrap();
+            assert_eq!(
+                out128.sample(x, y).unwrap(),
+                blend_over(avg128, original),
+                "alpha 128 blends the block average over the original pixel at ({x},{y})"
+            );
+        }
+    }
+    // An offset crop that slices a block must equal the full render cropped afterward.
+    let offset_crop = Rect::new(1, 0, 3, 4).unwrap();
+    let clipped = paint(&src, &[make(255, "m255c")], offset_crop, 64);
+    for y in 0..4 {
+        for x in 0..3 {
+            assert_eq!(
+                clipped.sample(x + 1, y).unwrap(),
+                out255.sample(x + 1, y).unwrap()
+            );
+        }
+    }
+
+    // Transparent source: premultiplied weighted average and source alpha rounding.
+    let mut transparent = vec![0u8; 8];
+    transparent[0..4].copy_from_slice(&[200, 100, 50, 128]);
+    transparent[4..8].copy_from_slice(&[0, 0, 0, 0]);
+    let tsrc = Pixels::from_rgba(&b, Rect::new(0, 0, 2, 1).unwrap(), 8, &transparent, &c).unwrap();
+    let trect = SubPixelRect {
+        x_16: 0,
+        y_16: 0,
+        width_16: 32,
+        height_16: 16,
+    };
+    let mut tm = ink(AnnotationGeometry::Mosaic {
+        rect: trect,
+        block_size_px: 2,
+    });
+    tm.color = [1, 2, 3, 255];
+    let tout = paint(&tsrc, &[tm], tsrc.bounds(), 64);
+    // count=2, sa=128 -> avg alpha=(128+1)/2=64; weighted RGB stays (200,100,50).
+    // Layer alpha 255 keeps ink alpha 64; white? no, block RGB is source average.
+    let avg_ink = [200u8, 100, 50, 64];
+    assert_eq!(
+        tout.sample(0, 0).unwrap(),
+        blend_over(avg_ink, [200, 100, 50, 128])
+    );
+    assert_eq!(
+        tout.sample(1, 0).unwrap(),
+        blend_over(avg_ink, [0, 0, 0, 0])
+    );
+
+    // Non-multiple box width leaves a 1x2 partial edge block; it averages only pixels inside the box.
+    let partial = SubPixelRect {
+        x_16: 0,
+        y_16: 0,
+        width_16: 48,
+        height_16: 32,
+    };
+    let mut pm = ink(AnnotationGeometry::Mosaic {
+        rect: partial,
+        block_size_px: 2,
+    });
+    pm.color = [9, 9, 9, 255];
+    let pout = paint(&src, &[pm], bounds, 64);
+    assert_eq!(pout.sample(0, 0).unwrap(), [64, 64, 64, 255]);
+    assert_eq!(pout.sample(2, 0).unwrap(), [75, 75, 200, 255]);
+    assert_eq!(pout.sample(2, 1).unwrap(), [75, 75, 200, 255]);
+    assert_eq!(pout.sample(3, 0).unwrap(), src.sample(3, 0).unwrap());
+    assert_eq!(pout.sample(0, 2).unwrap(), src.sample(0, 2).unwrap());
+
+    // Overlap: a prior opaque fill is under the mosaic, and two translucent mosaics compose in order.
+    let mut under = ink(AnnotationGeometry::Rect(SubPixelRect {
+        x_16: 0,
+        y_16: 0,
+        width_16: 32,
+        height_16: 32,
+    }));
+    under.id = "under".into();
+    under.fill = Some([250, 10, 20, 255]);
+    under.color = [0, 0, 0, 0];
+    under.stroke_width_16 = 16;
+    let mut top = make(128, "top");
+    top.order = 1;
+    let over = paint(&src, &[under, top], bounds, 64);
+    let expected_over = blend_over(avg128, [250, 10, 20, 255]);
+    assert_eq!(over.sample(0, 0).unwrap(), expected_over);
+    let mut m2 = make(128, "m2");
+    m2.order = 1;
+    let layered = paint(&src, &[make(128, "m1"), m2], bounds, 64);
+    let once = blend_over(avg128, src.sample(0, 0).unwrap());
+    assert_eq!(layered.sample(0, 0).unwrap(), blend_over(avg128, once));
+}
+
+#[test]
+fn ux042_masks_with_invalid_nonzero_rgb_are_rejected() {
+    let c = Cancellation::default();
+    let b = Budget::default();
+    let src = Pixels::from_rgba(&b, Rect::new(0, 0, 2, 2).unwrap(), 8, &[10; 16], &c).unwrap();
+    let bad = Pixels::from_rgba(
+        &b,
+        Rect::new(0, 0, 2, 2).unwrap(),
+        8,
+        &[34, 56, 78, 180, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0],
+        &c,
+    )
+    .unwrap();
+    let mut masks = std::collections::BTreeMap::new();
+    masks.insert("bad".into(), bad);
+    let mut text = ink(AnnotationGeometry::Text {
+        rect: SubPixelRect {
+            x_16: 0,
+            y_16: 0,
+            width_16: 32,
+            height_16: 32,
+        },
+        text: "x".into(),
+        font_size_16: 320,
+        mask_resource_id: "bad".into(),
+    });
+    text.id = "t".into();
+    assert!(render_with_masks(
+        &src,
+        src.bounds(),
+        &[text],
         &masks,
         &c,
         RenderOptions::default()

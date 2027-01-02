@@ -32,10 +32,10 @@ pub use stitch::{
 };
 
 pub use annotation::{
-    next_step_number, validate_annotations, validate_masks, Annotation, AnnotationGeometry, Cap,
-    Editor, Join, SubPixelPoint, SubPixelRect, MAX_FONT_SIZE_16, MAX_MASK_PIXELS, MAX_MASK_SIDE,
-    MAX_MOSAIC_BLOCK_PX, MAX_STEP_NUMBER, MAX_TEXT_BYTES, MAX_TEXT_SCALARS, MIN_FONT_SIZE_16,
-    MIN_MOSAIC_BLOCK_PX,
+    next_step_number, validate_annotations, validate_mask_pixels, validate_masks, Annotation,
+    AnnotationGeometry, Cap, Editor, Join, SubPixelPoint, SubPixelRect, MAX_FONT_SIZE_16,
+    MAX_MASK_PIXELS, MAX_MASK_SIDE, MAX_MOSAIC_BLOCK_PX, MAX_STEP_NUMBER, MAX_TEXT_BYTES,
+    MAX_TEXT_SCALARS, MIN_FONT_SIZE_16, MIN_MOSAIC_BLOCK_PX,
 };
 pub use coverage::{estimate_work, render, render_with_masks};
 pub use work::{RenderOptions, Work};

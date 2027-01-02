@@ -103,7 +103,34 @@ func editorTests() throws {
     worker.shutdown { error in precondition(error == nil); done.signal() }
     precondition(done.wait(timeout: .now()+5) == .success && capture_budget_used() == 0)
     print("Swift editor, 16 worker wakeups, cancellation, stale callback, reopen and release passed")
+    try textMaskPixelContract()
     try editorWindowInteractionTests()
+}
+
+// UX04.2: host-created coverage masks must already be canonical straight RGBA:
+// RGB is zero at alpha zero and white (255) wherever alpha is nonzero.
+private func textMaskPixelContract() throws {
+    let result = try TextMask.make(text: "你好 UX04.2 A", fontSize: 20)
+    precondition(result.width > 0 && result.height > 0)
+    precondition(result.data.count == result.width * result.height * 4)
+    var opaque = 0
+    var clear = 0
+    result.data.withUnsafeBytes { raw in
+        let bytes = raw.bindMemory(to: UInt8.self)
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            let a = bytes[i + 3]
+            let rgb = (bytes[i], bytes[i + 1], bytes[i + 2])
+            if a == 0 {
+                precondition(rgb == (0, 0, 0), "transparent mask pixels must clear RGB")
+                clear += 1
+            } else {
+                precondition(rgb == (255, 255, 255), "nonzero-alpha mask pixels must be white")
+                opaque += 1
+            }
+        }
+    }
+    precondition(opaque > 0 && clear > 0)
+    precondition(!TextMask.fontName(size: 20).isEmpty)
 }
 
 private func editorSpin(_ timeout: TimeInterval = 10, _ condition: @escaping () -> Bool) -> Bool {

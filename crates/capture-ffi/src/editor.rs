@@ -605,28 +605,49 @@ impl Document {
             Default::default(),
         )
         .map_err(core_error)?;
-        if let Some((id, pixels)) = new_mask {
-            self.editor.insert_mask(id, pixels).map_err(core_error)?;
-        }
+        // Reject cancellation before installing a new mask so a cancelled
+        // request cannot leave an orphan resource on the ledger.
         let mode = t.mode.lock().map_err(|_| PANIC)?;
         if *mode != Mode::Preparing {
             return Err(CANCELLED);
         }
         drop(mode);
-        if append {
-            self.editor.push(item).map_err(core_error)
-        } else {
-            self.editor.replace(index, item).map_err(core_error)
+        if let Some((id, pixels)) = new_mask {
+            self.editor.insert_mask(id, pixels).map_err(core_error)?;
         }
+        let result = if append {
+            self.editor.push(item)
+        } else {
+            self.editor.replace(index, item)
+        };
+        if result.is_err() {
+            // The transaction did not become current or reachable history.
+            self.editor.prune_masks();
+        }
+        result.map_err(core_error)
     }
 
     fn write(&self, a: &mut Action, t: &CaptureToken, share: bool, dest: &Path) -> Call {
         let _charge = layer_storage(self.editor.annotations())?;
         let id = fresh()?;
+        // Editable files retain only masks referenced by current layers. Masks
+        // kept solely for undo/redo stay in memory and are never serialized.
+        let current_masks: std::collections::BTreeSet<&str> = self
+            .editor
+            .annotations()
+            .iter()
+            .filter_map(|a| match &a.geometry {
+                Shape::Text {
+                    mask_resource_id, ..
+                } => Some(mask_resource_id.as_str()),
+                _ => None,
+            })
+            .collect();
         let mask_specs: Vec<MaskResourceSpec<'_>> = self
             .editor
             .masks()
             .iter()
+            .filter(|(id, _)| current_masks.contains(id.as_str()))
             .map(|(id, pixels)| MaskResourceSpec {
                 id: id.clone(),
                 pixels,

@@ -303,7 +303,12 @@ fn ux04_masks_survive_edit_history_and_text_renders() {
     );
     text.color = [255, 0, 0, 255];
     text.fill = None;
-    let mut ed = Editor::open_with_masks(src, vec![], masks).unwrap();
+    let mut ed = Editor::open(src, vec![]).unwrap();
+    ed.insert_mask(
+        "mask-text".into(),
+        Pixels::from_rgba(&b, Rect::new(0, 0, 2, 2).unwrap(), 8, &mask_rgba, &c).unwrap(),
+    )
+    .unwrap();
     ed.insert_mask(
         "mask-extra".into(),
         Pixels::from_rgba(
@@ -387,18 +392,290 @@ fn ux04_masks_survive_edit_history_and_text_renders() {
             mask_resource_id: "mask-text".into(),
         },
     );
-    let mut ed2 = Editor::open_with_masks(
+    let mut ed2 = Editor::open(
         Pixels::from_rgba(&b, frame, 32, &[10; 1024], &c).unwrap(),
         vec![],
-        {
-            let mut m = BTreeMap::new();
-            m.insert(
-                "mask-text".into(),
-                Pixels::from_rgba(&b, Rect::new(0, 0, 2, 2).unwrap(), 8, &mask_rgba, &c).unwrap(),
-            );
-            m
-        },
+    )
+    .unwrap();
+    ed2.insert_mask(
+        "mask-text".into(),
+        Pixels::from_rgba(&b, Rect::new(0, 0, 2, 2).unwrap(), 8, &mask_rgba, &c).unwrap(),
     )
     .unwrap();
     assert!(ed2.push(bad).is_err());
+}
+
+#[test]
+fn ux042_unreachable_masks_are_reclaimed_and_cache_remains_reachable() {
+    let c = Cancellation::default();
+    let b = Budget::default();
+    let frame = Rect::new(0, 0, 4, 4).unwrap();
+    let src = Pixels::from_rgba(&b, frame, 16, &[20; 4 * 4 * 4], &c).unwrap();
+    let mut ed = Editor::open(src, vec![]).unwrap();
+    let mut text = geo(
+        "t",
+        AnnotationGeometry::Text {
+            rect: box16(0, 0, 1, 1),
+            text: "a".into(),
+            font_size_16: 320,
+            mask_resource_id: "m0".into(),
+        },
+    );
+    text.color = [255, 0, 0, 255];
+    for i in 0..300 {
+        let id = format!("m{i}");
+        ed.insert_mask(
+            id.clone(),
+            Pixels::from_rgba(
+                &b,
+                Rect::new(0, 0, 1, 1).unwrap(),
+                4,
+                &[255, 255, 255, 255],
+                &c,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        text.geometry = AnnotationGeometry::Text {
+            rect: box16(0, 0, 1, 1),
+            text: "a".into(),
+            font_size_16: 320,
+            mask_resource_id: id,
+        };
+        if i == 0 {
+            ed.push(text.clone()).unwrap();
+        } else {
+            ed.replace(0, text.clone()).unwrap();
+        }
+    }
+    // Current snapshot plus 256 journal states (including redo) remain reachable.
+    assert!(
+        ed.masks().len() <= 257,
+        "history is bounded by 256 edits plus current"
+    );
+    assert_eq!(ed.masks().len(), 257);
+    let before_undo = ed.masks().len();
+    for _ in 0..256 {
+        ed.undo().unwrap();
+    }
+    assert_eq!(
+        ed.masks().len(),
+        before_undo,
+        "undo/redo still reachable masks are retained"
+    );
+    assert!(matches!(
+        &ed.annotations()[0].geometry,
+        AnnotationGeometry::Text { mask_resource_id, .. } if mask_resource_id == "m43"
+    ));
+    assert_eq!(
+        ed.render(ed.version(), frame, &c)
+            .unwrap()
+            .sample(0, 0)
+            .unwrap(),
+        [255, 0, 0, 255]
+    );
+    // New branch after undo drops the redo tail and releases all history-only masks.
+    text.geometry = AnnotationGeometry::Text {
+        rect: box16(0, 0, 1, 1),
+        text: "a".into(),
+        font_size_16: 320,
+        mask_resource_id: "m300".into(),
+    };
+    ed.insert_mask(
+        "m300".into(),
+        Pixels::from_rgba(
+            &b,
+            Rect::new(0, 0, 1, 1).unwrap(),
+            4,
+            &[255, 255, 255, 255],
+            &c,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    ed.replace(0, text.clone()).unwrap();
+    assert_eq!(
+        ed.masks().len(),
+        2,
+        "only the pre-branch snapshot and current mask survive"
+    );
+    assert!(ed.mask("m43").is_some() && ed.mask("m300").is_some());
+    assert!(ed.mask("m0").is_none() && ed.mask("m44").is_none());
+    assert_eq!(
+        ed.render(ed.version(), frame, &c)
+            .unwrap()
+            .sample(0, 0)
+            .unwrap(),
+        [255, 0, 0, 255]
+    );
+    ed.undo().unwrap();
+    assert!(matches!(
+        &ed.annotations()[0].geometry,
+        AnnotationGeometry::Text { mask_resource_id, .. } if mask_resource_id == "m43"
+    ));
+    ed.redo().unwrap();
+    assert!(matches!(
+        &ed.annotations()[0].geometry,
+        AnnotationGeometry::Text { mask_resource_id, .. } if mask_resource_id == "m300"
+    ));
+    // A failed replacement must not change masks, cursor or version.
+    let v = ed.version();
+    let mut bad = text.clone();
+    bad.geometry = AnnotationGeometry::Text {
+        rect: box16(0, 0, 2, 2),
+        text: "a".into(),
+        font_size_16: 320,
+        mask_resource_id: "m300".into(),
+    };
+    assert!(ed.replace(0, bad).is_err());
+    assert_eq!(ed.version(), v);
+    assert_eq!(ed.masks().len(), 2);
+    // An orphan inserted mask is released when explicitly pruned (and by FFI failure paths).
+    ed.insert_mask(
+        "orphan".into(),
+        Pixels::from_rgba(
+            &b,
+            Rect::new(0, 0, 1, 1).unwrap(),
+            4,
+            &[255, 255, 255, 255],
+            &c,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    ed.prune_masks();
+    assert!(ed.mask("orphan").is_none());
+    assert_eq!(ed.masks().len(), 2);
+    drop(ed);
+    assert_eq!(
+        b.used(),
+        0,
+        "closing the editor releases all mask and source reservations"
+    );
+}
+
+#[test]
+fn ux042_shared_masks_render_and_orphan_or_invalid_masks_are_rejected() {
+    let c = Cancellation::default();
+    let b = Budget::default();
+    let frame = Rect::new(0, 0, 4, 4).unwrap();
+    let src = Pixels::from_rgba(&b, frame, 16, &[20, 30, 40, 255].repeat(16), &c).unwrap();
+    let mask = Pixels::from_rgba(
+        &b,
+        Rect::new(0, 0, 1, 1).unwrap(),
+        4,
+        &[255, 255, 255, 255],
+        &c,
+    )
+    .unwrap();
+    let mut masks = BTreeMap::new();
+    masks.insert("shared".into(), mask);
+    let mut t1 = geo(
+        "t1",
+        AnnotationGeometry::Text {
+            rect: box16(0, 0, 1, 1),
+            text: "A".into(),
+            font_size_16: 320,
+            mask_resource_id: "shared".into(),
+        },
+    );
+    t1.color = [255, 0, 0, 255];
+    let mut t2 = t1.clone();
+    t2.id = "t2".into();
+    t2.order = 1;
+    t2.geometry = AnnotationGeometry::Text {
+        rect: box16(1, 0, 1, 1),
+        text: "B".into(),
+        font_size_16: 320,
+        mask_resource_id: "shared".into(),
+    };
+    t2.color = [0, 255, 0, 255];
+    let mut ed = Editor::open_with_masks(
+        Pixels::from_rgba(&b, frame, 16, &[20, 30, 40, 255].repeat(16), &c).unwrap(),
+        vec![t1, t2],
+        masks,
+    )
+    .unwrap();
+    let rendered = ed.render(ed.version(), frame, &c).unwrap();
+    assert_eq!(rendered.sample(0, 0).unwrap(), [255, 0, 0, 255]);
+    assert_eq!(rendered.sample(1, 0).unwrap(), [0, 255, 0, 255]);
+    // Deleting one referencing layer keeps the shared mask for the remaining layer and undo.
+    ed.remove(0).unwrap();
+    assert!(ed.mask("shared").is_some());
+    let after_delete = ed.render(ed.version(), frame, &c).unwrap();
+    assert_eq!(after_delete.sample(0, 0).unwrap(), [20, 30, 40, 255]);
+    assert_eq!(after_delete.sample(1, 0).unwrap(), [0, 255, 0, 255]);
+    ed.undo().unwrap();
+    assert_eq!(
+        ed.render(ed.version(), frame, &c).unwrap().bytes(),
+        rendered.bytes()
+    );
+    // Orphan masks passed at open are rejected.
+    let orphan = Pixels::from_rgba(
+        &b,
+        Rect::new(0, 0, 1, 1).unwrap(),
+        4,
+        &[255, 255, 255, 255],
+        &c,
+    )
+    .unwrap();
+    let mut orphans = BTreeMap::new();
+    orphans.insert("orphan".into(), orphan);
+    assert!(Editor::open_with_masks(
+        Pixels::from_rgba(&b, frame, 16, &[10; 64], &c).unwrap(),
+        vec![],
+        orphans
+    )
+    .is_err());
+    // Invalid nonzero-alpha RGB masks are rejected by insertion and rendering.
+    let mut bad_editor = Editor::open(
+        Pixels::from_rgba(&b, frame, 16, &[10; 64], &c).unwrap(),
+        vec![],
+    )
+    .unwrap();
+    assert!(bad_editor
+        .insert_mask(
+            "bad".into(),
+            Pixels::from_rgba(
+                &b,
+                Rect::new(0, 0, 1, 1).unwrap(),
+                4,
+                &[34, 56, 78, 180],
+                &c
+            )
+            .unwrap()
+        )
+        .is_err());
+    let mut bad_masks = BTreeMap::new();
+    bad_masks.insert(
+        "bad".into(),
+        Pixels::from_rgba(
+            &b,
+            Rect::new(0, 0, 1, 1).unwrap(),
+            4,
+            &[34, 56, 78, 180],
+            &c,
+        )
+        .unwrap(),
+    );
+    let bad_text = geo(
+        "bad-text",
+        AnnotationGeometry::Text {
+            rect: box16(0, 0, 1, 1),
+            text: "x".into(),
+            font_size_16: 320,
+            mask_resource_id: "bad".into(),
+        },
+    );
+    assert!(render_with_masks(
+        &src,
+        frame,
+        &[bad_text],
+        &bad_masks,
+        &c,
+        RenderOptions::default()
+    )
+    .is_err());
+    drop((ed, bad_editor, src, bad_masks, rendered, after_delete));
+    assert_eq!(b.used(), 0);
 }

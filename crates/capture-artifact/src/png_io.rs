@@ -61,6 +61,7 @@ pub(crate) fn verify_png_resource(
     budget: &sightparcel_core::Budget,
     cancel: &Cancellation,
     coverage: Option<&crate::composite::Coverage>,
+    mask: bool,
 ) -> Result<(u32, u32), Error> {
     let bounds = parse_strict_chunks(bytes, cancel)?;
     let row_bytes = (bounds.width() as usize)
@@ -96,8 +97,14 @@ pub(crate) fn verify_png_resource(
             coverage.check(y, row.data())?;
         }
         for rgba in row.data().as_chunks::<4>().0 {
-            if rgba[3] == 0 && (rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0) {
-                return Err(Error::InvalidPng);
+            if rgba[3] == 0 {
+                if rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0 {
+                    return Err(Error::InvalidPng);
+                }
+            } else if mask && (rgba[0] != 255 || rgba[1] != 255 || rgba[2] != 255) {
+                return Err(Error::InvalidManifest(
+                    "text mask pixels must have RGB 255 at nonzero alpha",
+                ));
             }
         }
     }
@@ -115,7 +122,7 @@ pub(crate) fn decode_png_pixels(
     budget: &sightparcel_core::Budget,
     cancel: &Cancellation,
 ) -> Result<Pixels, Error> {
-    let (width, height) = verify_png_resource(bytes, budget, cancel, None)?;
+    let (width, height) = verify_png_resource(bytes, budget, cancel, None, false)?;
     let bounds = Rect::new(origin.0, origin.1, width, height)?;
     let total = bounds.rgba_len()?;
     let row_bytes = (width as usize).checked_mul(4).ok_or(CoreError::Overflow)?;

@@ -1150,3 +1150,305 @@ fn ux04_text_masks_roundtrip_revisions_and_flattened_share_stripping() {
     let (_, share_px) = render_directory(&share_dir, &b, &cancel).unwrap();
     assert_eq!(share_px.bytes(), reopened_pixels.as_slice());
 }
+
+#[test]
+fn ux042_shared_masks_canonical_pixels_and_invalid_mask_pixel_rejection() {
+    use sightparcel_artifact::{
+        prepare_revision_with_masks, read_canvas, read_canvas_with_masks, render_directory,
+        MaskResourceSpec, Revision,
+    };
+    let root = TempRoot::new("ux042");
+    let b = Budget::default();
+    let cancel = Cancellation::default();
+    let frame = Rect::new(0, 0, 4, 4).unwrap();
+    let mut src_rgba = vec![0u8; 4 * 4 * 4];
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = (y * 4 + x) * 4;
+            src_rgba[i..i + 4].copy_from_slice(&[20 + x as u8 * 40, 60 + y as u8 * 30, 90, 255]);
+        }
+    }
+    let src = sample_pixels(&b, frame, &src_rgba);
+    let mask_rgba = [
+        255u8, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0, 255, 255, 255, 128,
+    ];
+    let mask = sample_pixels(
+        &Budget::default(),
+        Rect::new(0, 0, 2, 2).unwrap(),
+        &mask_rgba,
+    );
+    let text = |id: &str, order: u32, x16: i64, color: [u8; 4]| Annotation {
+        id: id.into(),
+        order,
+        visible: true,
+        fill: None,
+        cap: sightparcel_core::Cap::Round,
+        join: sightparcel_core::Join::Round,
+        stroke_width_16: 16,
+        color,
+        geometry: AnnotationGeometry::Text {
+            rect: SubPixelRect {
+                x_16: x16,
+                y_16: 0,
+                width_16: 32,
+                height_16: 32,
+            },
+            text: "共享".into(),
+            font_size_16: 320,
+            mask_resource_id: "mask-shared".into(),
+        },
+    };
+    let t1 = text("t1", 0, 0, [255, 0, 0, 255]);
+    let t2 = text("t2", 1, 32, [0, 255, 0, 255]);
+    let dir = root.path().join("shared.capart");
+    let mut session = Session::default();
+    let ticket = session.acquire().unwrap();
+    session.acquired(&ticket).unwrap();
+    let op = session.prepare(&ticket).unwrap();
+    let prepared = prepare_directory(
+        &mut session,
+        &op,
+        ArtifactSpec::Editable {
+            artifact_id: UuidV4::from_random_bytes([0x61; 16]),
+            revision_id: UuidV4::from_random_bytes([0x62; 16]),
+            revision: 1,
+            required_features: vec![],
+            source_id: "src".into(),
+            source_pixels: &src,
+            conversion_confidence: ConversionConfidence::Verified,
+            crop: frame,
+            annotations: vec![t1.clone(), t2.clone()],
+            masks: vec![MaskResourceSpec {
+                id: "mask-shared".into(),
+                pixels: &mask,
+            }],
+            derived: vec![],
+        },
+    )
+    .unwrap();
+    let manifest = prepared.manifest().clone();
+    commit_directory(&mut session, &prepared, &dir).unwrap();
+    // One mask resource is referenced by two size-matching text layers.
+    assert_eq!(
+        manifest
+            .resources
+            .iter()
+            .filter(|r| r.role == ResourceRole::Mask)
+            .count(),
+        1
+    );
+    manifest.validate_semantics().unwrap();
+    validate_directory(&dir, &b, &cancel).unwrap();
+    let (_, _, masks) = read_canvas_with_masks(&dir, &b, &cancel).unwrap();
+    assert_eq!(masks.len(), 1);
+    assert_eq!(masks["mask-shared"].bytes(), &mask_rgba);
+    let (_, rendered) = render_directory(&dir, &b, &cancel).unwrap();
+    assert_eq!(rendered.sample(0, 0).unwrap(), [255, 0, 0, 255]);
+    assert_eq!(rendered.sample(0, 1).unwrap(), [20, 90, 90, 255]);
+    assert_eq!(rendered.sample(2, 0).unwrap(), [0, 255, 0, 255]);
+
+    // Changing one referencing layer keeps the shared mask for the remaining layer.
+    let rev = root.path().join("shared-one.capart");
+    let mut s2 = Session::default();
+    let t = s2.acquire().unwrap();
+    s2.acquired(&t).unwrap();
+    let o = s2.prepare(&t).unwrap();
+    let mut t2_only = t2.clone();
+    t2_only.order = 0;
+    let prepared_one = prepare_revision_with_masks(
+        &mut s2,
+        &o,
+        &dir,
+        &manifest,
+        Revision {
+            id: UuidV4::from_random_bytes([0x63; 16]),
+            branch: None,
+            crop: frame,
+            annotations: vec![t2_only],
+        },
+        vec![MaskResourceSpec {
+            id: "mask-shared".into(),
+            pixels: &mask,
+        }],
+        &b,
+    )
+    .unwrap();
+    commit_directory(&mut s2, &prepared_one, &rev).unwrap();
+    validate_directory(&rev, &b, &cancel).unwrap();
+    let (_, source_one, rev_masks) = read_canvas_with_masks(&rev, &b, &cancel).unwrap();
+    assert_eq!(rev_masks.len(), 1);
+    assert_eq!(source_one.sample(0, 0).unwrap(), [20, 60, 90, 255]);
+    let (_, rendered_one) = render_directory(&rev, &b, &cancel).unwrap();
+    assert_eq!(rendered_one.sample(0, 0).unwrap(), [20, 60, 90, 255]);
+    assert_eq!(rendered_one.sample(2, 0).unwrap(), [0, 255, 0, 255]);
+
+    // Deleting the last referencing layer drops the mask from a prepared revision.
+    let rev_empty = root.path().join("shared-none.capart");
+    let mut s3 = Session::default();
+    let t3 = s3.acquire().unwrap();
+    s3.acquired(&t3).unwrap();
+    let o3 = s3.prepare(&t3).unwrap();
+    let (one_manifest, _) = read_canvas(&rev, &b, &cancel).unwrap();
+    let prepared_empty = prepare_revision_with_masks(
+        &mut s3,
+        &o3,
+        &rev,
+        &one_manifest,
+        Revision {
+            id: UuidV4::from_random_bytes([0x64; 16]),
+            branch: None,
+            crop: frame,
+            annotations: vec![],
+        },
+        vec![MaskResourceSpec {
+            id: "mask-shared".into(),
+            pixels: &mask,
+        }],
+        &b,
+    )
+    .unwrap();
+    commit_directory(&mut s3, &prepared_empty, &rev_empty).unwrap();
+    let empty_m = validate_directory(&rev_empty, &b, &cancel).unwrap();
+    assert!(empty_m
+        .resources
+        .iter()
+        .all(|r| r.role != ResourceRole::Mask));
+
+    // Manifest reference semantics reject orphan, missing, wrong role and size mismatch.
+    let mut missing = manifest.clone();
+    missing.annotations[0].geometry = match &missing.annotations[0].geometry {
+        AnnotationGeometry::Text { .. } => AnnotationGeometry::Text {
+            rect: SubPixelRect {
+                x_16: 0,
+                y_16: 0,
+                width_16: 32,
+                height_16: 32,
+            },
+            text: "共享".into(),
+            font_size_16: 320,
+            mask_resource_id: "missing".into(),
+        },
+        other => panic!("unexpected geometry {other:?}"),
+    };
+    assert!(missing.validate_semantics().is_err());
+    let mut orphan = manifest.clone();
+    orphan.annotations.clear();
+    orphan.required_features.clear();
+    assert!(orphan.validate_semantics().is_err());
+    let mut wrong_role = manifest.clone();
+    let entry = wrong_role
+        .resources
+        .iter_mut()
+        .find(|r| r.role == ResourceRole::Mask)
+        .unwrap();
+    entry.role = ResourceRole::Derived;
+    entry.derivation = Some(sightparcel_artifact::Derivation {
+        inputs: vec!["src".into()],
+        recipe: "mask".into(),
+        revision: 1,
+    });
+    assert!(wrong_role.validate_semantics().is_err());
+    let mut wrong_size = manifest.clone();
+    wrong_size.annotations[0].geometry = match &wrong_size.annotations[0].geometry {
+        AnnotationGeometry::Text {
+            text,
+            font_size_16,
+            mask_resource_id,
+            ..
+        } => AnnotationGeometry::Text {
+            rect: SubPixelRect {
+                x_16: 0,
+                y_16: 0,
+                width_16: 48,
+                height_16: 32,
+            },
+            text: text.clone(),
+            font_size_16: *font_size_16,
+            mask_resource_id: mask_resource_id.clone(),
+        },
+        other => panic!("unexpected geometry {other:?}"),
+    };
+    assert!(wrong_size.validate_semantics().is_err());
+
+    // Construct a valid PNG/hash/length manifest whose mask pixel is [34,56,78,180].
+    let mut bad_rgba = vec![0u8; 2 * 2 * 4];
+    bad_rgba[0..4].copy_from_slice(&[34, 56, 78, 180]);
+    bad_rgba[4..8].copy_from_slice(&[255, 255, 255, 128]);
+    bad_rgba[12..16].copy_from_slice(&[255, 255, 255, 64]);
+    let bad_mask = sample_pixels(
+        &Budget::default(),
+        Rect::new(0, 0, 2, 2).unwrap(),
+        &bad_rgba,
+    );
+    // Creation rejects non-canonical mask pixels before any directory is written.
+    let bad_target = root.path().join("bad-source.capart");
+    let mut bad_session = Session::default();
+    let bad_ticket = bad_session.acquire().unwrap();
+    bad_session.acquired(&bad_ticket).unwrap();
+    let bad_op = bad_session.prepare(&bad_ticket).unwrap();
+    assert!(prepare_directory(
+        &mut bad_session,
+        &bad_op,
+        ArtifactSpec::Editable {
+            artifact_id: UuidV4::from_random_bytes([0x65; 16]),
+            revision_id: UuidV4::from_random_bytes([0x66; 16]),
+            revision: 1,
+            required_features: vec![],
+            source_id: "src".into(),
+            source_pixels: &src,
+            conversion_confidence: ConversionConfidence::Verified,
+            crop: frame,
+            annotations: vec![t1.clone()],
+            masks: vec![MaskResourceSpec {
+                id: "mask-shared".into(),
+                pixels: &bad_mask,
+            }],
+            derived: vec![],
+        },
+    )
+    .is_err());
+    assert!(!bad_target.exists());
+
+    // Mutate the existing committed directory: recompute PNG digest/length/path
+    // while keeping the manifest structurally and referentially valid.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&bad_rgba).unwrap();
+    }
+    let digest: String = Sha256::digest(&png_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let old_mask_entry = manifest
+        .resources
+        .iter()
+        .find(|r| r.role == ResourceRole::Mask)
+        .unwrap()
+        .clone();
+    fs::remove_file(dir.join(&old_mask_entry.path)).unwrap();
+    fs::write(dir.join(format!("resources/{digest}.png")), &png_bytes).unwrap();
+    let mut bad_manifest = manifest.clone();
+    let mask_res = bad_manifest
+        .resources
+        .iter_mut()
+        .find(|r| r.role == ResourceRole::Mask)
+        .unwrap();
+    mask_res.sha256 = digest.clone();
+    mask_res.path = format!("resources/{digest}.png");
+    mask_res.byte_length = png_bytes.len() as u64;
+    bad_manifest.validate_semantics().unwrap();
+    fs::write(
+        dir.join("manifest.json"),
+        bad_manifest.to_json_bytes().unwrap(),
+    )
+    .unwrap();
+    assert!(validate_directory(&dir, &b, &cancel).is_err());
+    assert!(read_canvas_with_masks(&dir, &b, &cancel).is_err());
+    assert!(read_resource_pixels(&dir, "src", &b, &cancel).is_err());
+    assert!(render_directory(&dir, &b, &cancel).is_err());
+}
