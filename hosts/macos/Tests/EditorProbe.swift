@@ -1,5 +1,6 @@
 #if DEVICE_TRIALS
 import AppKit
+import Carbon.HIToolbox
 
 // Drive a visible native window using a preverified synthetic selection.
 // Picker destinations are fresh private test paths. No screen reads here.
@@ -45,9 +46,16 @@ final class EditorProbe {
         print("edit \(stage) step \(step) version \(frame.version) layers \(frame.layers.count) budget \(capture_budget_used())")
         fflush(stdout)
         func key(_ name: String, _ flags: NSEvent.ModifierFlags = []) throws {
-            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+            // Explicit ANSI key codes: the editor resolves digits by key code.
+            let codes: [String: Int] = [
+                "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4,
+                "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8,
+                "9": kVK_ANSI_9, "z": kVK_ANSI_Z, "c": kVK_ANSI_C
+            ]
+            guard let code = codes[name],
+                  let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil,
-                characters: name, charactersIgnoringModifiers: name, isARepeat: false, keyCode: 6),
+                characters: name, charactersIgnoringModifiers: name, isARepeat: false, keyCode: UInt16(code)),
                 w.performKeyEquivalent(with: event) else { throw ScreenError.frame }
         }
         func drag(_ x: CGFloat, _ y: CGFloat) throws {

@@ -316,6 +316,12 @@ enum L10n {
     static var textInvalid: String { pick("文字内容无效", "Invalid text") }
     static var stepLimitReached: String { pick("序号已达上限 999，不能继续新增", "Step numbers reached the 999 limit; no new step can be added") }
     static var stepInvalid: String { pick("序号必须是 1–999 的整数", "Step number must be an integer from 1 to 999") }
+    static func stepToolNext(_ next: Int) -> String {
+        language == .zhHans ? "序号（下一编号 \(next)）" : "Step (next \(next))"
+    }
+    static var stepToolAtLimit: String {
+        pick("序号（已达上限 999）", "Step (999 limit reached)")
+    }
     static var mosaicNotRedaction: String { pick("马赛克不能保证不可还原，不是可靠脱敏", "Mosaic is not reversible-proof and is not reliable redaction") }
     static var editorTextHint: String { pick("文字使用 macOS 系统字体（自动回退），缺字将拒绝提交", "Text uses the macOS system font with automatic fallback; missing glyphs are rejected") }
     static var textEditorAccessibility: String { pick("编辑文字标注", "Edit text annotation") }
@@ -350,6 +356,11 @@ enum L10n {
     static var editorBack: String { pick("返回标注", "Back") }
     static var editorSaveShare: String { pick("保存分享副本…", "Save Share…") }
     static var editorRefresh: String { pick("刷新", "Refresh") }
+    static func editorRefreshNeeded(_ detail: String) -> String {
+        language == .zhHans
+            ? "刷新失败：\(detail) 旧预览已隐藏，请点击刷新重试。"
+            : "Refresh failed: \(detail) The stale preview is hidden — choose Refresh to retry."
+    }
     static var editorClose: String { pick("关闭", "Close") }
     static var editorShareBanner: String {
         pick("请确认画面中的所有可见像素，本地将生成扁平化分享副本。", "Check all visible pixels. A flat copy will be saved locally.")

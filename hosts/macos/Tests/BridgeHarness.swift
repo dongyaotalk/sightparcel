@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import QuartzCore
 import ImageIO
 
@@ -1091,10 +1092,14 @@ final class DeviceProbe: NSObject {
     }
 
 
-    // Permission-free UX03 AppKit fixture: real Overlay + SelectionView + CaptureWorker + Rust
-    // ABI 1.5 inline document. Verifies crop-local first stroke geometry, endpoint replace,
-    // undo/redo, retained objects after a failed copy, PNG copy parity (arrow visible), full-frame
-    // reference release and ledger cleanup, then a fresh continuous capture with no stale objects.
+    // Permission-free UX04 AppKit fixture: real Overlay + SelectionView + CaptureWorker + Rust
+    // ABI 1.6. Phase A exercises ellipse/highlighter/text/step/mosaic, native text-field
+    // initialization and protection, step hit-before-place renumbering and the visible
+    // next-number preview. Phase D injects SP_LIMIT into a pending mosaic edit after Return
+    // and verifies the deferred output is revoked, then retries and decodes the PNG to check
+    // the obscured block pixels. Phase B verifies a fresh second capture; Phase C the full
+    // editor (selection unification, step editing, shortcuts, undo/redo, unsaved marker).
+    // Every required item feeds the final verdict.
     private func runUX04Fixture(worker: CaptureWorker, nextTicket: @escaping () -> (UInt64, UInt64)?) {
         sample()
         func spin(_ condition: @escaping () -> Bool, timeout: TimeInterval = 8) -> Bool {
@@ -1128,6 +1133,44 @@ final class DeviceProbe: NSObject {
         func click(_ view: SelectionView, at pt: CGPoint, clickCount: Int = 1) {
             view.mouseDown(with: mouse(.leftMouseDown, at: pt, clickCount: clickCount))
             view.mouseUp(with: mouse(.leftMouseUp, at: pt, clickCount: clickCount))
+        }
+        func doubleClick(_ view: SelectionView, at pt: CGPoint) {
+            click(view, at: pt, clickCount: 1)
+            click(view, at: pt, clickCount: 2)
+        }
+        func framePixel(_ x: Int, _ y: Int) -> (UInt8, UInt8, UInt8) {
+            if y % 32 == 0 || x % 32 == 0 { return (236, 240, 244) }
+            return (UInt8(((x * 5 + y * 3) & 0x7F) + 65),
+                    UInt8(((x * 3 + y * 7) & 0x7F) + 45),
+                    UInt8((((x ^ y) * 5) & 0x5F) + 30))
+        }
+        func expectedMosaicBlock(frameX: Int, frameY: Int, block: Int) -> [UInt8] {
+            var sums = [0, 0, 0]
+            for yy in frameY..<(frameY + block) {
+                for xx in frameX..<(frameX + block) {
+                    let p = framePixel(xx, yy)
+                    sums[0] += Int(p.0); sums[1] += Int(p.1); sums[2] += Int(p.2)
+                }
+            }
+            let n = block * block
+            return sums.map { UInt8(($0 + n / 2) / n) }
+        }
+        func decodeRGBA(_ data: Data, width: Int, height: Int) -> Data? {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                  img.width == width, img.height == height else { return nil }
+            var out = Data(count: width * height * 4)
+            let ok = out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
+                guard let ctx = CGContext(
+                    data: raw.baseAddress, width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: width * 4,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return false }
+                ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            return ok ? out : nil
         }
         func makeFrame(_ w: Int, _ h: Int) throws -> Frozen {
             let size = try PixelSize(w, h)
@@ -1168,6 +1211,9 @@ final class DeviceProbe: NSObject {
             var copyData: Data?
             var copyEnded = false
             var editError: String?
+            // Failure injection: hold the next mosaic edit and fail it explicitly.
+            var holdNextMosaic = false
+            var pendingEdit: ((Result<InlineSnapshot, Error>) -> Void)?
         }
         func makeInlinePanel(px: CGRect, takeHandoff: @escaping () -> Frozen?, clearHandoff: @escaping () -> Void,
                              state: InlineState, board: NSPasteboard,
@@ -1214,6 +1260,11 @@ final class DeviceProbe: NSObject {
                     }) { result in completion(result) }
                 },
                 editInline: { version, drawing, completion in
+                    if state.holdNextMosaic, drawing.command == InlineTool.mosaic.command {
+                        state.holdNextMosaic = false
+                        state.pendingEdit = completion
+                        return
+                    }
                     guard let (g, e) = nextTicket() else {
                         completion(.failure(CaptureFailure(4))); return
                     }
@@ -1283,8 +1334,8 @@ final class DeviceProbe: NSObject {
             let px = CGRect(x: 1060, y: 572, width: 434, height: 296)
             let cropW = 434, cropH = 296
 
-            // Phase A: inline overlay with all five UX04 tools, Chinese text re-edit,
-            // step numbering incl. 999 rejection, translucent highlight, mosaic warning, copy.
+            // Phase A: inline overlay with all five UX04 tools, protected text re-edit,
+            // step hit-before-place renumbering, visible next-number preview, mosaic warning and copy.
             let stateA = InlineState()
             let board = NSPasteboard(name: NSPasteboard.Name("sightparcel.ux04.fixture.\(UUID().uuidString)"))
             var handoffA: Frozen? = try makeFrame(w, h)
@@ -1305,7 +1356,7 @@ final class DeviceProbe: NSObject {
             precondition(startBudget == fullBytes)
 
             // Ellipse (5): drag; highlight (9): translucent fill preserves alpha.
-            sv.keyDown(with: key(22, chars: "5"))
+            sv.keyDown(with: key(UInt16(kVK_ANSI_5), chars: "5"))
             precondition(sv.activeToolForTest == .ellipse)
             let ellA = viewPoint(InlinePoint(x16: 50 * 16, y16: 240 * 16), in: sel, cropW: cropW, cropH: cropH)
             let ellB = viewPoint(InlinePoint(x16: 150 * 16, y16: 140 * 16), in: sel, cropW: cropW, cropH: cropH)
@@ -1315,7 +1366,7 @@ final class DeviceProbe: NSObject {
             let afterOpenBudget = capture_budget_used()
             record("ux04_inline_open frozen_released \(frozenReleased) budget \(afterOpenBudget) full \(fullBytes)")
 
-            sv.keyDown(with: key(26, chars: "9"))
+            sv.keyDown(with: key(UInt16(kVK_ANSI_9), chars: "9"))
             precondition(sv.activeToolForTest == .highlight)
             let hlA = viewPoint(InlinePoint(x16: 190 * 16, y16: 80 * 16), in: sel, cropW: cropW, cropH: cropH)
             let hlB = viewPoint(InlinePoint(x16: 330 * 16, y16: 40 * 16), in: sel, cropW: cropW, cropH: cropH)
@@ -1325,11 +1376,14 @@ final class DeviceProbe: NSObject {
                     $0.fillRGBA != nil && ($0.fillRGBA! & 0xff) == 0x66 && ($0.rgba & 0xff) == 0xb3
                 } == true
 
-            // Text (7): Chinese input, double-click re-edit, mask persisted through undo/redo.
-            sv.keyDown(with: key(24, chars: "7"))
+            // Text (7): Chinese input, native field initialization, unchanged Return/Esc/blur,
+            // one-character edit with undo/redo, mask persistence.
+            sv.keyDown(with: key(UInt16(kVK_ANSI_7), chars: "7"))
             let textPt = viewPoint(InlinePoint(x16: 40 * 16, y16: 60 * 16), in: sel, cropW: cropW, cropH: cropH)
             click(sv, at: textPt)
             let textEditorOpened = spin { sv.inlineEditorActiveForTest }
+            let newFieldOk = sv.inlineEditorValueForTest == ""
+                && sv.inlineEditorAccessibilityLabelForTest == L10n.textEditorAccessibility
             sv.inlineCommitEditorForTest("你好 UX04")
             let textAdded = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .text && $0.text == "你好 UX04" } }
             let text0 = sv.inlineAnnotationsForTest.first { $0.kind == .text }
@@ -1339,66 +1393,181 @@ final class DeviceProbe: NSObject {
             let textUndoOk = spin { !sv.inlineAnnotationsForTest.contains { $0.kind == .text } }
             sv.keyDown(with: key(6, chars: "z", flags: [.command, .shift]))
             let textRedoOk = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .text && $0.maskData == mask0 } }
-            if let t = sv.inlineAnnotationsForTest.first(where: { $0.kind == .text }) {
+            let textVersion0 = sv.inlineVersionForTest
+            let textHistory0 = sv.inlineHistoryCounts
+            var textProtectOk = false
+            var textEditOk = false
+            func currentText(_ view: SelectionView) -> InlineAnnotation? {
+                view.inlineAnnotationsForTest.first { $0.kind == .text }
+            }
+            if let t = currentText(sv) {
                 let c = viewPoint(InlinePoint(x16: (t.start.x16 + t.end.x16) / 2,
                                               y16: (t.start.y16 + t.end.y16) / 2), in: sel, cropW: cropW, cropH: cropH)
-                click(sv, at: c, clickCount: 2)
+                // Switch to rectangle so click count 1 selects and click count 2 edits.
+                sv.keyDown(with: key(UInt16(kVK_ANSI_1), chars: "1"))
+                doubleClick(sv, at: c)
                 let editOpen = spin { sv.inlineEditorActiveForTest }
-                sv.inlineCommitEditorForTest("世界")
-                let editOk = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .text && $0.text == "世界" } }
-                    && editOpen
-                record("ux04_text editor_open \(textEditorOpened) added \(textAdded) mask \(textMaskOk) undo \(textUndoOk) redo \(textRedoOk) reedit \(editOk)")
-                record("ux04_text_ok \(textEditorOpened && textAdded && textMaskOk && textUndoOk && textRedoOk && editOk)")
-                if !(textEditorOpened && textAdded && textMaskOk && textUndoOk && textRedoOk && editOk) { detail = "text" }
-            } else { detail = "text_missing" }
+                let fieldValue = sv.inlineEditorValueForTest ?? "nil"
+                let fieldLabel = sv.inlineEditorAccessibilityLabelForTest ?? "nil"
+                let initialOk = editOpen && fieldValue == "你好 UX04" && fieldValue != "320"
+                    && fieldLabel == L10n.textEditorAccessibility
+                // Unchanged Return (commit the field's current value).
+                sv.inlineCommitEditorForTest(sv.inlineEditorValueForTest ?? "")
+                let returnOk = !sv.inlineEditorActiveForTest
+                    && currentText(sv)?.text == "你好 UX04"
+                    && currentText(sv)?.maskData == mask0
+                    && sv.inlineVersionForTest == textVersion0
+                    && sv.inlineHistoryCounts.undo == textHistory0.undo
+                // Esc cancels editing without touching text, mask, version or history.
+                doubleClick(sv, at: c)
+                let escOpen = spin { sv.inlineEditorActiveForTest }
+                sv.inlineCancelEditorForTest()
+                let escOk = escOpen && !sv.inlineEditorActiveForTest
+                    && currentText(sv)?.text == "你好 UX04"
+                    && currentText(sv)?.maskData == mask0
+                    && sv.inlineVersionForTest == textVersion0
+                    && sv.inlineHistoryCounts.undo == textHistory0.undo
+                // Focus loss commits the unchanged value as a no-op.
+                doubleClick(sv, at: c)
+                let blurOpen = spin { sv.inlineEditorActiveForTest }
+                if let field = sv.inlineEditorFieldForTest {
+                    sv.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+                }
+                let blurOk = blurOpen && !sv.inlineEditorActiveForTest
+                    && currentText(sv)?.text == "你好 UX04"
+                    && currentText(sv)?.maskData == mask0
+                    && sv.inlineVersionForTest == textVersion0
+                    && sv.inlineHistoryCounts.undo == textHistory0.undo
+                textProtectOk = initialOk && returnOk && escOk && blurOk
+                record("ux04_text_protect open \(initialOk) value \(fieldValue) label \(fieldLabel) return \(returnOk) esc \(escOk) blur \(blurOk)")
+                // Change one character: one undo restores the original, redo restores the edit.
+                doubleClick(sv, at: c)
+                let edit2Open = spin { sv.inlineEditorActiveForTest }
+                sv.inlineCommitEditorForTest("你好 UX05")
+                let edited = spin { currentText(sv)?.text == "你好 UX05" }
+                let undoOnce = sv.inlineHistoryCounts.undo == textHistory0.undo + 1
+                sv.keyDown(with: key(6, chars: "z", flags: .command))
+                let undone = spin {
+                    currentText(sv)?.text == "你好 UX04" && currentText(sv)?.maskData == mask0
+                }
+                sv.keyDown(with: key(6, chars: "z", flags: [.command, .shift]))
+                let redone = spin { currentText(sv)?.text == "你好 UX05" }
+                textEditOk = edit2Open && edited && undoOnce && undone && redone
+                record("ux04_text_edit open \(edit2Open) edited \(edited) undoOnce \(undoOnce) undo \(undone) redo \(redone)")
+            }
+            let textOk = textEditorOpened && newFieldOk && textAdded && textMaskOk && textUndoOk && textRedoOk
+                && textProtectOk && textEditOk
+            record("ux04_text editor_open \(textEditorOpened) new_field \(newFieldOk) added \(textAdded) mask \(textMaskOk) undo \(textUndoOk) redo \(textRedoOk) protect \(textProtectOk) edit \(textEditOk)")
+            record("ux04_text_ok \(textOk)")
+            if !textOk { detail += "text " }
 
-            // Steps (8): 1,2,3; undo to 1; new step derives 2; double-click edit; 999 limit rejects.
-            sv.keyDown(with: key(25, chars: "8"))
+            // Steps (8): 1,2,3; visible preview 1->2->3; undo/redo; hit-before-place renumber
+            // with the step tool still active; 999 ceiling; move/delete; branch and delayed timing.
+            sv.keyDown(with: key(UInt16(kVK_ANSI_8), chars: "8"))
             precondition(sv.activeToolForTest == .step)
+            let stepPreview1 = (sv.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("1")
             let stepPts = [viewPoint(InlinePoint(x16: 260 * 16, y16: 250 * 16), in: sel, cropW: cropW, cropH: cropH),
                            viewPoint(InlinePoint(x16: 310 * 16, y16: 250 * 16), in: sel, cropW: cropW, cropH: cropH),
                            viewPoint(InlinePoint(x16: 360 * 16, y16: 250 * 16), in: sel, cropW: cropW, cropH: cropH)]
-            for p in stepPts { click(sv, at: p) }
+            click(sv, at: stepPts[0])
+            let stepPreview2 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.count == 1 }
+                && (sv.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("2")
+            click(sv, at: stepPts[1])
+            let steps2 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.count == 2 }
+            let stepPreview3 = (sv.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("3")
+            click(sv, at: stepPts[2])
             let steps3 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.count == 3 }
             let stepSeq = sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux)
             let next4 = sv.inlineNextStepForTest() == 4
             sv.keyDown(with: key(6, chars: "z", flags: .command))
             let undoStepOk = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [1, 2] && sv.inlineNextStepForTest() == 3 }
+                && (sv.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("3")
             sv.keyDown(with: key(6, chars: "z", flags: .command))
             let undoTwoOk = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [1] && sv.inlineNextStepForTest() == 2 }
-            click(sv, at: viewPoint(InlinePoint(x16: 340 * 16, y16: 220 * 16), in: sel, cropW: cropW, cropH: cropH))
-            let derived2 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [1, 2] }
-            // Switch tool so single clicks select/move existing steps; double-click edits.
-            sv.keyDown(with: key(18, chars: "1"))
+                && (sv.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("2")
+            sv.keyDown(with: key(6, chars: "z", flags: [.command, .shift]))
+            let redoStepOk = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [1, 2] && sv.inlineNextStepForTest() == 3 }
+            // Keep the step tool active: click 1 selects, click 2 edits, no new layer.
+            var renumber7Ok = false
+            var renumber999Ok = false
+            var stepMoveDeleteOk = false
             if let s1 = sv.inlineAnnotationsForTest.first(where: { $0.kind == .step && $0.aux == 1 }) {
                 let c = viewPoint(InlinePoint(x16: (s1.start.x16 + s1.end.x16) / 2,
                                               y16: (s1.start.y16 + s1.end.y16) / 2), in: sel, cropW: cropW, cropH: cropH)
+                click(sv, at: c, clickCount: 1)
+                let selectedOnly = sv.inlineAnnotationsForTest.filter { $0.kind == .step }.count == 2
+                    && sv.inlineSelectedIndexForTest == s1.index
                 click(sv, at: c, clickCount: 2)
                 let editOpen = spin { sv.inlineEditorActiveForTest }
-                sv.inlineCommitEditorForTest("999")
-                let edited = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .step && $0.aux == 999 } }
-                let limitNext = sv.inlineNextStepForTest() == nil
-                let countBefore = sv.inlineAnnotationsForTest.count
-                sv.keyDown(with: key(25, chars: "8"))
-                click(sv, at: viewPoint(InlinePoint(x16: 220 * 16, y16: 200 * 16), in: sel, cropW: cropW, cropH: cropH))
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
-                let limitBlocked = sv.inlineAnnotationsForTest.count == countBefore
-                    && (sv.inlineNoticeForTest ?? "").contains(L10n.stepLimitReached)
+                let stepField = sv.inlineEditorValueForTest == "1"
+                    && sv.inlineEditorAccessibilityLabelForTest == L10n.stepEditorAccessibility
+                sv.inlineCommitEditorForTest("7")
+                let edited7 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [7, 2] }
+                let noLayer = sv.inlineAnnotationsForTest.filter { $0.kind == .step }.count == 2
+                let preview8 = (sv.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("8")
                 let noPin = !stateA.picks.contains { $0.1 == .pin }
-                record("ux04_step seq \(stepSeq) next4 \(next4) undo \(undoStepOk) undo2 \(undoTwoOk) derived2 \(derived2) edit \(editOpen && edited) limit \(limitNext && limitBlocked) nopin \(noPin)")
-                let stepOk = steps3 && stepSeq == [1, 2, 3] && next4 && undoStepOk && undoTwoOk
-                    && derived2 && editOpen && edited && limitNext && limitBlocked && noPin
-                record("ux04_step_ok \(stepOk)")
-                if !stepOk { detail = "step" }
-            } else { detail = "step_missing" }
+                sv.keyDown(with: key(6, chars: "z", flags: .command))
+                let undo7 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [1, 2] }
+                sv.keyDown(with: key(6, chars: "z", flags: [.command, .shift]))
+                let redo7 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [7, 2] }
+                renumber7Ok = selectedOnly && editOpen && stepField && edited7 && noLayer && preview8 && noPin && undo7 && redo7
+                record("ux04_step_edit7 selected \(selectedOnly) open \(editOpen) field \(stepField) edited \(edited7) noLayer \(noLayer) preview \(preview8) undo \(undo7) redo \(redo7) nopin \(noPin)")
+                // 999 is accepted; the preview shows the ceiling and new steps are rejected.
+                if let s7 = sv.inlineAnnotationsForTest.first(where: { $0.kind == .step && $0.aux == 7 }) {
+                    let c7 = viewPoint(InlinePoint(x16: (s7.start.x16 + s7.end.x16) / 2,
+                                                   y16: (s7.start.y16 + s7.end.y16) / 2), in: sel, cropW: cropW, cropH: cropH)
+                    click(sv, at: c7, clickCount: 1)
+                    click(sv, at: c7, clickCount: 2)
+                    let edit999Open = spin { sv.inlineEditorActiveForTest }
+                    sv.inlineCommitEditorForTest("999")
+                    let edited999 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [999, 2] }
+                    let limitNext = sv.inlineNextStepForTest() == nil
+                    let limitLabel = (sv.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("999")
+                    let countBefore = sv.inlineAnnotationsForTest.count
+                    click(sv, at: viewPoint(InlinePoint(x16: 220 * 16, y16: 200 * 16), in: sel, cropW: cropW, cropH: cropH))
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+                    let limitBlocked = sv.inlineAnnotationsForTest.count == countBefore
+                        && (sv.inlineNoticeForTest ?? "").contains(L10n.stepLimitReached)
+                    renumber999Ok = edit999Open && edited999 && limitNext && limitLabel && limitBlocked
+                    record("ux04_step_edit999 open \(edit999Open) edited \(edited999) limit \(limitNext) label \(limitLabel) blocked \(limitBlocked)")
+                    sv.keyDown(with: key(6, chars: "z", flags: .command))
+                    let undo999 = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [7, 2] }
+                    // Move and delete with the step tool still active.
+                    if let s2 = sv.inlineAnnotationsForTest.first(where: { $0.kind == .step && $0.aux == 2 }) {
+                        let c2 = viewPoint(InlinePoint(x16: (s2.start.x16 + s2.end.x16) / 2,
+                                                       y16: (s2.start.y16 + s2.end.y16) / 2), in: sel, cropW: cropW, cropH: cropH)
+                        drag(sv, [c2, CGPoint(x: c2.x + 18, y: c2.y - 10)])
+                        let movedOk = spin {
+                            let steps = sv.inlineAnnotationsForTest.filter { $0.kind == .step }
+                            return steps.map(\.aux) == [7, 2] && steps.count == 2
+                                && steps[1].start != s2.start
+                        }
+                        let moved = sv.inlineAnnotationsForTest.filter { $0.kind == .step }[1]
+                        let cm = viewPoint(InlinePoint(x16: (moved.start.x16 + moved.end.x16) / 2,
+                                                       y16: (moved.start.y16 + moved.end.y16) / 2), in: sel, cropW: cropW, cropH: cropH)
+                        click(sv, at: cm, clickCount: 1)
+                        sv.keyDown(with: key(51))
+                        let deleted = spin { sv.inlineAnnotationsForTest.filter { $0.kind == .step }.map(\.aux) == [7] }
+                        let previewAfterDelete = (sv.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("8")
+                        stepMoveDeleteOk = undo999 && movedOk && deleted && previewAfterDelete
+                        record("ux04_step_move_delete undo999 \(undo999) moved \(movedOk) deleted \(deleted) preview \(previewAfterDelete)")
+                    }
+                }
+            }
+            let stepOk = steps2 && steps3 && stepSeq == [1, 2, 3] && next4 && stepPreview1 && stepPreview2
+                && stepPreview3 && undoStepOk && undoTwoOk && redoStepOk && renumber7Ok && renumber999Ok && stepMoveDeleteOk
+            record("ux04_step seq \(stepSeq) next4 \(next4) previews \(stepPreview1)/\(stepPreview2)/\(stepPreview3) undo \(undoStepOk) undo2 \(undoTwoOk) redo \(redoStepOk) edit7 \(renumber7Ok) edit999 \(renumber999Ok) movedelete \(stepMoveDeleteOk)")
+            record("ux04_step_ok \(stepOk)")
+            if !stepOk { detail += "step " }
 
             // Mosaic (6): explicit warning remains visible through drawing.
-            sv.keyDown(with: key(23, chars: "6"))
+            sv.keyDown(with: key(UInt16(kVK_ANSI_6), chars: "6"))
             let mosaicWarn = (sv.inlineNoticeForTest ?? "").contains(L10n.mosaicNotRedaction)
             let mosA = viewPoint(InlinePoint(x16: 200 * 16, y16: 200 * 16), in: sel, cropW: cropW, cropH: cropH)
             let mosB = viewPoint(InlinePoint(x16: 280 * 16, y16: 260 * 16), in: sel, cropW: cropW, cropH: cropH)
             drag(sv, [mosA, CGPoint(x: (mosA.x + mosB.x) / 2, y: (mosA.y + mosB.y) / 2), mosB])
-            let mosaicOk = spin { sv.inlineAnnotationsForTest.contains { $0.kind == .mosaic && $0.aux == 12 } }
+            let mosaicOk = mosaicWarn
+                && spin { sv.inlineAnnotationsForTest.contains { $0.kind == .mosaic && $0.aux == 12 } }
                 && (sv.inlineNoticeForTest ?? "").contains(L10n.mosaicNotRedaction)
             record("ux04_mosaic warn \(mosaicWarn) ok \(mosaicOk)")
 
@@ -1409,10 +1578,24 @@ final class DeviceProbe: NSObject {
             autoreleasepool {
                 if let data = stateA.copyData, copied {
                     let decoded = NSBitmapImageRep(data: data)
+                    var blockOk = false
+                    if let rgba = decodeRGBA(data, width: cropW, height: cropH) {
+                        let expected = expectedMosaicBlock(frameX: Int(px.minX) + 200, frameY: Int(px.minY) + 200, block: 12)
+                        blockOk = true
+                        for yy in 200..<212 {
+                            for xx in 200..<212 {
+                                let i = (yy * cropW + xx) * 4
+                                if rgba[i] != expected[0] || rgba[i + 1] != expected[1] || rgba[i + 2] != expected[2] {
+                                    blockOk = false
+                                }
+                            }
+                        }
+                    }
                     pngOk = board.data(forType: .png) == data
                         && decoded?.pixelsWide == cropW && decoded?.pixelsHigh == cropH
                         && stateA.picks[0].0 == px && stateA.picks[0].1 == .copy
                         && sv.inlineAnnotationsForTest.count >= 5
+                        && blockOk
                 }
             }
             record("ux04_copy copied \(copied) png \(pngOk) objects \(sv.inlineAnnotationsForTest.count) bytes \(stateA.copyData?.count ?? 0)")
@@ -1429,6 +1612,90 @@ final class DeviceProbe: NSObject {
             let cleanA = spin { closedA && capture_budget_used() == 0 }
             record("ux04_inline_cleanup \(cleanA) budget \(capture_budget_used()) error \(stateA.editError ?? "-")")
 
+            // Phase D: mosaic edit failure revokes deferred Return output; retry outputs once
+            // and the decoded PNG shows the block-averaged obscuring pixels.
+            var failureOk = false
+            do {
+                let pxF = CGRect(x: 200, y: 300, width: 434, height: 296)
+                let stateF = InlineState()
+                let boardF = NSPasteboard(name: NSPasteboard.Name("sightparcel.ux04.fail.\(UUID().uuidString)"))
+                let failDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("sightparcel-ux04-fail-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: failDir, withIntermediateDirectories: false)
+                defer { try? FileManager.default.removeItem(at: failDir) }
+                var handoffF: Frozen? = try makeFrame(w, h)
+                guard let (panelF, svF) = makeInlinePanel(
+                    px: pxF, takeHandoff: { handoffF }, clearHandoff: { handoffF = nil },
+                    state: stateF, board: boardF, disp: disp
+                ) else { detail += " failure_canvas"; quit(); return }
+                svF.keyDown(with: key(15, chars: "r"))
+                precondition(svF.selectedPixels == pxF)
+                let selF = svF.selectedViewRect!
+                let changeBefore = boardF.changeCount
+                svF.keyDown(with: key(UInt16(kVK_ANSI_6), chars: "6"))
+                stateF.holdNextMosaic = true
+                let fa = viewPoint(InlinePoint(x16: 200 * 16, y16: 200 * 16), in: selF, cropW: cropW, cropH: cropH)
+                let fb = viewPoint(InlinePoint(x16: 280 * 16, y16: 260 * 16), in: selF, cropW: cropW, cropH: cropH)
+                drag(svF, [fa, CGPoint(x: (fa.x + fb.x) / 2, y: (fa.y + fb.y) / 2), fb])
+                let pending = spin { stateF.pendingEdit != nil }
+                svF.keyDown(with: key(36, chars: "\r"))
+                let deferredEmpty = stateF.picks.isEmpty
+                stateF.pendingEdit?(.failure(CaptureFailure(Int32(SP_LIMIT))))
+                stateF.pendingEdit = nil
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+                let revoked = stateF.picks.isEmpty
+                    && boardF.changeCount == changeBefore && boardF.data(forType: .png) == nil
+                    && (try? FileManager.default.contentsOfDirectory(atPath: failDir.path).isEmpty) == true
+                let noticeOk = svF.inlineNoticeForTest
+                    == L10n.inlineEditFailed(CaptureFailure(Int32(SP_LIMIT)).localizedDescription)
+                let docOk = svF.inlineAnnotationsForTest.isEmpty && svF.inlineReadyForTest
+                drag(svF, [fa, CGPoint(x: (fa.x + fb.x) / 2, y: (fa.y + fb.y) / 2), fb])
+                let retryOk = spin { svF.inlineAnnotationsForTest.contains { $0.kind == .mosaic && $0.aux == 12 } }
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+                let noLate = stateF.picks.isEmpty
+                svF.keyDown(with: key(36, chars: "\r"))
+                let copiedF = spin { stateF.copyData != nil && stateF.copyEnded && stateF.picks.count == 1 }
+                var pixelsOk = false
+                autoreleasepool {
+                    if let data = stateF.copyData, copiedF, let rgba = decodeRGBA(data, width: cropW, height: cropH) {
+                        let expected = expectedMosaicBlock(frameX: Int(pxF.minX) + 200, frameY: Int(pxF.minY) + 200, block: 12)
+                        var blockOk = true
+                        for yy in 200..<212 {
+                            for xx in 200..<212 {
+                                let i = (yy * cropW + xx) * 4
+                                if rgba[i] != expected[0] || rgba[i + 1] != expected[1]
+                                    || rgba[i + 2] != expected[2] || rgba[i + 3] != 255 {
+                                    blockOk = false
+                                }
+                            }
+                        }
+                        let outsideI = (10 * cropW + 10) * 4
+                        let outside = framePixel(Int(pxF.minX) + 10, Int(pxF.minY) + 10)
+                        let outsideOk = rgba[outsideI] == outside.0 && rgba[outsideI + 1] == outside.1
+                            && rgba[outsideI + 2] == outside.2
+                        let orig = framePixel(Int(pxF.minX) + 201, Int(pxF.minY) + 201)
+                        let obscured = rgba[(201 * cropW + 201) * 4] != orig.0
+                            || rgba[(201 * cropW + 201) * 4 + 1] != orig.1
+                            || rgba[(201 * cropW + 201) * 4 + 2] != orig.2
+                        pixelsOk = blockOk && outsideOk && obscured
+                            && boardF.data(forType: .png) == data && stateF.picks.first?.1 == .copy
+                    }
+                }
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+                let once = stateF.picks.count == 1
+                let copyBytes = stateF.copyData?.count ?? 0
+                stateF.copyData = nil
+                boardF.clearContents()
+                boardF.releaseGlobally()
+                panelF.detach()
+                var closedF = false
+                worker.enqueue({ bridge in try bridge.closeDocument() }) { _ in closedF = true }
+                let cleanF = spin { closedF && capture_budget_used() == 0 }
+                failureOk = pending && deferredEmpty && revoked && noticeOk && docOk && retryOk && noLate
+                    && copiedF && pixelsOk && once && cleanF
+                record("ux04_failure pending \(pending) deferred_empty \(deferredEmpty) revoked \(revoked) notice \(noticeOk) doc \(docOk) retry \(retryOk) nolate \(noLate) copied \(copiedF) pixels \(pixelsOk) once \(once) clean \(cleanF) bytes \(copyBytes) budget \(capture_budget_used())")
+            }
+
             // Phase B: fresh capture right after copy with no leaked layers or masks.
             var freshOk = false
             do {
@@ -1440,10 +1707,10 @@ final class DeviceProbe: NSObject {
                 guard let (panelB, svB) = makeInlinePanel(
                     px: px2, takeHandoff: { handoffB }, clearHandoff: { handoffB = nil },
                     state: stateB, board: boardB, disp: disp
-                ) else { detail = "fresh_canvas"; quit(); return }
+                ) else { detail += " fresh_canvas"; quit(); return }
                 svB.keyDown(with: key(15, chars: "r"))
                 let selB = svB.selectedViewRect!
-                svB.keyDown(with: key(24, chars: "7"))
+                svB.keyDown(with: key(UInt16(kVK_ANSI_7), chars: "7"))
                 let fpt = viewPoint(InlinePoint(x16: 50 * 16, y16: 50 * 16), in: selB, cropW: cropW2, cropH: cropH2)
                 click(svB, at: fpt)
                 let openB = spin { svB.inlineEditorActiveForTest }
@@ -1465,7 +1732,8 @@ final class DeviceProbe: NSObject {
                 detail += " fresh:\(error.localizedDescription)"
             }
 
-            // Phase C: full editor with ellipse, highlight, step, text, double-click edit, move, undo/redo.
+            // Phase C: full editor with ellipse, highlight, step, text, double-click edit,
+            // unified selection, shortcuts, move, undo/redo and unsaved marker.
             var editorOk = false
             let docDir = FileManager.default.temporaryDirectory.appendingPathComponent("sightparcel-ux04-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: docDir, withIntermediateDirectories: false)
@@ -1549,6 +1817,28 @@ final class DeviceProbe: NSObject {
                 canvas.mouseDown(with: cevent(.leftMouseDown, pt, clickCount: clickCount))
                 canvas.mouseUp(with: cevent(.leftMouseUp, pt, clickCount: clickCount))
             }
+            func keyEvent(_ code: Int, _ chars: String, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+                NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: flags,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                    context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                    isARepeat: false, keyCode: UInt16(code)
+                )!
+            }
+            // Editor tool shortcuts use the same ANSI key-code rule.
+            var editorShortcutOk = true
+            let digitCodes = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+                              kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+            for (idx, code) in digitCodes.enumerated() {
+                let handled = win.performKeyEquivalent(with: keyEvent(code, "\(idx + 1)"))
+                if !handled || win.selectedToolIndex != idx
+                    || canvas.tool != InlineTool(rawValue: UInt32(idx + 1))?.command {
+                    editorShortcutOk = false
+                }
+            }
+            let equalBefore = win.selectedToolIndex
+            _ = win.performKeyEquivalent(with: keyEvent(kVK_ANSI_Equal, "="))
+            if win.selectedToolIndex != equalBefore { editorShortcutOk = false }
             // Ellipse
             win.selectTool(4)
             cdrag(ep(20, 90), ep(60, 50))
@@ -1557,43 +1847,191 @@ final class DeviceProbe: NSObject {
             win.selectTool(8)
             cdrag(ep(70, 90), ep(110, 60))
             let edHighlight = spin { canvas.annotationsForTest.contains { $0.kind == .highlight && $0.fillRGBA != nil } }
-            // Step 1, 2 then edit first to 999 and verify limit rejects new step.
+            // Step 1, 2 then renumber with the step tool still active: field init,
+            // 7 and 999 results, no new layer, undo/redo, visible preview and 999 limit.
             win.selectTool(7)
-            cclick(ep(100, 25))
+            cclick(ep(22, 22))
             let s1ok = spin { canvas.annotationsForTest.contains { $0.kind == .step && $0.aux == 1 } }
-            cclick(ep(30, 25))
+            cclick(ep(100, 100))
             let s2ok = spin { canvas.annotationsForTest.filter { $0.kind == .step }.count == 2 }
-            let edStep1 = canvas.annotationsForTest.first { $0.kind == .step && $0.aux == 1 }
-            if let st = edStep1 {
+            var edStepOk = false
+            func editorSteps(_ view: EditorCanvas) -> [Int] {
+                view.annotationsForTest.compactMap { $0.kind == .step ? Int($0.aux) : nil }
+            }
+            func editorUndo() -> Bool {
+                win.performKeyEquivalent(with: keyEvent(6, "z", .command))
+            }
+            func editorRedo() -> Bool {
+                win.performKeyEquivalent(with: keyEvent(6, "z", [.command, .shift]))
+            }
+            if let st = canvas.annotationsForTest.first(where: { $0.kind == .step && $0.aux == 1 }) {
                 let c = ep(CGFloat(st.start.x16 + st.end.x16) / 32.0, CGFloat(st.start.y16 + st.end.y16) / 32.0)
+                cclick(c, clickCount: 1)
+                let selectedOnly = canvas.annotationsForTest.count == 4 && canvas.selectedIndexForTest == st.index
                 cclick(c, clickCount: 2)
                 let opened = spin { canvas.editorActiveForTest }
-                canvas.commitEditorForTest("999")
-                let edited = spin { canvas.annotationsForTest.contains { $0.kind == .step && $0.aux == 999 } }
-                let count = canvas.annotationsForTest.count
-                win.selectTool(7)
-                cclick(ep(65, 25))
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
-                let limitOk = canvas.annotationsForTest.count == count && opened && edited
-                record("ux04_editor_step1 \(s1ok) step2 \(s2ok) edit \(opened && edited) limit \(limitOk)")
+                let fieldValue = canvas.editorValueForTest == "1"
+                let fieldLabel = canvas.editorAccessibilityLabelForTest == L10n.stepEditorAccessibility
+                canvas.commitEditorForTest("7")
+                let edited7 = spin { editorSteps(canvas) == [7, 2] && canvas.annotationsForTest.count == 4 }
+                let undo7 = editorUndo() && spin { editorSteps(canvas) == [1, 2] }
+                let redo7 = editorRedo() && spin { editorSteps(canvas) == [7, 2] }
+                // Renumber 7 -> 999, verify ceiling preview and explicit rejection notice.
+                if let s7 = canvas.annotationsForTest.first(where: { $0.kind == .step && $0.aux == 7 }) {
+                    let c7 = ep(CGFloat(s7.start.x16 + s7.end.x16) / 32.0, CGFloat(s7.start.y16 + s7.end.y16) / 32.0)
+                    cclick(c7, clickCount: 1)
+                    cclick(c7, clickCount: 2)
+                    let open999 = spin { canvas.editorActiveForTest }
+                    let field999 = canvas.editorValueForTest == "7"
+                    canvas.commitEditorForTest("999")
+                    let edited999 = spin { editorSteps(canvas) == [999, 2] && canvas.annotationsForTest.count == 4 }
+                    let preview999 = win.toolButtonsForTest[7].accessibilityLabel()?.contains("999") == true
+                    let count = canvas.annotationsForTest.count
+                    win.selectTool(7)
+                    cclick(ep(65, 25))
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+                    let limitOk = canvas.annotationsForTest.count == count
+                        && win.messageForTest == L10n.stepLimitReached
+                    let undo999 = editorUndo() && spin { editorSteps(canvas) == [7, 2] }
+                    let redo999 = editorRedo() && spin { editorSteps(canvas) == [999, 2] }
+                    let undoAgain = editorUndo() && spin { editorSteps(canvas) == [7, 2] }
+                    let fieldOk = fieldValue && fieldLabel && field999
+                    edStepOk = selectedOnly && opened && fieldOk && edited7 && undo7 && redo7
+                        && open999 && edited999 && preview999 && limitOk && undo999 && redo999 && undoAgain
+                    record("ux04_editor_step selected \(selectedOnly) open \(opened) field \(fieldOk) edit7 \(edited7) undo7 \(undo7) redo7 \(redo7) edit999 \(edited999) preview999 \(preview999) limit \(limitOk) undo999 \(undo999) redo999 \(redo999) undoAgain \(undoAgain)")
+                }
             }
-            // Text create + double-click re-edit
+            // Text create + double-click re-edit: field initialization, unchanged
+            // Return/Esc/blur no-op, one-character edit with one undo and redo.
             win.selectTool(6)
             cclick(ep(12, 115))
             let textOpen = spin { canvas.editorActiveForTest }
+            let newTextFieldOk = canvas.editorValueForTest == ""
+                && canvas.editorAccessibilityLabelForTest == L10n.textEditorAccessibility
             canvas.commitEditorForTest("全编辑器")
             let edText1 = spin { canvas.annotationsForTest.contains { $0.kind == .text && $0.text == "全编辑器" } }
+            var editorTextProtectOk = false
             var edText2 = false
             if let t = canvas.annotationsForTest.first(where: { $0.kind == .text }) {
                 let c = ep(CGFloat(t.start.x16 + t.end.x16) / 32.0, CGFloat(t.start.y16 + t.end.y16) / 32.0)
+                win.selectTool(2)
+                let version0 = win.snapshot?.version ?? 0
+                let undo0 = win.undoDepthForTest, redo0 = win.redoDepthForTest
+                cclick(c, clickCount: 1)
                 cclick(c, clickCount: 2)
                 let reopen = spin { canvas.editorActiveForTest }
-                canvas.commitEditorForTest("重编辑")
-                edText2 = spin { canvas.annotationsForTest.contains { $0.kind == .text && $0.text == "重编辑" && $0.maskData != nil } } && reopen
+                let initialOk = reopen && canvas.editorValueForTest == "全编辑器"
+                    && canvas.editorAccessibilityLabelForTest == L10n.textEditorAccessibility
+                // Digits, Return and Esc must belong to the field/input method.
+                let toolBefore = win.selectedToolIndex
+                for code in [kVK_ANSI_1, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9, kVK_ANSI_Equal] {
+                    _ = win.performKeyEquivalent(with: keyEvent(code, "\(code == kVK_ANSI_Equal ? "=" : "x")"))
+                }
+                let keysOk = win.selectedToolIndex == toolBefore && canvas.editorActiveForTest
+                // Unchanged Return.
+                canvas.commitEditorForTest(canvas.editorValueForTest ?? "")
+                let unchangedReturn = !canvas.editorActiveForTest
+                    && canvas.annotationsForTest.first { $0.kind == .text }?.text == "全编辑器"
+                    && canvas.annotationsForTest.first { $0.kind == .text }?.maskData == t.maskData
+                    && win.snapshot?.version == version0 && win.undoDepthForTest == undo0
+                    && win.redoDepthForTest == redo0
+                // Esc cancels without changing text, mask, version or history.
+                cclick(c, clickCount: 1)
+                cclick(c, clickCount: 2)
+                let openEsc = spin { canvas.editorActiveForTest }
+                win.escape()
+                let escOk = openEsc && !canvas.editorActiveForTest
+                    && canvas.annotationsForTest.first { $0.kind == .text }?.text == "全编辑器"
+                    && canvas.annotationsForTest.first { $0.kind == .text }?.maskData == t.maskData
+                    && win.snapshot?.version == version0 && win.undoDepthForTest == undo0
+                    && win.redoDepthForTest == redo0
+                // Focus loss commits the unchanged value as a no-op.
+                cclick(c, clickCount: 1)
+                cclick(c, clickCount: 2)
+                let openBlur = spin { canvas.editorActiveForTest }
+                if let field = canvas.editorFieldForTest {
+                    canvas.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+                }
+                let blurOk = openBlur && !canvas.editorActiveForTest
+                    && canvas.annotationsForTest.first { $0.kind == .text }?.text == "全编辑器"
+                    && canvas.annotationsForTest.first { $0.kind == .text }?.maskData == t.maskData
+                    && win.snapshot?.version == version0 && win.undoDepthForTest == undo0
+                    && win.redoDepthForTest == redo0
+                editorTextProtectOk = initialOk && keysOk && unchangedReturn && escOk && blurOk
+                // Edit one character, then undo once and redo once.
+                cclick(c, clickCount: 1)
+                cclick(c, clickCount: 2)
+                let reopen2 = spin { canvas.editorActiveForTest }
+                canvas.commitEditorForTest("全编辑X")
+                let edited = spin { canvas.annotationsForTest.contains { $0.kind == .text && $0.text == "全编辑X" && $0.maskData != t.maskData } }
+                let undoOnce = editorUndo()
+                    && spin { canvas.annotationsForTest.first { $0.kind == .text }?.text == "全编辑器"
+                        && canvas.annotationsForTest.first { $0.kind == .text }?.maskData == t.maskData }
+                let redoOnce = editorRedo()
+                    && spin { canvas.annotationsForTest.first { $0.kind == .text }?.text == "全编辑X" }
+                edText2 = reopen2 && edited && undoOnce && redoOnce
+                record("ux04_editor_text open \(reopen) init \(initialOk) keys \(keysOk) return \(unchangedReturn) esc \(escOk) blur \(blurOk) undo \(undoOnce) redo \(redoOnce)")
+            }
+            let editorTextOk = textOpen && newTextFieldOk && edText1 && editorTextProtectOk && edText2
+            // Unified selection across canvas, menu, cross-switch and Delete: verify
+            // exact remaining layer identities and restored order after undo.
+            var selectionOk = false
+            if let ellipse = canvas.annotationsForTest.first(where: { $0.kind == .ellipse }),
+               let highlight = canvas.annotationsForTest.first(where: { $0.kind == .highlight }) {
+                let ec = ep(CGFloat(ellipse.start.x16 + ellipse.end.x16) / 32.0,
+                            CGFloat(ellipse.start.y16 + ellipse.end.y16) / 32.0)
+                let original = canvas.annotationsForTest
+                let originalKinds = original.map(\.kind)
+                let originalSteps = original.compactMap { $0.kind == .step ? Int($0.aux) : nil }
+                let originalText = original.first { $0.kind == .text }?.text
+                win.selectTool(2)
+                cclick(ec)
+                let canvasToMenu = canvas.selectedIndexForTest == ellipse.index
+                    && win.layers.indexOfSelectedItem == ellipse.index + 1
+                win.layers.selectItem(at: highlight.index + 1)
+                win.pickLayer()
+                let menuToCanvas = canvas.selectedIndexForTest == highlight.index
+                    && win.selectedToolIndex == 8
+                cclick(ec)
+                let crossMenu = win.layers.indexOfSelectedItem == ellipse.index + 1
+                win.removeLayer()
+                let deleted = spin {
+                    canvas.annotationsForTest.map(\.kind) == [.highlight, .step, .step, .text]
+                        && canvas.annotationsForTest.first { $0.kind == .highlight }?.start == highlight.start
+                        && canvas.annotationsForTest.compactMap { $0.kind == .step ? Int($0.aux) : nil } == originalSteps
+                        && canvas.annotationsForTest.first { $0.kind == .text }?.text == originalText
+                }
+                let undoHandled = editorUndo()
+                let restored = spin {
+                    canvas.annotationsForTest.map(\.kind) == originalKinds
+                        && canvas.annotationsForTest.first { $0.kind == .ellipse }?.start == ellipse.start
+                        && canvas.annotationsForTest.first { $0.kind == .highlight }?.start == highlight.start
+                        && canvas.annotationsForTest.compactMap { $0.kind == .step ? Int($0.aux) : nil } == originalSteps
+                        && canvas.annotationsForTest.first { $0.kind == .text }?.text == originalText
+                }
+                // Menu-selected highlight deletion target and undo order.
+                win.layers.selectItem(at: highlight.index + 1)
+                win.pickLayer()
+                win.removeLayer()
+                let menuDeleted = spin {
+                    canvas.annotationsForTest.map(\.kind) == [.ellipse, .step, .step, .text]
+                        && canvas.annotationsForTest.first { $0.kind == .ellipse }?.start == ellipse.start
+                        && canvas.annotationsForTest.compactMap { $0.kind == .step ? Int($0.aux) : nil } == originalSteps
+                        && canvas.annotationsForTest.first { $0.kind == .text }?.text == originalText
+                }
+                let menuUndo = editorUndo() && spin {
+                    canvas.annotationsForTest.map(\.kind) == originalKinds
+                        && canvas.annotationsForTest.first { $0.kind == .ellipse }?.start == ellipse.start
+                        && canvas.annotationsForTest.first { $0.kind == .highlight }?.start == highlight.start
+                }
+                selectionOk = canvasToMenu && menuToCanvas && crossMenu && deleted && undoHandled && restored
+                    && menuDeleted && menuUndo
+                record("ux04_editor_select canvas_menu \(canvasToMenu) menu_canvas \(menuToCanvas) cross \(crossMenu) deleted \(deleted) restored \(restored) menu_del \(menuDeleted) menu_undo \(menuUndo)")
             }
             // Move ellipse then undo/redo through window key equivalents.
             win.selectTool(2)
             let beforeMove = canvas.annotationsForTest.first { $0.kind == .ellipse }
+            var moveOk = false
             if let e = beforeMove {
                 let c = ep(CGFloat(e.start.x16 + e.end.x16) / 32.0, CGFloat(e.start.y16 + e.end.y16) / 32.0)
                 cdrag(c, CGPoint(x: c.x + 14, y: c.y - 10))
@@ -1601,24 +2039,63 @@ final class DeviceProbe: NSObject {
                     canvas.annotationsForTest.first { $0.kind == .ellipse }?.start != e.start
                 }
                 let movedEll = canvas.annotationsForTest.first { $0.kind == .ellipse }
-                let undoEvent = NSEvent.keyEvent(
-                    with: .keyDown, location: .zero, modifierFlags: .command,
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
-                    context: nil, characters: "z", charactersIgnoringModifiers: "z", isARepeat: false, keyCode: 6
-                )!
-                let undoHandled = win.performKeyEquivalent(with: undoEvent)
+                let undoHandled = win.performKeyEquivalent(with: keyEvent(6, "z", .command))
                 let undone = spin { canvas.annotationsForTest.first { $0.kind == .ellipse }?.start == e.start }
-                let redoEvent = NSEvent.keyEvent(
-                    with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
-                    context: nil, characters: "z", charactersIgnoringModifiers: "z", isARepeat: false, keyCode: 6
-                )!
-                let redoHandled = win.performKeyEquivalent(with: redoEvent)
+                let redoHandled = win.performKeyEquivalent(with: keyEvent(6, "z", [.command, .shift]))
                 let redone = spin { canvas.annotationsForTest.first { $0.kind == .ellipse }?.start == movedEll?.start }
+                moveOk = moved && undoHandled && undone && redoHandled && redone
                 record("ux04_editor_move moved \(moved) undo \(undoHandled && undone) redo \(redoHandled && redone)")
-                editorOk = edEllipse && edHighlight && s1ok && s2ok && textOpen && edText1 && edText2
-                    && moved && undoHandled && undone && redoHandled && redone && win.isDocumentEdited
             }
+            // Rust commit success followed by repaint failure: protect unsaved state,
+            // hide stale pixels, disable old-version output, Refresh without resubmit,
+            // then continue editing/undo/save/clean close.
+            let unsavedAfterEdits = win.isDocumentEdited
+            var repaintOk = false
+            win.selectTool(1) // line tool
+            var failRepaint = true
+            win.previewReader = { bridge, ticket in
+                if failRepaint {
+                    failRepaint = false
+                    throw CaptureFailure(Int32(SP_CANCELLED))
+                }
+                return try bridge.previewSnapshot(ticket)
+            }
+            let repaintVersion = win.snapshot?.version ?? 0
+            let repaintCount = canvas.annotationsForTest.count
+            cdrag(ep(6, 122), ep(36, 118))
+            let repaintHidden = spin { !win.working && win.snapshot == nil }
+            let repaintDisabled = !canvas.enabled && !win.isUndoEnabled && !win.isRedoEnabled
+                && win.retryVisibleForTest && win.isDocumentEdited
+            let stalePNG = docDir.appendingPathComponent("stale.png")
+            win.export(.png, to: stalePNG)
+            let staleBlocked = !FileManager.default.fileExists(atPath: stalePNG.path)
+            win.retry()
+            let refreshed = spin { win.snapshot != nil }
+            let refreshedVersion = win.snapshot?.version == repaintVersion + 1
+            let once = canvas.annotationsForTest.count == repaintCount + 1
+            let undoAfterRefresh = win.undoDepthForTest > 0 && win.isUndoEnabled
+            // Continue editing after Refresh, undo/redo, save and clean close.
+            win.selectTool(0)
+            cdrag(ep(6, 60), ep(30, 44))
+            let continued = spin { canvas.annotationsForTest.count == repaintCount + 2 }
+            let undoContinued = editorUndo()
+                && spin { canvas.annotationsForTest.count == repaintCount + 1 }
+            let redoContinued = editorRedo()
+                && spin { canvas.annotationsForTest.count == repaintCount + 2 }
+            let savedURL = docDir.appendingPathComponent("refresh-saved.capart")
+            win.export(.editable, to: savedURL)
+            let saved = spin {
+                FileManager.default.fileExists(atPath: savedURL.appendingPathComponent("COMMITTED").path)
+                    && !win.isDocumentEdited
+            }
+            let cleanClose = win.windowShouldClose(win)
+            repaintOk = unsavedAfterEdits && repaintHidden && repaintDisabled && staleBlocked && refreshed
+                && refreshedVersion && once && undoAfterRefresh && continued
+                && undoContinued && redoContinued && saved && cleanClose
+            record("ux04_editor_repaint hidden \(repaintHidden) disabled \(repaintDisabled) stale_blocked \(staleBlocked) refreshed \(refreshed) version \(refreshedVersion) once \(once) continue \(continued) undo \(undoContinued) redo \(redoContinued) saved \(saved) close \(cleanClose)")
+            win.previewReader = nil
+            editorOk = edEllipse && edHighlight && s1ok && s2ok && editorShortcutOk && edStepOk
+                && editorTextOk && selectionOk && moveOk && repaintOk
             win.shutDown()
             let editorClean = spin({ editorFinished && capture_budget_used() == 0 }, timeout: 10)
             record("ux04_editor_clean \(editorClean) error \(editorError ?? "-")")
@@ -1626,10 +2103,22 @@ final class DeviceProbe: NSObject {
             win.orderOut(nil)
             try? FileManager.default.removeItem(at: docDir)
 
-            let ok = ellipseOk && highlightOk && frozenReleased && afterOpenBudget > 0 && afterOpenBudget < fullBytes / 2
-                && copied && pngOk && cleanA && freshOk && editorOk
-                && detail.isEmpty
-            allOk = ok
+            let verdict: [(String, Bool)] = [
+                ("ellipse", ellipseOk), ("highlight", highlightOk), ("frozen", frozenReleased),
+                ("budget", afterOpenBudget > 0 && afterOpenBudget < fullBytes / 2),
+                ("text", textOk), ("step", stepOk), ("mosaic", mosaicOk), ("copy", pngOk && copied),
+                ("cleanup", cleanA), ("failure", failureOk), ("fresh", freshOk), ("editor", editorOk)
+            ]
+            for (name, value) in verdict { record("ux04_check \(name) \(value)") }
+            // Prove a single failing item fails the aggregate verdict.
+            var aggregationOk = true
+            for index in verdict.indices {
+                var items = verdict
+                items[index] = (items[index].0, false)
+                if items.allSatisfy({ $0.1 }) { aggregationOk = false }
+            }
+            record("ux04_verdict_single_failure \(aggregationOk)")
+            allOk = verdict.allSatisfy { $0.1 } && aggregationOk && detail.isEmpty
             sample()
         } catch {
             detail += " \(error.localizedDescription)"

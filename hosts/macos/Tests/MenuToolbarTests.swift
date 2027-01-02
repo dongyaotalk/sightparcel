@@ -1,5 +1,23 @@
 import AppKit
+import Carbon.HIToolbox
 import ScreenCaptureKit
+
+// Non-fatal checks let one harness run collect every regression result and
+// still fail the suite when any single required item is false.
+var swiftCheckFailures: [String] = []
+
+func check(_ condition: Bool, _ message: String, line: UInt = #line) {
+    if !condition {
+        swiftCheckFailures.append("line \(line): \(message)")
+        print("CHECK FAILED: \(message)")
+        fflush(stdout)
+    }
+}
+
+func flushChecks(_ context: String) {
+    precondition(swiftCheckFailures.isEmpty,
+                 "\(context): \(swiftCheckFailures.count) failed checks: " + swiftCheckFailures.joined(separator: " | "))
+}
 
 private final class SpyPasteboardMetadata: PasteboardMetadataChecking {
     var hasImage = false
@@ -502,6 +520,11 @@ private final class FakeInlineHost {
     private(set) var openRequests = 0
     private(set) var editDrawings: [Drawing] = []
     var autoCompleteOpen = true
+    // Queue and failure injection for output-revocation and callback-timing tests.
+    var deferEdits = false
+    private(set) var pendingEdits: [(version: UInt64, drawing: Drawing, completion: (Result<InlineSnapshot, Error>) -> Void)] = []
+    private var failNextEdit: Error?
+    var editRequests = 0
 
     var annotations: [InlineAnnotation] { states[cursor] }
 
@@ -612,7 +635,36 @@ private final class FakeInlineHost {
 
     func edit(version expected: UInt64, drawing: Drawing,
               completion: @escaping (Result<InlineSnapshot, Error>) -> Void) {
+        editRequests += 1
+        if deferEdits {
+            pendingEdits.append((expected, drawing, completion))
+            return
+        }
+        completeEdit(version: expected, drawing: drawing, completion: completion)
+    }
+
+    @discardableResult
+    func completeNextEdit(fail: Error? = nil) -> Bool {
+        guard !pendingEdits.isEmpty else { return false }
+        let next = pendingEdits.removeFirst()
+        failNextEdit = fail
+        completeEdit(version: next.version, drawing: next.drawing, completion: next.completion)
+        return true
+    }
+
+    func flushEdits(fail: Error? = nil) {
+        deferEdits = false
+        while completeNextEdit(fail: fail) {}
+    }
+
+    private func completeEdit(version expected: UInt64, drawing: Drawing,
+                              completion: (Result<InlineSnapshot, Error>) -> Void) {
         editDrawings.append(drawing)
+        if let error = failNextEdit {
+            failNextEdit = nil
+            completion(.failure(error))
+            return
+        }
         guard expected == version else {
             completion(.failure(CaptureFailure(Int32(SP_STALE))))
             return
@@ -766,7 +818,7 @@ private func testInlineToolbarAndFirstStroke() throws {
                 precondition(view.toolbarColorBar == nil && view.toolbarWidthBar == nil)
 
                 // Selecting a tool shows its properties and keeps selection handles adjustable before the first stroke.
-                view.keyDown(with: ux02Key(20, chars: "3"))
+                view.keyDown(with: ux02Key(UInt16(kVK_ANSI_3), chars: "3"))
                 precondition(view.activeToolForTest == .arrow)
                 precondition(view.toolbarColorBar != nil && view.toolbarWidthBar != nil)
                 precondition(view.toolbarButton(id: "toolArrow")!.buttonRole == .toolToggle(selected: true))
@@ -785,7 +837,7 @@ private func testInlineToolbarAndFirstStroke() throws {
                 ux02Drag(view2, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
                 let sel2 = view2.selectedViewRect!
                 precondition(view2.selectedPixels == px)
-                view2.keyDown(with: ux02Key(20, chars: "3"))
+                view2.keyDown(with: ux02Key(UInt16(kVK_ANSI_3), chars: "3"))
                 let bar2 = view2.toolbarFrame!
                 let start = CGPoint(x: 470, y: 370)
                 let end = CGPoint(x: 600, y: 320)
@@ -862,7 +914,7 @@ private func testInlineObjectEditingAndConstraints() throws {
     view.confirmInline = { picks.append(($0, $1)) }
     ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
     let sel = view.selectedViewRect!
-    view.keyDown(with: ux02Key(20, chars: "3"))
+    view.keyDown(with: ux02Key(UInt16(kVK_ANSI_3), chars: "3"))
     let a = CGPoint(x: 470, y: 370), b = CGPoint(x: 600, y: 330)
     inlineDrag(view, from: a, to: b)
     precondition(view.inlineAnnotationsForTest.count == 1)
@@ -906,7 +958,7 @@ private func testInlineObjectEditingAndConstraints() throws {
     precondition(arrow3.end.x16 - arrow2.end.x16 == dx && arrow3.end.y16 - arrow2.end.y16 == dy)
 
     // Switching tools still lets clicks select existing objects instead of creating new ones.
-    view.keyDown(with: ux02Key(19, chars: "2")) // line tool
+    view.keyDown(with: ux02Key(UInt16(kVK_ANSI_2), chars: "2")) // line tool
     precondition(view.activeToolForTest == .line)
     let mid3 = CGPoint(x: (viewPoint(of: arrow3.start, in: sel, cropW: 434, cropH: 296).x
                          + viewPoint(of: arrow3.end, in: sel, cropW: 434, cropH: 296).x) / 2,
@@ -922,7 +974,7 @@ private func testInlineObjectEditingAndConstraints() throws {
     precondition(view.inlineAnnotationsForTest[1].kind == .line && view.inlineSelectedIndexForTest == 1)
 
     // Rectangle corner resize with Shift creates a square; Delete removes; undo restores.
-    view.keyDown(with: ux02Key(18, chars: "1"))
+    view.keyDown(with: ux02Key(UInt16(kVK_ANSI_1), chars: "1"))
     inlineDrag(view, from: CGPoint(x: 450, y: 330), to: CGPoint(x: 520, y: 380))
     precondition(view.inlineAnnotationsForTest.count == 3)
     let rectIndex = view.inlineSelectedIndexForTest!
@@ -951,7 +1003,7 @@ private func testInlineObjectEditingAndConstraints() throws {
 
     let (view2, host2, _) = try makeInlineView()
     ux02Drag(view2, from: CGPoint(x: 500, y: 260), to: CGPoint(x: 717, y: 408))
-    view2.keyDown(with: ux02Key(20, chars: "3"))
+    view2.keyDown(with: ux02Key(UInt16(kVK_ANSI_3), chars: "3"))
     inlineDrag(view2, from: CGPoint(x: 540, y: 360), to: CGPoint(x: 650, y: 330))
     precondition(view2.inlineAnnotationsForTest.count == 1)
     precondition(host2.annotations.count == 1 && host2.annotations[0].kind == .arrow)
@@ -989,7 +1041,7 @@ private func testInlineUX04Tools() throws {
         ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
         let sel = view.selectedViewRect!
         // Ellipse (tool 5): drag, move, shift-resize, undo/redo.
-        view.keyDown(with: ux02Key(22, chars: "5"))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_5), chars: "5"))
         precondition(view.activeToolForTest == .ellipse)
         inlineDrag(view, from: CGPoint(x: 450, y: 360), to: CGPoint(x: 520, y: 310))
         precondition(view.inlineAnnotationsForTest.count == 1)
@@ -1027,7 +1079,7 @@ private func testInlineUX04Tools() throws {
         ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
         let sel = view.selectedViewRect!
         // Highlighter (tool 9): translucent fill/stroke and optional stroke, preserved through edits.
-        view.keyDown(with: ux02Key(26, chars: "9"))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_9), chars: "9"))
         precondition(view.activeToolForTest == .highlight)
         inlineDrag(view, from: CGPoint(x: 450, y: 350), to: CGPoint(x: 560, y: 300))
         let hl0 = view.inlineAnnotationsForTest[0]
@@ -1044,7 +1096,7 @@ private func testInlineUX04Tools() throws {
         view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
         precondition(view.inlineAnnotationsForTest[0].start == hl1.start)
         // Mosaic (tool 6): explicit non-redaction warning and aligned block size.
-        view.keyDown(with: ux02Key(23, chars: "6"))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_6), chars: "6"))
         precondition(view.activeToolForTest == .mosaic)
         precondition((view.inlineNoticeForTest ?? "").contains(L10n.mosaicNotRedaction))
         inlineDrag(view, from: CGPoint(x: 455, y: 285), to: CGPoint(x: 520, y: 275))
@@ -1061,7 +1113,7 @@ private func testInlineUX04Tools() throws {
         view.confirmInline = { picks.append(($0, $1)) }
         ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
         let sel = view.selectedViewRect!
-        view.keyDown(with: ux02Key(25, chars: "8"))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_8), chars: "8"))
         precondition(view.activeToolForTest == .step)
         let p1 = CGPoint(x: 480, y: 350), p2 = CGPoint(x: 540, y: 340), p3 = CGPoint(x: 600, y: 330)
         inlineClick(view, at: p1)
@@ -1083,7 +1135,7 @@ private func testInlineUX04Tools() throws {
         precondition(view.inlineNextStepForTest() == 4)
 
         // Moving a step does not consume or change a number.
-        view.keyDown(with: ux02Key(18, chars: "1")) // switch tool so clicks select/move existing step
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_1), chars: "1")) // switch tool so clicks select/move existing step
         let step2 = view.inlineAnnotationsForTest[1]
         let c2 = viewPoint(of: InlinePoint(x16: (step2.start.x16 + step2.end.x16) / 2,
                                            y16: (step2.start.y16 + step2.end.y16) / 2),
@@ -1114,7 +1166,7 @@ private func testInlineUX04Tools() throws {
         precondition(view.inlineAnnotationsForTest.map(\.aux) == [999, 7, 3])
         precondition(view.inlineNextStepForTest() == nil)
         let before = view.inlineAnnotationsForTest.count
-        view.keyDown(with: ux02Key(25, chars: "8")) // step tool: adding at 999 must be rejected
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_8), chars: "8")) // step tool: adding at 999 must be rejected
         inlineClick(view, at: CGPoint(x: 460, y: 320))
         precondition(view.inlineAnnotationsForTest.count == before)
         precondition((view.inlineNoticeForTest ?? "").contains(L10n.stepLimitReached))
@@ -1143,7 +1195,7 @@ private func testInlineUX04Tools() throws {
         view.confirmInline = { picks.append(($0, $1)) }
         ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
         let sel = view.selectedViewRect!
-        view.keyDown(with: ux02Key(24, chars: "7"))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_7), chars: "7"))
         precondition(view.activeToolForTest == .text)
         let textPoint = CGPoint(x: 470, y: 360)
         inlineClick(view, at: textPoint)
@@ -1181,7 +1233,7 @@ private func testInlineUX04Tools() throws {
         precondition(view.inlineAnnotationsForTest[0].text == "世界")
 
         // Moving snaps to whole pixels, reuses the mask, and clamps at crop edges.
-        view.keyDown(with: ux02Key(18, chars: "1")) // rectangle tool: clicking text selects/moves it
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_1), chars: "1")) // rectangle tool: clicking text selects/moves it
         let t2now = view.inlineAnnotationsForTest[0]
         let center2 = viewPoint(of: InlinePoint(x16: (t2now.start.x16 + t2now.end.x16) / 2,
                                                 y16: (t2now.start.y16 + t2now.end.y16) / 2),
@@ -1204,7 +1256,7 @@ private func testInlineUX04Tools() throws {
         }
 
         // Overlong text and missing glyphs reject commit without adding layers.
-        view.keyDown(with: ux02Key(24, chars: "7"))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_7), chars: "7"))
         inlineClick(view, at: CGPoint(x: 500, y: 300))
         precondition(view.inlineEditorActiveForTest)
         view.inlineCommitEditorForTest(String(repeating: "a", count: 257))
@@ -1227,18 +1279,20 @@ private func testInlineUX04Tools() throws {
     try autoreleasepool {
         let (view, _, _) = try makeInlineView()
         ux02Drag(view, from: CGPoint(x: 500, y: 260), to: CGPoint(x: 717, y: 408))
-        view.keyDown(with: ux02Key(22, chars: "5"))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_5), chars: "5"))
         inlineDrag(view, from: CGPoint(x: 560, y: 350), to: CGPoint(x: 650, y: 310))
         precondition(view.inlineAnnotationsForTest.count == 1 && view.inlineAnnotationsForTest[0].kind == .ellipse)
         let menu = view.overflowMenu()
         for tool in InlineTool.allCases {
-            precondition(menu.items.contains { $0.title == tool.title })
+            precondition(menu.items.contains {
+                tool == .step ? $0.title.hasPrefix(L10n.toolStep) : $0.title == tool.title
+            })
         }
         view.reset()
         let (fresh, freshHost, _) = try makeInlineView()
         precondition(fresh.inlineAnnotationsForTest.isEmpty)
         ux02Drag(fresh, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
-        fresh.keyDown(with: ux02Key(25, chars: "8"))
+        fresh.keyDown(with: ux02Key(UInt16(kVK_ANSI_8), chars: "8"))
         inlineClick(fresh, at: CGPoint(x: 520, y: 340))
         precondition(fresh.inlineAnnotationsForTest.count == 1)
         precondition(fresh.inlineAnnotationsForTest[0].kind == .step && fresh.inlineAnnotationsForTest[0].aux == 1)
@@ -1272,7 +1326,7 @@ private func testInlineFoldedToolbarAndMenus() throws {
     view.install(frozen!, scale: 2)
     frozen = nil
     ux02Drag(view, from: CGPoint(x: 50, y: 70), to: CGPoint(x: 267, y: 200))
-    view.keyDown(with: ux02Key(20, chars: "3"))
+    view.keyDown(with: ux02Key(UInt16(kVK_ANSI_3), chars: "3"))
     precondition(view.toolbarDensity == .folded)
     precondition(view.toolbarIsFolded && view.toolbarColorBar == nil && view.toolbarWidthBar == nil)
     precondition(view.toolbarButton(id: "more") != nil)
@@ -1296,6 +1350,529 @@ private func testInlineFoldedToolbarAndMenus() throws {
     precondition(capture_budget_used() == 0)
 }
 
+// MARK: - UX04.1 interaction regressions
+
+private final class InlinePickBox {
+    var picks: [(CGRect, Destination)] = []
+}
+
+private func commitCurrentInlineEditor(_ view: SelectionView) {
+    // Simulates Return/blur without typing: the field's current value is committed.
+    view.inlineCommitEditorForTest(view.inlineEditorValueForTest ?? "")
+}
+
+private func testInlineAnnotationShortcutMapping() throws {
+    // Independent SDK constants: ANSI 5/6/7/8/9/equal are 23/22/26/28/25/24.
+    check(kVK_ANSI_5 == 23 && kVK_ANSI_6 == 22 && kVK_ANSI_7 == 26 && kVK_ANSI_8 == 28
+          && kVK_ANSI_9 == 25 && kVK_ANSI_Equal == 24, "ANSI SDK key code constants")
+    let mapping: [(Int, InlineTool, String)] = [
+        (kVK_ANSI_1, .rectangle, "toolRect"), (kVK_ANSI_2, .line, "toolLine"),
+        (kVK_ANSI_3, .arrow, "toolArrow"), (kVK_ANSI_4, .pen, "toolPen"),
+        (kVK_ANSI_5, .ellipse, "toolEllipse"), (kVK_ANSI_6, .mosaic, "toolMosaic"),
+        (kVK_ANSI_7, .text, "toolText"), (kVK_ANSI_8, .step, "toolStep"),
+        (kVK_ANSI_9, .highlight, "toolHighlight")
+    ]
+    for (code, expected, identifier) in mapping {
+        try autoreleasepool {
+            let (view, _, _) = try makeInlineView()
+            ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+            view.keyDown(with: ux02Key(UInt16(code)))
+            check(view.activeToolForTest == expected,
+                  "key code \(code) selects \(expected), got \(String(describing: view.activeToolForTest))")
+            let button = view.toolbarButton(id: identifier)
+            check(button?.buttonRole == .toolToggle(selected: true), "toolbar \(identifier) selected")
+            check(button?.toolTip?.contains("(\(expected.rawValue))") == true,
+                  "toolbar tooltip shortcut for \(identifier): \(button?.toolTip ?? "nil")")
+            let label = button?.accessibilityLabel() ?? ""
+            if expected == .step {
+                check(label.hasPrefix(expected.title) && label.contains("1"),
+                      "toolbar accessibility label for toolStep: \(label)")
+            } else {
+                check(label == expected.title, "toolbar accessibility label for \(identifier): \(label)")
+            }
+            let menu = view.overflowMenu()
+            let item = menu.items.first {
+                expected == .step ? $0.title.hasPrefix(expected.title) : $0.title == expected.title
+            }
+            check(item?.state == .on, "overflow menu marks \(expected.title)")
+            check(item?.keyEquivalent == "\(expected.rawValue)", "overflow menu shortcut for \(expected.title)")
+            // Same key toggles off; "=" never switches tools.
+            view.keyDown(with: ux02Key(UInt16(code)))
+            check(view.activeToolForTest == nil, "same key toggles \(expected.title) off")
+            view.keyDown(with: ux02Key(UInt16(code)))
+            view.keyDown(with: ux02Key(UInt16(kVK_ANSI_Equal), chars: "="))
+            check(view.activeToolForTest == expected, "= must not switch tools")
+            view.reset()
+        }
+    }
+    for (code, expected, _) in mapping {
+        try autoreleasepool {
+            let (view, host, _) = try makeInlineView()
+            ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+            let previous: InlineTool = expected == .rectangle ? .arrow : .rectangle
+            let previousCode = expected == .rectangle ? kVK_ANSI_3 : kVK_ANSI_1
+            view.keyDown(with: ux02Key(UInt16(previousCode), chars: "\(previous.rawValue)"))
+            check(view.activeToolForTest == previous, "\(previous) selected before switching")
+            view.keyDown(with: ux02Key(UInt16(code)))
+            check(view.activeToolForTest == expected, "switch \(previous) -> \(expected) via key code \(code)")
+            if expected == .text {
+                inlineClick(view, at: CGPoint(x: 470, y: 350))
+                check(view.inlineEditorActiveForTest, "text key opens text editor")
+                view.inlineCommitEditorForTest("A")
+            } else if expected == .step {
+                inlineClick(view, at: CGPoint(x: 520, y: 340))
+            } else {
+                let dx = CGFloat(code - kVK_ANSI_1) * 4
+                inlineDrag(view, from: CGPoint(x: 450 + dx, y: 360), to: CGPoint(x: 470 + dx, y: 330))
+            }
+            check(view.inlineAnnotationsForTest.last?.kind == expected,
+                  "key code \(code) draws \(expected), got \(String(describing: view.inlineAnnotationsForTest.last?.kind))")
+            check(host.annotations.last?.kind == expected, "host received \(expected)")
+            view.reset()
+        }
+    }
+    check(AnnotationShortcut.tool(forKeyCode: UInt16(kVK_ANSI_Equal)) == nil, "= has no tool")
+    check(AnnotationShortcut.tool(forKeyCode: UInt16(kVK_ANSI_5)) == .ellipse, "shared mapping 5 -> ellipse")
+}
+
+private func testInlineTextEditorProtectsOriginal() throws {
+    let (view, _, _) = try makeInlineView()
+    let box = InlinePickBox()
+    view.confirmInline = { box.picks.append(($0, $1)) }
+    ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+    let sel = view.selectedViewRect!
+    view.keyDown(with: ux02Key(UInt16(kVK_ANSI_7), chars: "7"))
+    check(view.activeToolForTest == .text, "7 selects text")
+    inlineClick(view, at: CGPoint(x: 470, y: 360))
+    check(view.inlineEditorActiveForTest, "text click opens editor")
+    check(view.inlineEditorValueForTest == "", "new text field starts empty")
+    check(view.inlineEditorAccessibilityLabelForTest == L10n.textEditorAccessibility,
+          "new text field accessibility label")
+    view.inlineCommitEditorForTest("你好 UX04")
+    check(view.inlineAnnotationsForTest.count == 1, "text annotation added")
+    guard let t0 = view.inlineAnnotationsForTest.first(where: { $0.kind == .text }) else {
+        check(false, "text annotation missing")
+        return
+    }
+    check(t0.text == "你好 UX04" && t0.aux == 320 && t0.maskData != nil, "text stored with mask and font size 320")
+    let mask0 = t0.maskData
+    let version0 = view.inlineVersionForTest
+    let undo0 = view.inlineHistoryCounts.undo
+    let redo0 = view.inlineHistoryCounts.redo
+    // Switch to rectangle so the first click selects instead of opening the editor.
+    view.keyDown(with: ux02Key(UInt16(kVK_ANSI_1), chars: "1"))
+    let center = viewPoint(of: InlinePoint(x16: (t0.start.x16 + t0.end.x16) / 2,
+                                           y16: (t0.start.y16 + t0.end.y16) / 2),
+                           in: sel, cropW: 434, cropH: 296)
+    // Full double-click sequence: click count 1 then click count 2.
+    inlineClick(view, at: center, clickCount: 1)
+    check(!view.inlineEditorActiveForTest, "single click only selects text")
+    inlineClick(view, at: center, clickCount: 2)
+    check(view.inlineEditorActiveForTest, "double-click opens text editor")
+    check(view.inlineEditorValueForTest == "你好 UX04",
+          "text editor starts with original text, got \(view.inlineEditorValueForTest ?? "nil")")
+    check(view.inlineEditorValueForTest != "320", "text editor must not show the font-size number")
+    check(view.inlineEditorAccessibilityLabelForTest == L10n.textEditorAccessibility,
+          "text editor uses the text accessibility label, got \(view.inlineEditorAccessibilityLabelForTest ?? "nil")")
+    // Digits, Return and Esc belong to the field/input method, never to tool shortcuts.
+    for code in [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9, kVK_ANSI_Equal] {
+        view.keyDown(with: ux02Key(UInt16(code)))
+    }
+    check(view.activeToolForTest == .rectangle, "digits while editing text must not switch tools")
+    check(!view.performKeyEquivalent(with: ux02Key(6, chars: "z", flags: .command)),
+          "command-Z while editing text stays with the field editor")
+    view.keyDown(with: ux02Key(36, chars: "\r"))
+    view.keyDown(with: ux02Key(53))
+    check(view.inlineEditorActiveForTest, "overlay keyDown keeps the field open for Return/Esc")
+    // Unchanged Return.
+    commitCurrentInlineEditor(view)
+    check(!view.inlineEditorActiveForTest, "Return closes the field")
+    check(view.inlineAnnotationsForTest.first?.text == "你好 UX04"
+          && view.inlineAnnotationsForTest.first?.maskData == mask0, "unchanged Return keeps text and mask")
+    check(view.inlineVersionForTest == version0, "unchanged Return keeps document version")
+    check(view.inlineHistoryCounts.undo == undo0 && view.inlineHistoryCounts.redo == redo0,
+          "unchanged Return keeps undo depth")
+    // Esc while editing.
+    inlineClick(view, at: center, clickCount: 2)
+    check(view.inlineEditorActiveForTest, "reopen text editor")
+    view.inlineCancelEditorForTest()
+    check(!view.inlineEditorActiveForTest, "Esc closes the field")
+    check(view.inlineAnnotationsForTest.first?.text == "你好 UX04" && view.inlineVersionForTest == version0,
+          "Esc keeps text and version")
+    // Focus loss commits the unchanged value as a no-op.
+    inlineClick(view, at: center, clickCount: 2)
+    if let field = view.inlineEditorFieldForTest {
+        view.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+    } else {
+        check(false, "text field missing on blur")
+    }
+    check(!view.inlineEditorActiveForTest, "blur closes the field")
+    check(view.inlineAnnotationsForTest.first?.text == "你好 UX04"
+          && view.inlineAnnotationsForTest.first?.maskData == mask0
+          && view.inlineVersionForTest == version0, "blur keeps text, mask and version")
+    check(view.inlineHistoryCounts.undo == undo0 && view.inlineHistoryCounts.redo == redo0,
+          "blur keeps undo depth")
+    // Edit one character: one undo restores the original, redo restores the edit.
+    inlineClick(view, at: center, clickCount: 2)
+    view.inlineCommitEditorForTest("你好 UX05")
+    check(view.inlineAnnotationsForTest.first?.text == "你好 UX05", "edited text committed")
+    check(view.inlineHistoryCounts.undo == undo0 + 1, "edit increments undo depth once")
+    view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+    check(view.inlineAnnotationsForTest.first?.text == "你好 UX04"
+          && view.inlineAnnotationsForTest.first?.maskData == mask0, "one undo restores original text and mask")
+    view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+    check(view.inlineAnnotationsForTest.first?.text == "你好 UX05", "redo restores edited text")
+    check(box.picks.isEmpty, "text editing must not trigger pin or output")
+    view.reset()
+}
+
+private func testInlineStepDoubleClickAndPreview() throws {
+    let (view, _, _) = try makeInlineView()
+    let box = InlinePickBox()
+    view.confirmInline = { box.picks.append(($0, $1)) }
+    ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+    let sel = view.selectedViewRect!
+    view.keyDown(with: ux02Key(UInt16(kVK_ANSI_8), chars: "8"))
+    check(view.activeToolForTest == .step, "8 selects step")
+    let freshLabel = view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? ""
+    check(freshLabel.contains("1"), "step preview starts at 1, got \(freshLabel)")
+    let p1 = CGPoint(x: 480, y: 350), p2 = CGPoint(x: 540, y: 340)
+    inlineClick(view, at: p1)
+    check(view.inlineAnnotationsForTest.map(\.aux) == [1], "first step placed")
+    let label2 = view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? ""
+    check(label2.contains("2"), "step preview shows 2 after placing 1, got \(label2)")
+    let icon2 = view.toolbarButton(id: "toolStep")?.image?.tiffRepresentation
+    inlineClick(view, at: p2)
+    check(view.inlineAnnotationsForTest.map(\.aux) == [1, 2], "second step placed")
+    let label3 = view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? ""
+    check(label3.contains("3"), "step preview shows 3 after placing 1,2, got \(label3)")
+    let icon3 = view.toolbarButton(id: "toolStep")?.image?.tiffRepresentation
+    check(icon2 != nil && icon3 != nil && icon2 != icon3, "step tool icon reflects the next number")
+    let menuTitle = view.overflowMenu().items.first { $0.title.hasPrefix(L10n.toolStep) }?.title ?? ""
+    check(menuTitle.contains("3"), "overflow menu shows the next number, got \(menuTitle)")
+    view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+    check(view.inlineAnnotationsForTest.map(\.aux) == [1], "undo leaves [1]")
+    check((view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("2"),
+          "step preview shows 2 after undo")
+    view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+    check(view.inlineAnnotationsForTest.map(\.aux) == [1, 2], "redo restores [1,2]")
+    check((view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("3"),
+          "step preview shows 3 after redo")
+
+    // Keep the step tool active: hit an existing marker first, edit with click count 1 then 2.
+    guard let step1 = view.inlineAnnotationsForTest.first(where: { $0.kind == .step && $0.aux == 1 }) else {
+        check(false, "step 1 missing before double-click checks")
+        view.reset()
+        return
+    }
+    let c1 = viewPoint(of: InlinePoint(x16: (step1.start.x16 + step1.end.x16) / 2,
+                                       y16: (step1.start.y16 + step1.end.y16) / 2),
+                       in: sel, cropW: 434, cropH: 296)
+    inlineClick(view, at: c1, clickCount: 1)
+    check(view.inlineAnnotationsForTest.count == 2, "single click with step tool does not add a step")
+    check(view.inlineSelectedIndexForTest == step1.index, "single click selects the existing step")
+    inlineClick(view, at: c1, clickCount: 2)
+    check(view.inlineEditorActiveForTest, "double-click opens the step editor")
+    check(view.inlineEditorValueForTest == "1", "step editor starts with 1, got \(view.inlineEditorValueForTest ?? "nil")")
+    check(view.inlineEditorAccessibilityLabelForTest == L10n.stepEditorAccessibility,
+          "step editor accessibility label")
+    for code in [kVK_ANSI_1, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9, kVK_ANSI_Equal] {
+        view.keyDown(with: ux02Key(UInt16(code)))
+    }
+    check(view.activeToolForTest == .step, "digits while renumbering must not switch tools")
+    view.inlineCommitEditorForTest("7")
+    check(view.inlineAnnotationsForTest.map(\.aux) == [7, 2],
+          "renumber yields [7,2], got \(view.inlineAnnotationsForTest.map(\.aux))")
+    check(view.inlineAnnotationsForTest.count == 2, "renumber does not add a layer")
+    check(box.picks.isEmpty, "renumber does not pin")
+    check((view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("8"),
+          "step preview follows the renumber to 8")
+    view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+    check(view.inlineAnnotationsForTest.map(\.aux) == [1, 2], "one undo restores [1,2]")
+    check((view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("3"),
+          "step preview returns to 3 after undo")
+    view.keyDown(with: ux02Key(6, chars: "z", flags: [.command, .shift]))
+    check(view.inlineAnnotationsForTest.map(\.aux) == [7, 2], "redo restores [7,2]")
+
+    // 999 is accepted, the preview shows the ceiling and overflow is rejected without wrapping.
+    guard let step7 = view.inlineAnnotationsForTest.first(where: { $0.aux == 7 }) else {
+        check(false, "step 7 missing before ceiling checks")
+        view.reset()
+        return
+    }
+    let c7 = viewPoint(of: InlinePoint(x16: (step7.start.x16 + step7.end.x16) / 2,
+                                       y16: (step7.start.y16 + step7.end.y16) / 2),
+                       in: sel, cropW: 434, cropH: 296)
+    inlineClick(view, at: c7, clickCount: 1)
+    inlineClick(view, at: c7, clickCount: 2)
+    check(view.inlineEditorActiveForTest, "double-click opens the step editor for 7")
+    view.inlineCommitEditorForTest("999")
+    check(view.inlineAnnotationsForTest.map(\.aux) == [999, 2],
+          "renumber yields [999,2], got \(view.inlineAnnotationsForTest.map(\.aux))")
+    check(view.inlineNextStepForTest() == nil, "no next number at 999")
+    let limitLabel = view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? ""
+    check(limitLabel.contains("999"), "step preview shows the 999 ceiling, got \(limitLabel)")
+    let countBefore = view.inlineAnnotationsForTest.count
+    inlineClick(view, at: CGPoint(x: 460, y: 320))
+    check(view.inlineAnnotationsForTest.count == countBefore, "999 rejects new steps without wrapping")
+    check((view.inlineNoticeForTest ?? "").contains(L10n.stepLimitReached), "999 limit notice shown")
+    // Invalid numbers are rejected without changing the layer.
+    guard let step999 = view.inlineAnnotationsForTest.first(where: { $0.aux == 999 }) else {
+        check(false, "step 999 missing before invalid-number checks")
+        view.reset()
+        return
+    }
+    let c999 = viewPoint(of: InlinePoint(x16: (step999.start.x16 + step999.end.x16) / 2,
+                                         y16: (step999.start.y16 + step999.end.y16) / 2),
+                         in: sel, cropW: 434, cropH: 296)
+    inlineClick(view, at: c999, clickCount: 1)
+    inlineClick(view, at: c999, clickCount: 2)
+    check(view.inlineEditorActiveForTest, "double-click opens the step editor for 999")
+    view.inlineCommitEditorForTest("1000")
+    check(view.inlineAnnotationsForTest.map(\.aux) == [999, 2], "1000 rejected without wrap")
+    check((view.inlineNoticeForTest ?? "").contains(L10n.stepLimitReached), "1000 limit notice")
+    view.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+    check(view.inlineAnnotationsForTest.map(\.aux) == [7, 2], "undo returns [7,2]")
+
+    // Moving and deleting with the step tool active never adds or consumes numbers.
+    guard let step2 = view.inlineAnnotationsForTest.first(where: { $0.aux == 2 }) else {
+        check(false, "step 2 missing before move/delete checks")
+        view.reset()
+        return
+    }
+    let c2 = viewPoint(of: InlinePoint(x16: (step2.start.x16 + step2.end.x16) / 2,
+                                       y16: (step2.start.y16 + step2.end.y16) / 2),
+                       in: sel, cropW: 434, cropH: 296)
+    inlineDrag(view, from: c2, to: CGPoint(x: c2.x + 18, y: c2.y - 10))
+    check(view.inlineAnnotationsForTest.count == 2, "dragging a step with the step tool does not add a step")
+    check(view.inlineAnnotationsForTest.map(\.aux) == [7, 2], "dragging keeps numbers")
+    check(view.inlineAnnotationsForTest.count > 1 && view.inlineAnnotationsForTest[1].start != step2.start,
+          "dragging moved the existing step")
+    guard view.inlineAnnotationsForTest.count > 1 else { view.reset(); return }
+    let moved2 = view.inlineAnnotationsForTest[1]
+    let c2m = viewPoint(of: InlinePoint(x16: (moved2.start.x16 + moved2.end.x16) / 2,
+                                        y16: (moved2.start.y16 + moved2.end.y16) / 2),
+                        in: sel, cropW: 434, cropH: 296)
+    inlineClick(view, at: c2m, clickCount: 1)
+    check(view.inlineSelectedIndexForTest == moved2.index, "click selects the moved step")
+    view.keyDown(with: ux02Key(51))
+    check(view.inlineAnnotationsForTest.map(\.aux) == [7], "delete removes only the selected step")
+    check((view.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("8"),
+          "preview follows deletion (max 7 -> next 8)")
+    view.reset()
+
+    // Undo branch and deferred callback timing.
+    try autoreleasepool {
+        let (branchView, branchHost, _) = try makeInlineView()
+        ux02Drag(branchView, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        branchView.keyDown(with: ux02Key(UInt16(kVK_ANSI_8), chars: "8"))
+        let b1 = CGPoint(x: 480, y: 350), b2 = CGPoint(x: 540, y: 340), b3 = CGPoint(x: 600, y: 330)
+        inlineClick(branchView, at: b1)
+        inlineClick(branchView, at: b2)
+        check(branchView.inlineAnnotationsForTest.map(\.aux) == [1, 2], "branch steps 1,2")
+        branchView.keyDown(with: ux02Key(6, chars: "z", flags: .command))
+        check(branchView.inlineAnnotationsForTest.map(\.aux) == [1], "branch undo to [1]")
+        check((branchView.toolbarButton(id: "toolStep")?.accessibilityLabel() ?? "").contains("2"),
+              "branch preview shows 2 after undo")
+        inlineClick(branchView, at: b3)
+        check(branchView.inlineAnnotationsForTest.map(\.aux) == [1, 2], "branch derives 2")
+        // Click count 1 and 2 arrive before the first placement completion.
+        branchHost.deferEdits = true
+        let p4 = CGPoint(x: 470, y: 300)
+        inlineClick(branchView, at: p4, clickCount: 1)
+        check(branchHost.pendingEdits.count == 1, "placement queued")
+        inlineClick(branchView, at: p4, clickCount: 2)
+        check(branchHost.pendingEdits.count == 1,
+              "second click while placement is pending does not queue another step")
+        check(branchView.inlineAnnotationsForTest.count == 2, "no confirmed layer before completion")
+        branchHost.flushEdits()
+        check(branchView.inlineAnnotationsForTest.map(\.aux) == [1, 2, 3],
+              "delayed placement adds step 3, got \(branchView.inlineAnnotationsForTest.map(\.aux))")
+        check(branchView.inlineEditorActiveForTest, "double-click on pending marker opens the editor after acceptance")
+        check(branchView.inlineEditorValueForTest == "3",
+              "pending marker editor shows 3, got \(branchView.inlineEditorValueForTest ?? "nil")")
+        if branchView.inlineEditorActiveForTest {
+            branchView.inlineCommitEditorForTest("5")
+        }
+        check(branchView.inlineAnnotationsForTest.map(\.aux) == [1, 2, 5], "edited pending marker to 5")
+        // Clicks arriving before the inline document finishes opening.
+        let (openView, openHost, _) = try makeInlineView()
+        openHost.autoCompleteOpen = false
+        ux02Drag(openView, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        openView.keyDown(with: ux02Key(UInt16(kVK_ANSI_8), chars: "8"))
+        let p = CGPoint(x: 520, y: 340)
+        inlineClick(openView, at: p, clickCount: 1)
+        check(openHost.openRequests == 1, "inline open started")
+        inlineClick(openView, at: p, clickCount: 2)
+        openHost.completeOpen()
+        check(openView.inlineAnnotationsForTest.count == 1, "pending clicks place exactly one step")
+        if openView.inlineEditorActiveForTest {
+            openView.inlineCommitEditorForTest("4")
+        }
+        check(openView.inlineAnnotationsForTest.map(\.aux) == [4],
+              "pending double-click places and edits one step, got \(openView.inlineAnnotationsForTest.map(\.aux))")
+        branchView.reset()
+        openView.reset()
+    }
+}
+
+private func testInlineOutputRevokedOnFailure() throws {
+    func freshView() throws -> (SelectionView, FakeInlineHost, InlinePickBox, CGRect) {
+        let (view, host, _) = try makeInlineView()
+        let box = InlinePickBox()
+        view.confirmInline = { box.picks.append(($0, $1)) }
+        ux02Drag(view, from: CGPoint(x: 420, y: 260), to: CGPoint(x: 637, y: 408))
+        return (view, host, box, view.selectedViewRect!)
+    }
+    // Copy: mosaic in flight, Return, then SP_LIMIT revokes the deferred output.
+    do {
+        let (view, host, box, _) = try freshView()
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_6), chars: "6"))
+        check(view.activeToolForTest == .mosaic, "6 selects mosaic")
+        host.deferEdits = true
+        inlineDrag(view, from: CGPoint(x: 455, y: 340), to: CGPoint(x: 520, y: 300))
+        check(host.pendingEdits.count == 1, "mosaic edit queued")
+        view.keyDown(with: ux02Key(36, chars: "\r"))
+        check(box.picks.isEmpty, "Return defers output while an edit is pending")
+        host.completeNextEdit(fail: CaptureFailure(Int32(SP_LIMIT)))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "failed edit revokes the deferred copy output")
+        check(view.inlineNoticeForTest == L10n.inlineEditFailed(CaptureFailure(Int32(SP_LIMIT)).localizedDescription),
+              "localized failure notice, got \(view.inlineNoticeForTest ?? "nil")")
+        check(view.inlineAnnotationsForTest.isEmpty, "failed mosaic adds no layer")
+        check(view.inlineReadyForTest, "document stays ready for retry")
+        host.deferEdits = false
+        inlineDrag(view, from: CGPoint(x: 455, y: 340), to: CGPoint(x: 520, y: 300))
+        check(view.inlineAnnotationsForTest.contains { $0.kind == .mosaic }, "retry mosaic accepted")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "a later success must not re-arm the revoked output")
+        view.keyDown(with: ux02Key(36, chars: "\r"))
+        check(box.picks.count == 1 && box.picks.first?.1 == .copy, "re-confirmed Return outputs once")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.count == 1, "no duplicate output after re-confirmation")
+        view.reset()
+    }
+    // Save and editor transfer share the same deferred path.
+    for destination in [Destination.save, .edit] {
+        let (view, host, box, _) = try freshView()
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_6), chars: "6"))
+        host.deferEdits = true
+        inlineDrag(view, from: CGPoint(x: 455, y: 340), to: CGPoint(x: 520, y: 300))
+        if destination == .save {
+            _ = view.performKeyEquivalent(with: ux02Key(1, chars: "s", flags: .command))
+        } else {
+            view.keyDown(with: ux02Key(14, chars: "e"))
+        }
+        check(box.picks.isEmpty, "\(destination) deferred while an edit is pending")
+        host.completeNextEdit(fail: CaptureFailure(Int32(SP_LIMIT)))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "failed edit revokes deferred \(destination)")
+        host.deferEdits = false
+        inlineDrag(view, from: CGPoint(x: 455, y: 340), to: CGPoint(x: 520, y: 300))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "success must not re-fire revoked \(destination)")
+        if destination == .save {
+            _ = view.performKeyEquivalent(with: ux02Key(1, chars: "s", flags: .command))
+        } else {
+            view.keyDown(with: ux02Key(14, chars: "e"))
+        }
+        check(box.picks.count == 1 && box.picks.first?.1 == destination,
+              "re-confirmed \(destination) outputs exactly once")
+        view.reset()
+    }
+    // Esc cancels a deferred output even while the mosaic notice is visible.
+    do {
+        let (view, host, box, _) = try freshView()
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_6), chars: "6"))
+        check((view.inlineNoticeForTest ?? "").contains(L10n.mosaicNotRedaction), "mosaic notice visible")
+        host.deferEdits = true
+        inlineDrag(view, from: CGPoint(x: 455, y: 340), to: CGPoint(x: 520, y: 300))
+        view.keyDown(with: ux02Key(36, chars: "\r"))
+        check(box.picks.isEmpty, "Return deferred with notice visible")
+        view.keyDown(with: ux02Key(53))
+        host.completeNextEdit()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "Esc cancels deferred output even when a notice is visible")
+        check(view.inlineAnnotationsForTest.contains { $0.kind == .mosaic }, "accepted edit stays after Esc")
+        view.reset()
+    }
+    // Mid-queue failure: first op succeeds, second fails; output stays revoked.
+    do {
+        let (view, host, box, _) = try freshView()
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_1), chars: "1"))
+        host.deferEdits = true
+        inlineDrag(view, from: CGPoint(x: 450, y: 370), to: CGPoint(x: 490, y: 330))
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_5), chars: "5"))
+        inlineDrag(view, from: CGPoint(x: 520, y: 370), to: CGPoint(x: 570, y: 320))
+        check(host.pendingEdits.count == 1, "second op waits in the overlay queue")
+        view.keyDown(with: ux02Key(36, chars: "\r"))
+        host.completeNextEdit()
+        check(host.pendingEdits.count == 1, "second op dispatched after the first succeeds")
+        host.completeNextEdit(fail: CaptureFailure(Int32(SP_LIMIT)))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "mid-queue failure revokes deferred output")
+        check(view.inlineAnnotationsForTest.map(\.kind) == [.rectangle], "first layer kept, failed draft removed")
+        check(view.inlineHistoryCounts.undo == 1, "history counts only the accepted edit")
+        host.deferEdits = false
+        inlineDrag(view, from: CGPoint(x: 520, y: 370), to: CGPoint(x: 570, y: 320))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "later success must not re-arm the revoked output")
+        view.reset()
+    }
+    // Preview installation failure after an accepted edit.
+    do {
+        let (view, host, box, _) = try freshView()
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_6), chars: "6"))
+        host.deferEdits = true
+        inlineDrag(view, from: CGPoint(x: 455, y: 340), to: CGPoint(x: 520, y: 300))
+        view.keyDown(with: ux02Key(36, chars: "\r"))
+        var failOnce = true
+        view.inlinePreviewBuilder = { snapshot in
+            if failOnce {
+                failOnce = false
+                throw CaptureFailure(11)
+            }
+            return try InlineImage.make(pixels: snapshot.frame.pixels, size: snapshot.frame.size)
+        }
+        host.completeNextEdit()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "preview install failure revokes deferred output")
+        check(view.inlinePreviewStaleForTest, "preview marked stale after install failure")
+        check(view.inlinePreviewLayerHiddenForTest && !view.inlinePreviewLayerHasContentsForTest,
+              "stale preview layer hidden")
+        check(view.inlinePreviewImageForTest == nil, "stale preview pixels released")
+        check(view.inlineAnnotationsForTest.contains { $0.kind == .mosaic }, "accepted edit kept in document state")
+        check(view.inlineVersionForTest == 1, "version follows the accepted edit")
+        check(view.inlineNoticeForTest == L10n.inlineEditFailed(CaptureFailure(11).localizedDescription),
+              "preview failure notice, got \(view.inlineNoticeForTest ?? "nil")")
+        // Re-confirming refreshes the preview and outputs exactly once.
+        view.keyDown(with: ux02Key(36, chars: "\r"))
+        check(!view.inlinePreviewStaleForTest, "re-confirm refreshes the stale preview")
+        check(box.picks.count == 1, "after refresh the confirmation outputs exactly once")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.count == 1, "single output after refresh")
+        view.reset()
+    }
+    // Initial inline open failure also clears a queued output.
+    do {
+        let (view, host, box, _) = try freshView()
+        host.autoCompleteOpen = false
+        view.keyDown(with: ux02Key(UInt16(kVK_ANSI_7), chars: "7"))
+        inlineClick(view, at: CGPoint(x: 470, y: 340))
+        check(host.openRequests == 1, "inline open pending")
+        view.keyDown(with: ux02Key(36, chars: "\r"))
+        check(box.picks.isEmpty, "Return deferred while inline opens")
+        view.inlinePreviewBuilder = { _ in throw CaptureFailure(11) }
+        host.completeOpen()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(box.picks.isEmpty, "initial preview install failure revokes queued output")
+        check(!view.inlineReadyForTest, "failed initial open leaves no ready document")
+        check(view.inlineNoticeForTest == L10n.inlineEditFailed(CaptureFailure(11).localizedDescription),
+              "initial preview failure notice")
+        view.reset()
+    }
+}
+
 func menuToolbarTests() throws {
     _ = NSApplication.shared
     testLanguageResolutionAndCatalog()
@@ -1306,6 +1883,11 @@ func menuToolbarTests() throws {
     try testInlineObjectEditingAndConstraints()
     try testInlineFoldedToolbarAndMenus()
     try testInlineUX04Tools()
+    try testInlineAnnotationShortcutMapping()
+    try testInlineTextEditorProtectsOriginal()
+    try testInlineStepDoubleClickAndPreview()
+    try testInlineOutputRevokedOnFailure()
+    flushChecks("UX04.1 inline interaction")
     precondition(capture_budget_used() == 0)
     print("Swift UX02/UX03 status menu, adaptive toolbar, inline annotation, L10n (zh-Hans/en), Light/Dark and accessibility checks passed")
 }

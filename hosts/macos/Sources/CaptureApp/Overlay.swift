@@ -276,6 +276,9 @@ final class SelectionView: NSView {
     private var inlineUndoCount = 0
     private var inlineRedoCount = 0
     private var inlineBusy = false
+    private var inlinePreviewStale = false
+    private var inlineLastSnapshot: InlineSnapshot?
+    private var pendingStepEditDraftID: Int?
     private var inlinePendingOps: [PendingInlineOp] = []
     private var pendingDrafts: [PendingInlineDraft] = []
     private var nextDraftID = 0
@@ -287,7 +290,7 @@ final class SelectionView: NSView {
     private var inlineEditingTextIndex: Int?
     private var inlineEditingStepIndex: Int?
     private var inlineTextOrigin: InlinePoint = InlinePoint(x16: 0, y16: 0)
-    private var pendingInlineClick: (tool: InlineTool, local: InlinePoint)?
+    private var pendingInlineClick: (tool: InlineTool, local: InlinePoint, clickCount: Int)?
     private static let inlineStepSidePx: Int64 = 44
     private static let inlineMosaicBlockPx: UInt32 = 12
 
@@ -330,6 +333,15 @@ final class SelectionView: NSView {
     var inlinePreviewImageForTest: CGImage? { inlinePreviewImage }
     var inlineBaseImageForTest: CGImage? { inlineBaseImage }
     var inlineEditorActiveForTest: Bool { inlineTextField != nil }
+    var inlineVersionForTest: UInt64 { inlineVersion }
+    var inlineEditorFieldForTest: NSTextField? { inlineTextField }
+    var inlineEditorValueForTest: String? { inlineTextField?.stringValue }
+    var inlineEditorAccessibilityLabelForTest: String? { inlineTextField?.accessibilityLabel() }
+    var inlinePreviewStaleForTest: Bool { inlinePreviewStale }
+    var inlinePreviewLayerHiddenForTest: Bool { inlinePreviewLayer.isHidden }
+    var inlinePreviewLayerHasContentsForTest: Bool { inlinePreviewLayer.contents != nil }
+    // Test seam: lets harnesses inject a preview installation failure after an accepted edit.
+    var inlinePreviewBuilder: ((InlineSnapshot) throws -> CGImage)?
 
     func inlineCommitEditorForTest(_ value: String) {
         inlineTextField?.stringValue = value
@@ -368,13 +380,15 @@ final class SelectionView: NSView {
         menu.autoenablesItems = false
         let editable = !hasConfirmed && !inlineOutputInFlight
         for tool in InlineTool.allCases {
-            let item = NSMenuItem(title: tool.title, action: #selector(menuSelectTool(_:)), keyEquivalent: tool.shortcut)
+            let title = toolTitle(tool)
+            let item = NSMenuItem(title: title, action: #selector(menuSelectTool(_:)), keyEquivalent: tool.shortcut)
             item.keyEquivalentModifierMask = []
             item.target = self
             item.tag = Int(tool.rawValue)
             item.state = activeTool == tool ? .on : .off
-            item.image = tool.icon.image(pointSize: 12.5, description: tool.title)
-            item.toolTip = L10n.tooltip(tool.title, shortcut: tool.shortcut)
+            item.image = toolImage(tool, pointSize: 12.5)
+                ?? tool.icon.image(pointSize: 12.5, description: title)
+            item.toolTip = L10n.tooltip(title, shortcut: tool.shortcut)
             item.isEnabled = editable
             menu.addItem(item)
         }
@@ -519,6 +533,9 @@ final class SelectionView: NSView {
         inlineUndoCount = 0
         inlineRedoCount = 0
         inlineBusy = false
+        inlinePreviewStale = false
+        inlineLastSnapshot = nil
+        pendingStepEditDraftID = nil
         inlinePendingOps = []
         pendingDrafts = []
         liveDraft = nil
@@ -698,6 +715,9 @@ final class SelectionView: NSView {
         inlineUndoCount = 0
         inlineRedoCount = 0
         inlineBusy = false
+        inlinePreviewStale = false
+        inlineLastSnapshot = nil
+        pendingStepEditDraftID = nil
         inlinePendingOps = []
         pendingDrafts = []
         liveDraft = nil
@@ -955,14 +975,46 @@ final class SelectionView: NSView {
         }
     }
 
+    private func pendingStepDraft(at point: CGPoint) -> PendingInlineDraft? {
+        guard let sel = selectedViewRect else { return nil }
+        let cropW = cropPixelWidth, cropH = cropPixelHeight
+        for draft in pendingDrafts.reversed() where draft.replacesIndex == nil && draft.annotation.kind == .step {
+            let b = draft.annotation.bounds
+            let p0 = inlineViewPoint(InlinePoint(x16: b.minX, y16: b.minY), sel: sel, cropW: cropW, cropH: cropH)
+            let p1 = inlineViewPoint(InlinePoint(x16: b.maxX, y16: b.maxY), sel: sel, cropW: cropW, cropH: cropH)
+            let rect = CGRect(x: min(p0.x, p1.x), y: min(p0.y, p1.y),
+                              width: abs(p1.x - p0.x), height: abs(p1.y - p0.y))
+            if rect.insetBy(dx: -3, dy: -3).contains(point) { return draft }
+        }
+        return nil
+    }
+
+    private func toolTitle(_ tool: InlineTool) -> String {
+        guard tool == .step else { return tool.title }
+        if let next = Self.nextStepNumber(in: effectiveAnnotations()) {
+            return L10n.stepToolNext(Int(next))
+        }
+        return L10n.stepToolAtLimit
+    }
+
+    private func toolImage(_ tool: InlineTool, pointSize: CGFloat) -> NSImage? {
+        guard tool == .step else { return nil }
+        return StepToolIcon.image(next: Self.nextStepNumber(in: effectiveAnnotations()),
+                                  description: toolTitle(tool), pointSize: pointSize)
+    }
+
     private func makeToolButtons(iconWidth: CGFloat) -> [ToolbarActionButton] {
         InlineTool.allCases.map { tool in
+            let title = toolTitle(tool)
             let button = ToolbarActionButton(
-                id: toolIdentifier(tool), icon: tool.icon, title: tool.title,
+                id: toolIdentifier(tool), icon: tool.icon, title: title,
                 shortcut: tool.shortcut, role: .toolToggle(selected: activeTool == tool),
                 iconWidth: iconWidth, target: self, action: #selector(toolButtonPressed(_:))
             )
             button.tag = Int(tool.rawValue)
+            if let image = toolImage(tool, pointSize: iconWidth >= 30 ? 15 : 13) {
+                button.setCustomImage(image)
+            }
             return button
         }
     }
@@ -1945,11 +1997,15 @@ final class SelectionView: NSView {
                     if let pt = self.hoverPoint { self.applyCursor(at: pt) }
                 } catch {
                     self.inlineActive = false
+                    self.pendingInlineClick = nil
+                    self.revokeDeferredInlineOutput()
                     self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
                     self.rebuildHUD()
                 }
             case .failure(let error):
                 self.inlineActive = false
+                self.pendingInlineClick = nil
+                self.revokeDeferredInlineOutput()
                 self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
                 self.rebuildHUD()
             }
@@ -1969,26 +2025,75 @@ final class SelectionView: NSView {
         needsDisplay = true
     }
 
+    private func makeInlinePreviewImage(_ snapshot: InlineSnapshot) throws -> CGImage {
+        if let inlinePreviewBuilder { return try inlinePreviewBuilder(snapshot) }
+        return try InlineImage.make(pixels: snapshot.frame.pixels, size: snapshot.frame.size)
+    }
+
     private func installInlineSnapshot(_ snapshot: InlineSnapshot, initial: Bool) throws {
-        let image = try InlineImage.make(pixels: snapshot.frame.pixels, size: snapshot.frame.size)
+        let image = try makeInlinePreviewImage(snapshot)
+        applyInlineDocument(snapshot, preview: image, initial: initial)
+    }
+
+    // The Rust edit was accepted even though its preview could not be built:
+    // adopt the document state, drop the stale pixels and block output until a
+    // later snapshot or an explicit refresh installs a fresh preview.
+    private func adoptInlineDocumentWithoutPreview(_ snapshot: InlineSnapshot) {
+        applyInlineDocument(snapshot, preview: nil, initial: false)
+    }
+
+    private func applyInlineDocument(_ snapshot: InlineSnapshot, preview: CGImage?, initial: Bool) {
         inlineVersion = snapshot.frame.version
         inlineAnnotations = snapshot.annotations
         inlineCropWidth = snapshot.frame.size.width
         inlineCropHeight = snapshot.frame.size.height
-        if initial { inlineBaseImage = image }
-        inlinePreviewImage = image
+        inlineLastSnapshot = snapshot
         inlineReady = true
-        if let sel = selectedViewRect {
-            inlinePreviewLayer.frame = sel
-            inlineVectorLayer.frame = sel
-            inlineHandlesLayer.frame = sel
+        if let preview {
+            if initial { inlineBaseImage = preview }
+            inlinePreviewImage = preview
+            inlinePreviewStale = false
+            if let sel = selectedViewRect {
+                inlinePreviewLayer.frame = sel
+                inlineVectorLayer.frame = sel
+                inlineHandlesLayer.frame = sel
+            }
+            inlinePreviewLayer.contentsScale = viewScale
+            inlineVectorLayer.contentsScale = viewScale
+            inlineHandlesLayer.contentsScale = viewScale
+            inlinePreviewLayer.contents = preview
+            inlinePreviewLayer.isHidden = false
+        } else {
+            inlinePreviewStale = true
+            inlinePreviewImage = nil
+            inlinePreviewLayer.contents = nil
+            inlinePreviewLayer.isHidden = true
         }
-        inlinePreviewLayer.contentsScale = viewScale
-        inlineVectorLayer.contentsScale = viewScale
-        inlineHandlesLayer.contentsScale = viewScale
-        inlinePreviewLayer.contents = image
-        inlinePreviewLayer.isHidden = false
         updateInlineVectorOverlay()
+    }
+
+    // Retry installing the last accepted snapshot. Used by an explicit
+    // confirmation after a preview failure; never changes the Rust document.
+    @discardableResult
+    private func refreshInlinePreview() -> Bool {
+        guard let snapshot = inlineLastSnapshot else { return false }
+        do {
+            try installInlineSnapshot(snapshot, initial: false)
+            rebuildHUD()
+            return true
+        } catch {
+            inlinePreviewStale = true
+            inlinePreviewImage = nil
+            inlinePreviewLayer.contents = nil
+            inlinePreviewLayer.isHidden = true
+            inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
+            rebuildHUD()
+            return false
+        }
+    }
+
+    private func revokeDeferredInlineOutput() {
+        deferredInlineOutput = nil
     }
 
     private func removePendingDraft(draftID: Int?) {
@@ -2059,6 +2164,7 @@ final class SelectionView: NSView {
         let op = inlinePendingOps.removeFirst()
         guard let edit = inlineEdit else {
             removePendingDraft(draftID: op.draftID)
+            revokeDeferredInlineOutput()
             inlineNoticeText = L10n.inlineEditFailed(CaptureFailure(Int32(SP_BUSY)).localizedDescription)
             validateInlineSelection()
             rebuildHUD()
@@ -2074,9 +2180,22 @@ final class SelectionView: NSView {
             switch result {
             case .success(let snapshot):
                 self.removePendingDraft(draftID: op.draftID)
+                let opensStepEditor = op.draftID != nil && self.pendingStepEditDraftID == op.draftID
+                if opensStepEditor { self.pendingStepEditDraftID = nil }
+                var previewInstalled = true
                 do {
                     try self.installInlineSnapshot(snapshot, initial: false)
-                    self.updateHistoryCounts(after: op)
+                } catch {
+                    // The Rust edit was accepted but its preview could not be built:
+                    // keep the accepted document, hide the stale image, revoke any
+                    // deferred output and keep the failure visible for retry.
+                    previewInstalled = false
+                    self.adoptInlineDocumentWithoutPreview(snapshot)
+                    self.revokeDeferredInlineOutput()
+                    self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
+                }
+                self.updateHistoryCounts(after: op)
+                if previewInstalled {
                     if case .append = op, let last = self.inlineAnnotations.last {
                         self.selectedAnnotationIndex = last.index
                     } else {
@@ -2085,13 +2204,19 @@ final class SelectionView: NSView {
                     if self.activeTool != .mosaic {
                         self.inlineNoticeText = nil
                     }
-                } catch {
-                    self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
-                    self.updateInlineVectorOverlay()
+                } else {
+                    self.validateInlineSelection()
                 }
                 self.rebuildHUD()
+                if opensStepEditor, previewInstalled, let last = self.inlineAnnotations.last,
+                   last.kind == .step {
+                    self.selectedAnnotationIndex = last.index
+                    self.beginInlineTextEdit(textIndex: nil, stepIndex: last.index, at: nil)
+                }
             case .failure(let error):
                 self.removePendingDraft(draftID: op.draftID)
+                if op.draftID != nil, self.pendingStepEditDraftID == op.draftID { self.pendingStepEditDraftID = nil }
+                self.revokeDeferredInlineOutput()
                 self.inlineNoticeText = L10n.inlineEditFailed(error.localizedDescription)
                 self.validateInlineSelection()
                 self.rebuildHUD()
@@ -2102,7 +2227,8 @@ final class SelectionView: NSView {
 
     private func maybeDispatchDeferredOutput() {
         guard let destination = deferredInlineOutput, inlineActive, inlineReady, !inlineBusy,
-              inlinePendingOps.isEmpty, !inlineOutputInFlight, !hasConfirmed else { return }
+              inlinePendingOps.isEmpty, !inlineOutputInFlight, !hasConfirmed,
+              !inlinePreviewStale else { return }
         switch interaction {
         case .drawing, .draggingObject: return
         default: break
@@ -2112,7 +2238,7 @@ final class SelectionView: NSView {
     }
 
     private func fireInlineOutput(_ destination: Destination) {
-        guard !hasConfirmed, inlineActive, let px = selectedPixels else { return }
+        guard !hasConfirmed, inlineActive, !inlinePreviewStale, let px = selectedPixels else { return }
         guard let handler = confirmInline else {
             inlineNoticeText = L10n.inlineEditFailed(CaptureFailure(Int32(SP_BUSY)).localizedDescription)
             rebuildHUD()
@@ -2224,11 +2350,13 @@ final class SelectionView: NSView {
         inlineVectorLayer.frame = sel
         inlineHandlesLayer.frame = sel
         let needsVector = liveDraft != nil || !pendingDrafts.isEmpty
-        if inlineReady {
+        if inlineReady && !inlinePreviewStale {
             inlinePreviewLayer.isHidden = false
             inlinePreviewLayer.contents = needsVector ? inlineBaseImage : inlinePreviewImage
         } else {
+            // Never show stale pixels after a preview installation failure.
             inlinePreviewLayer.isHidden = true
+            inlinePreviewLayer.contents = nil
         }
         if needsVector {
             inlineVectorLayer.isHidden = false
@@ -2670,21 +2798,36 @@ final class SelectionView: NSView {
         guard let pending = pendingInlineClick else { return }
         pendingInlineClick = nil
         guard inlineActive, inlineReady, inlineEditingEnabled else { return }
+        let loc = inlineViewPoint(pending.local)
         switch pending.tool {
         case .text:
-            if let hit = hitAnnotation(at: inlineViewPoint(pending.local)) , hit.kind == .text {
+            if let hit = hitAnnotation(at: loc), hit.kind == .text {
+                selectedAnnotationIndex = hit.index
                 beginInlineTextEdit(textIndex: hit.index, stepIndex: nil, at: nil)
+            } else if pending.clickCount >= 2, let hit = hitAnnotation(at: loc), hit.kind == .step {
+                selectedAnnotationIndex = hit.index
+                beginInlineTextEdit(textIndex: nil, stepIndex: hit.index, at: nil)
             } else {
                 beginInlineTextEdit(textIndex: nil, stepIndex: nil, at: pending.local)
             }
         case .step:
-            placeStep(at: pending.local)
+            if let hit = hitAnnotation(at: loc) {
+                // Existing markers win over placement: select, then edit on a double click.
+                selectedAnnotationIndex = hit.index
+                if pending.clickCount >= 2, hit.kind == .step {
+                    beginInlineTextEdit(textIndex: nil, stepIndex: hit.index, at: nil)
+                } else {
+                    rebuildHUD()
+                }
+            } else {
+                placeStep(at: pending.local, editAfter: pending.clickCount >= 2)
+            }
         default:
             break
         }
     }
 
-    private func placeStep(at local: InlinePoint) {
+    private func placeStep(at local: InlinePoint, editAfter: Bool = false) {
         guard inlineActive, inlineReady, inlineEditingEnabled else { return }
         guard Self.nextStepNumber(in: effectiveAnnotations()) != nil else {
             inlineNoticeText = L10n.stepLimitReached
@@ -2701,6 +2844,7 @@ final class SelectionView: NSView {
         nextDraftID += 1
         pendingDrafts.append(PendingInlineDraft(id: id, annotation: draft, replacesIndex: nil))
         inlinePendingOps.append(.append(kind: .step, payload: InlinePayload(annotation: draft), draftID: id))
+        if editAfter { pendingStepEditDraftID = id }
         dispatchNextInlineEdit()
         updateInlineVectorOverlay()
         rebuildHUD()
@@ -2712,26 +2856,28 @@ final class SelectionView: NSView {
         inlineTextField = nil
         inlineEditingTextIndex = textIndex
         inlineEditingStepIndex = stepIndex
+        // Initialize by object type: step editors show the number, text editors
+        // show the original string (never the stored font-size value).
         let editing: InlineAnnotation?
-        if let textIndex {
-            editing = inlineAnnotations.first(where: { $0.index == textIndex && $0.kind == .text })
-        } else if let stepIndex {
+        if let stepIndex {
             editing = inlineAnnotations.first(where: { $0.index == stepIndex && $0.kind == .step })
+            if editing == nil { inlineEditingStepIndex = nil; return }
+        } else if let textIndex {
+            editing = inlineAnnotations.first(where: { $0.index == textIndex && $0.kind == .text })
+            if editing == nil { inlineEditingTextIndex = nil; return }
         } else {
             editing = nil
         }
-        if textIndex != nil && editing == nil { inlineEditingTextIndex = nil; return }
-        if stepIndex != nil && editing == nil { inlineEditingStepIndex = nil; return }
         guard let sel = selectedViewRect else { return }
         let field: NSTextField
-        if let step = editing {
+        if let step = editing, step.kind == .step, inlineEditingStepIndex != nil {
             let cx = inlineViewPoint(InlinePoint(x16: (step.start.x16 + step.end.x16) / 2,
                                                  y16: (step.start.y16 + step.end.y16) / 2),
                                      sel: sel, cropW: cropPixelWidth, cropH: cropPixelHeight)
             field = NSTextField(frame: CGRect(x: cx.x - 36, y: cx.y - 12, width: 72, height: 24))
             field.stringValue = "\(step.aux)"
             field.setAccessibilityLabel(L10n.stepEditorAccessibility)
-        } else if let text = editing {
+        } else if let text = editing, text.kind == .text, inlineEditingTextIndex != nil {
             let b = text.bounds
             let topLeft = InlinePoint(x16: b.minX, y16: b.minY)
             let p = inlineViewPoint(topLeft, sel: sel, cropW: cropPixelWidth, cropH: cropPixelHeight)
@@ -2859,6 +3005,14 @@ final class SelectionView: NSView {
     private func mouseDownInline(at loc: CGPoint, clickCount: Int) {
         guard let sel = selectedViewRect, let px = selectedPixels else { return }
         let local = inlinePoint(from: loc)
+        guard inlineReady else {
+            // The document snapshot is still on its way: remember the latest
+            // click (including its count) so it is applied once it arrives.
+            if let tool = activeTool, tool == .text || tool == .step {
+                pendingInlineClick = (tool, local, clickCount)
+            }
+            return
+        }
         if clickCount >= 2 {
             if let hit = hitAnnotation(at: loc), hit.kind == .text {
                 selectedAnnotationIndex = hit.index
@@ -2881,7 +3035,25 @@ final class SelectionView: NSView {
             return
         }
         if let tool = activeTool, tool == .step {
-            placeStep(at: local)
+            if let hit = hitAnnotation(at: loc) {
+                // Existing markers win over placement: select now, drag to move,
+                // double-click to renumber. Only blank canvas places a new step.
+                selectedAnnotationIndex = hit.index
+                liveDraft = nil
+                liveDraftReplacesIndex = nil
+                interaction = .draggingObject(index: hit.index, mode: .move, original: hit,
+                                              start: local, current: local)
+                rebuildHUD()
+                applyCursor(at: loc)
+                return
+            }
+            if clickCount >= 2, let pending = pendingStepDraft(at: loc) {
+                // The first click is still being committed by the worker; open
+                // its editor as soon as the accepted snapshot arrives.
+                pendingStepEditDraftID = pending.id
+                return
+            }
+            placeStep(at: local, editAfter: clickCount >= 2)
             return
         }
         if sel.insetBy(dx: -10, dy: -10).contains(loc),
@@ -3130,7 +3302,7 @@ final class SelectionView: NSView {
             if let tool = activeTool {
                 let local = inlinePoint(from: loc)
                 if tool == .text || tool == .step {
-                    pendingInlineClick = (tool, local)
+                    pendingInlineClick = (tool, local, event.clickCount)
                     liveDraft = nil
                     liveDraftReplacesIndex = nil
                     beginInlineOpenIfNeeded()
@@ -3304,6 +3476,10 @@ final class SelectionView: NSView {
             case .drawing, .draggingObject: return
             default: break
             }
+            if inlinePreviewStale {
+                // Never output stale pixels: try to re-sync the accepted document first.
+                guard refreshInlinePreview() else { return }
+            }
             if !inlineReady || inlineOpening || inlineBusy || !inlinePendingOps.isEmpty {
                 deferredInlineOutput = destination
                 return
@@ -3368,13 +3544,15 @@ final class SelectionView: NSView {
                 rebuildHUD()
                 return
             }
-            if inlineNoticeText != nil {
-                inlineNoticeText = nil
+            if deferredInlineOutput != nil {
+                // Cancel a queued output first, even while a notice is visible.
+                revokeDeferredInlineOutput()
                 rebuildHUD()
                 return
             }
-            if deferredInlineOutput != nil {
-                deferredInlineOutput = nil
+            if inlineNoticeText != nil {
+                inlineNoticeText = nil
+                rebuildHUD()
                 return
             }
             if inlineActive, selectedAnnotationIndex != nil {
@@ -3423,11 +3601,6 @@ final class SelectionView: NSView {
             manualToolbarOrigin = nil
             scrollNoticeText = nil
             rebuildHUD()
-        case 18, 19, 20, 21, 22, 23, 24, 25, 26: // 1-9 annotation tools.
-            guard flags.isEmpty else { return }
-            if let tool = InlineTool(rawValue: UInt32(event.keyCode - 17)) {
-                selectTool(tool, toggle: true)
-            }
         case 1 where !flags.contains(.command): if !inlineActive { scrollSelection() }
         case 8 where !flags.contains(.command):
             if !inlineActive {
@@ -3440,7 +3613,13 @@ final class SelectionView: NSView {
             if flags == .command { undoInline() }
             else if flags == [.command, .shift] { redoInline() }
             else { super.keyDown(with: event) }
-        default: super.keyDown(with: event)
+        default:
+            // Shared ANSI key-code rule for the nine annotation tools; "=" switches nothing.
+            if flags.isEmpty, let tool = AnnotationShortcut.tool(forKeyCode: event.keyCode) {
+                selectTool(tool, toggle: true)
+            } else {
+                super.keyDown(with: event)
+            }
         }
     }
 

@@ -97,6 +97,33 @@ enum ActionIcon: CaseIterable {
     }
 }
 
+// Step tool icon that visibly shows the next number (or the 999 ceiling).
+enum StepToolIcon {
+    static func image(next: UInt32?, description: String, pointSize: CGFloat = 13.5) -> NSImage {
+        let side = max(14, pointSize + 2)
+        let img = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            NSColor.labelColor.setStroke()
+            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.1, dy: 1.1))
+            ring.lineWidth = 1.2
+            ring.stroke()
+            let text = next.map { "\($0)" } ?? "999"
+            let fontSize: CGFloat = text.count >= 3 ? side * 0.36 : (text.count == 2 ? side * 0.46 : side * 0.58)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .bold),
+                .foregroundColor: NSColor.labelColor,
+            ]
+            let str = text as NSString
+            let size = str.size(withAttributes: attrs)
+            str.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2 + 0.2),
+                     withAttributes: attrs)
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = description
+        return img
+    }
+}
+
 enum ToolbarButtonRole: Equatable {
     case standard
     case primaryCopy
@@ -116,6 +143,7 @@ final class ToolbarActionButton: NSButton {
     private(set) var baseLabel: String
     private(set) var disabledReason: String?
     private var iconKind: ActionIcon?
+    private var customImage: NSImage?
     private var showsTitleText: Bool
     private let iconWidth: CGFloat
     private var hovered = false
@@ -166,7 +194,9 @@ final class ToolbarActionButton: NSButton {
         shortcutHint = shortcut
         disabledReason = reason
         self.title = showsTitleText ? title : ""
-        if let iconKind {
+        if let customImage {
+            image = customImage
+        } else if let iconKind {
             let weight: NSFont.Weight = (buttonRole == .cancelAction || buttonRole == .primaryCopy) ? .semibold : .medium
             image = iconKind.image(pointSize: showsTitleText ? 12.5 : 13.5, weight: weight, description: title)
         }
@@ -183,6 +213,19 @@ final class ToolbarActionButton: NSButton {
         }
         invalidateIntrinsicContentSize()
         updateAppearanceColors()
+    }
+
+    // Replace the semantic symbol with a custom template image (e.g. the step
+    // tool icon that shows the next number) while keeping tinting and labels.
+    func setCustomImage(_ image: NSImage?) {
+        customImage = image
+        if let image {
+            self.image = image
+        } else if let iconKind {
+            let weight: NSFont.Weight = (buttonRole == .cancelAction || buttonRole == .primaryCopy) ? .semibold : .medium
+            self.image = iconKind.image(pointSize: showsTitleText ? 12.5 : 13.5, weight: weight, description: baseLabel)
+        }
+        invalidateIntrinsicContentSize()
     }
 
     override var isEnabled: Bool {
